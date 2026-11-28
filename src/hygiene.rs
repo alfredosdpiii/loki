@@ -18,14 +18,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// `off`, `on` (the default kinds) or `all` (every kind); over the `hygiene` setting.
 pub const HYGIENE_ENV: &str = "LOKI_HYGIENE";
 
-/// The kinds reported by default. `dense_line`, `deep_nesting` and `cramped_layout` fire on formatter-clean code
-/// (lines past ~96 columns, four indent levels), and `poor_naming` on long test names; `all` adds them.
-pub const DEFAULT_KINDS: [&str; 4] = ["swallowed_error", "noisy_comment", "duplicate_block", "special_casing"];
+/// The kinds reported by default. `dense_line`, `deep_nesting`, `cramped_layout`, `poor_naming`,
+/// and `wrapper_ceremony` are opt-in under `all`.
+pub const DEFAULT_KINDS: [&str; 7] = [
+    "swallowed_error",
+    "noisy_comment",
+    "duplicate_block",
+    "special_casing",
+    "stub_placeholder",
+    "dead_compat_shim",
+    "defensive_bloat",
+];
 
-/// The languages upstream's circuits are written for.
-const SUFFIXES: [&str; 19] = [
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp",
-    ".zig", ".java", ".cs", ".lua",
+/// The languages the hygiene model is trained/compiled for.
+const SUFFIXES: [&str; 21] = [
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go", ".ex", ".exs", ".c", ".h", ".cc", ".cpp",
+    ".cxx", ".hpp", ".zig", ".java", ".cs", ".lua",
 ];
 const SECONDS: f64 = 20.0;
 const CHANGED_SECONDS: f64 = 60.0;
@@ -496,6 +504,38 @@ fn is_python_real_swallowed_error(after: &str, line_no: usize) -> bool {
     true
 }
 
+/// Structural check for Rust neural `swallowed_error` squiggles:
+/// drops hits on normal `if let Some`, `?` propagation, `.expect(...)`, or benign cleanup (`let _ = child.kill()`),
+/// keeping genuine discarded-error patterns (`let _ = ...`, `if let Err(_) = ... {}`, `Err(_) => {}`).
+fn is_rust_real_swallowed_error(after: &str, line_no: usize) -> bool {
+    let lines = py::splitlines(after, false);
+    let Some(target) = lines.get(line_no.saturating_sub(1)) else {
+        return false;
+    };
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return false;
+    }
+    const BENIGN_CLEANUP: [&str; 6] = [
+        ".kill()",
+        ".wait()",
+        ".flush()",
+        ".remove_file(",
+        ".remove_dir",
+        ".shutdown(",
+    ];
+    if trimmed.starts_with("let _ =") {
+        return !BENIGN_CLEANUP.iter().any(|m| trimmed.contains(m));
+    }
+    if trimmed.contains("if let Err(") && trimmed.contains("{}") {
+        return true;
+    }
+    if trimmed.contains("Err(_)") && (trimmed.contains("=> {}") || trimmed.contains("=> ()")) {
+        return true;
+    }
+    false
+}
+
 fn note(name: &str, after: &str, tool: &str, squiggle: &Squiggle) -> String {
     let line = crate::hook::line_text(after, squiggle.line as i64);
     let snippet: String = line.chars().take(SNIPPET_CHARS).collect();
@@ -518,7 +558,9 @@ fn merged_with_added(
     if level == Level::Off || added.is_empty() {
         return vec![];
     }
-    let is_python = crate::rules::suffix(name).as_deref() == Some(".py");
+    let suffix = crate::rules::suffix(name);
+    let is_python = suffix.as_deref() == Some(".py");
+    let is_rust = suffix.as_deref() == Some(".rs");
     let nits: Vec<&Squiggle> = nits.iter().filter(|s| added.contains(&s.line)).collect();
     let model = model
         .iter()
@@ -526,6 +568,7 @@ fn merged_with_added(
         .filter(|s| level == Level::All || DEFAULT_KINDS.contains(&s.kind.as_str()))
         .filter(|s| !(moved.contains(&s.line) && is_refactor_noisy_kind(&s.kind)))
         .filter(|s| !(is_python && s.kind == "swallowed_error" && !is_python_real_swallowed_error(after, s.line)))
+        .filter(|s| !(is_rust && s.kind == "swallowed_error" && !is_rust_real_swallowed_error(after, s.line)))
         .filter(|s| !nits.iter().any(|n| n.line == s.line && n.kind == s.kind));
     nits.iter()
         .map(|s| note(name, after, "nits", s))
@@ -781,6 +824,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rust_swallowed_error_ignores_normal_let_and_cleanup_keeps_discards() {
+        let code = "\
+fn demo(target: &Path, root: &Path) -> Result<(), String> {
+    let parent = target.parent().unwrap_or(root);
+    let _ = child.kill();
+    let _ = save_record(parent);
+    if let Err(_) = write_state(parent) {}
+    Ok(())
+}
+";
+        assert!(!is_rust_real_swallowed_error(code, 2));
+        assert!(!is_rust_real_swallowed_error(code, 3));
+        assert!(is_rust_real_swallowed_error(code, 4));
+        assert!(is_rust_real_swallowed_error(code, 5));
+    }
+
+    #[test]
     fn python_swallowed_error_ignores_dict_fallback_and_recording_except() {
         let code = "\
 def collect(spec):
@@ -818,21 +878,21 @@ def collect(spec):
     fn moved_block_lines_requires_3_line_shingle_and_never_hides_swallowed_error() {
         let after = "\
 fn a() {
-    let x = step_one();
-    let y = step_two(x);
+    let _ = step_one();
+    let y = step_two();
     let z = step_three(y);
 }
 fn b() {
-    let x = step_one();
-    let y = step_two(x);
+    let _ = step_one();
+    let y = step_two();
     let z = step_three(y);
 }
 ";
         let added: HashSet<usize> = (1..=10).collect();
         let mut pool = HashMap::from([(
             [
-                "let x = step_one();".to_string(),
-                "let y = step_two(x);".to_string(),
+                "let _ = step_one();".to_string(),
+                "let y = step_two();".to_string(),
                 "let z = step_three(y);".to_string(),
             ],
             1usize,

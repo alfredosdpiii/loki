@@ -13,21 +13,42 @@ const MAX_COLS: usize = 128;
 const MAX_LINES: usize = 2048;
 const MAX_REL_DIST: isize = 32;
 const SKETCH_DIM: usize = 40;
-const THRESHOLD: f32 = 0.55;
+const LEGACY_THRESHOLD: f32 = 0.55;
 const POW3: [u8; 5] = [1, 3, 9, 27, 81];
 
-const SPEC: [(&str, &str); 8] = [
-    ("deep_nesting", "Deep nesting; flatten with guard clauses"),
+const SPEC: [(&str, &str, f32); 12] = [
+    ("deep_nesting", "Deep nesting; flatten with guard clauses", 0.55),
     (
         "poor_naming",
         "Over-abstracted (*Factory), cryptic short name, or magic index",
+        0.55,
     ),
-    ("noisy_comment", "Comment restates code or leaves TODO/lint noise"),
-    ("swallowed_error", "Ignored error or silent fallback value"),
-    ("dense_line", "Long line, chained calls, or nested ternary"),
-    ("special_casing", "Stacked hardcoded special-case branches"),
-    ("duplicate_block", "Duplicated logic block"),
-    ("cramped_layout", "Unbroken statement wall or inconsistent indent"),
+    ("noisy_comment", "Comment restates code or leaves TODO/lint noise", 0.95),
+    ("swallowed_error", "Ignored error or silent fallback value", 0.92),
+    ("dense_line", "Long line, chained calls, or nested ternary", 0.85),
+    ("special_casing", "Stacked hardcoded special-case branches", 0.98),
+    ("duplicate_block", "Duplicated logic block", 0.55),
+    ("cramped_layout", "Unbroken statement wall or inconsistent indent", 0.90),
+    (
+        "defensive_bloat",
+        "Redundant runtime type/null guard or silent default on internal data",
+        0.98,
+    ),
+    (
+        "stub_placeholder",
+        "Unfinished stub, TODO placeholder, or hardcoded mock fallback",
+        0.55,
+    ),
+    (
+        "dead_compat_shim",
+        "Dead legacy suffix (*_old/_legacy) or unused compatibility shim",
+        0.65,
+    ),
+    (
+        "wrapper_ceremony",
+        "Trivial pass-through wrapper or unnecessary enterprise ceremony",
+        0.80,
+    ),
 ];
 
 #[derive(Clone)]
@@ -836,24 +857,34 @@ fn forward_line_probs(w: &Weights, grid: &[u8], num_lines: usize) -> Vec<f32> {
     probs
 }
 
-/// Scores a single source file in pure Rust, returning the model's squiggles (threshold 0.55).
+/// Scores a single source file in pure Rust, returning the model's squiggles.
 pub fn score_code(code: &str) -> Result<Vec<Squiggle>, String> {
     let w = weights()?;
     let (grid, num_lines) = encode_byte_grid(code);
     let probs = forward_line_probs(w, &grid, num_lines);
-    let n_kinds = SPEC.len();
+    let n_kinds = w.get("sq_w").shape[1].min(SPEC.len());
+    let use_calibrated = n_kinds > 8;
     let mut squiggles = Vec::new();
     for idx in 0..num_lines {
         let row = &probs[idx * n_kinds..(idx + 1) * n_kinds];
-        let (best_kind, &best_prob) = row
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap_or((0, &0.0));
-        if best_prob < THRESHOLD {
-            continue;
+        let mut best: Option<(usize, f32)> = None;
+        for (kind_idx, &prob) in row.iter().enumerate() {
+            let threshold = if use_calibrated {
+                SPEC[kind_idx].2
+            } else {
+                LEGACY_THRESHOLD
+            };
+            if prob < threshold {
+                continue;
+            }
+            if best.is_none_or(|(_, best_p)| prob > best_p) {
+                best = Some((kind_idx, prob));
+            }
         }
-        let (kind, message) = SPEC[best_kind];
+        let Some((best_kind, _)) = best else {
+            continue;
+        };
+        let (kind, message, _) = SPEC[best_kind];
         squiggles.push(Squiggle {
             line: idx + 1,
             kind: kind.to_string(),
