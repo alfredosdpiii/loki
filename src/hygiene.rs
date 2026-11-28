@@ -19,15 +19,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub const HYGIENE_ENV: &str = "LOKI_HYGIENE";
 
 /// The kinds reported by default. `dense_line`, `deep_nesting`, `cramped_layout`, `poor_naming`,
-/// and `wrapper_ceremony` are opt-in under `all`.
-pub const DEFAULT_KINDS: [&str; 7] = [
+/// `defensive_bloat`, and `wrapper_ceremony` are opt-in under `all`.
+pub const DEFAULT_KINDS: [&str; 6] = [
     "swallowed_error",
     "noisy_comment",
     "duplicate_block",
     "special_casing",
     "stub_placeholder",
     "dead_compat_shim",
-    "defensive_bloat",
 ];
 
 /// The languages the hygiene model is trained/compiled for.
