@@ -5,11 +5,164 @@
 
 use crate::py;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+pub const FEATURE_DIM: usize = 10;
+pub const CONTEXT_DIM: usize = 40;
 
 /// Thresholds calibrated so clean idiomatic functions sit at energy ~0..2 and anomalous
 /// AI-slop shapes (bolted-on God functions, deep defensive nesting, dense branching) spike > 3.2.
 const ANOMALY_ENERGY_THRESHOLD: f64 = 3.2;
 const CONTEXT_DELTA_THRESHOLD: f64 = 1.6;
+
+/// Canonical 10-D identifier-blind structural shape vector for a function (used by both
+/// Code-JEPA training and pure-Rust inference).
+pub fn shape_vector(s: &FunctionShape) -> [f32; FEATURE_DIM] {
+    let sloc = s.sloc.max(1) as f32;
+    let cc = s.cc.max(1) as f32;
+    let nest = s.max_nesting.max(1) as f32;
+    [
+        (1.0 + s.sloc as f32).ln(),
+        (1.0 + s.cc as f32).ln(),
+        cc / sloc,
+        s.max_nesting as f32,
+        s.mean_nesting as f32,
+        s.early_returns as f32 / cc,
+        s.param_count as f32,
+        s.comment_ratio as f32,
+        s.long_line_ratio as f32,
+        cc / nest,
+    ]
+}
+
+fn sibling_stats(vecs: &[[f32; FEATURE_DIM]], skip: usize) -> ([f32; FEATURE_DIM], [f32; FEATURE_DIM]) {
+    let n = vecs.len().saturating_sub(1).max(1) as f32;
+    let mut mean = [0.0f32; FEATURE_DIM];
+    for (_, v) in vecs.iter().enumerate().filter(|(i, _)| *i != skip) {
+        for (m, &x) in mean.iter_mut().zip(v) {
+            *m += x / n;
+        }
+    }
+    let mut std = [0.0f32; FEATURE_DIM];
+    for (_, v) in vecs.iter().enumerate().filter(|(i, _)| *i != skip) {
+        for ((s, &x), &m) in std.iter_mut().zip(v).zip(&mean) {
+            *s += (x - m).powi(2) / n;
+        }
+    }
+    for s in &mut std {
+        *s = s.sqrt();
+    }
+    (mean, std)
+}
+
+/// Builds the 40-D surrounding-file context vector `[sibling_mean, sibling_std, prev_fn, next_fn]`
+/// for function `idx` inside `shapes`.
+pub fn context_vector(shapes: &[FunctionShape], idx: usize) -> [f32; CONTEXT_DIM] {
+    let vecs: Vec<[f32; FEATURE_DIM]> = shapes.iter().map(shape_vector).collect();
+    let (mean, std) = sibling_stats(&vecs, idx);
+    let prev = idx.checked_sub(1).and_then(|i| vecs.get(i)).copied().unwrap_or(mean);
+    let next = vecs.get(idx + 1).copied().unwrap_or(mean);
+    let mut out = [0.0f32; CONTEXT_DIM];
+    out[0..10].copy_from_slice(&mean);
+    out[10..20].copy_from_slice(&std);
+    out[20..30].copy_from_slice(&prev);
+    out[30..40].copy_from_slice(&next);
+    out
+}
+
+struct DenseLayer {
+    in_dim: usize,
+    out_dim: usize,
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl DenseLayer {
+    fn from_json(v: &Value) -> Option<Self> {
+        let in_dim = v.get("in")?.as_u64()? as usize;
+        let out_dim = v.get("out")?.as_u64()? as usize;
+        let w: Vec<f32> = v.get("w")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+        let b: Vec<f32> = v.get("b")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+        (w.len() == in_dim * out_dim && b.len() == out_dim).then_some(Self { in_dim, out_dim, w, b })
+    }
+
+    fn forward(&self, x: &[f32]) -> Vec<f32> {
+        let mut y = self.b.clone();
+        for o in 0..self.out_dim {
+            let row = &self.w[o * self.in_dim..(o + 1) * self.in_dim];
+            let mut sum = y[o];
+            for i in 0..self.in_dim {
+                sum += row[i] * x[i];
+            }
+            y[o] = sum;
+        }
+        y
+    }
+}
+
+struct JepaModel {
+    ctx_mean: Vec<f32>,
+    ctx_std: Vec<f32>,
+    tgt_mean: Vec<f32>,
+    tgt_std: Vec<f32>,
+    ctx_l1: DenseLayer,
+    ctx_l2: DenseLayer,
+    ema_l1: DenseLayer,
+    ema_l2: DenseLayer,
+    pred_l1: DenseLayer,
+    pred_l2: DenseLayer,
+    val_mean: f32,
+    val_std: f32,
+}
+
+impl JepaModel {
+    fn from_str(raw: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(raw).ok()?;
+        let arr = |k: &str| -> Option<Vec<f32>> {
+            Some(v.get(k)?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+        };
+        Some(Self {
+            ctx_mean: arr("ctx_mean")?,
+            ctx_std: arr("ctx_std")?,
+            tgt_mean: arr("tgt_mean")?,
+            tgt_std: arr("tgt_std")?,
+            ctx_l1: DenseLayer::from_json(v.get("ctx_l1")?)?,
+            ctx_l2: DenseLayer::from_json(v.get("ctx_l2")?)?,
+            ema_l1: DenseLayer::from_json(v.get("ema_l1")?)?,
+            ema_l2: DenseLayer::from_json(v.get("ema_l2")?)?,
+            pred_l1: DenseLayer::from_json(v.get("pred_l1")?)?,
+            pred_l2: DenseLayer::from_json(v.get("pred_l2")?)?,
+            val_mean: v.get("val_mean")?.as_f64()? as f32,
+            val_std: v.get("val_std")?.as_f64()?.max(1e-4) as f32,
+        })
+    }
+
+    fn silu(x: &[f32]) -> Vec<f32> {
+        x.iter().map(|&v| v / (1.0 + (-v).exp())).collect()
+    }
+
+    fn l2_norm(x: &[f32]) -> Vec<f32> {
+        let n = x.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        x.iter().map(|v| v / n).collect()
+    }
+
+    fn energy_z(&self, ctx: &[f32; CONTEXT_DIM], tgt: &[f32; FEATURE_DIM]) -> f64 {
+        let c: Vec<f32> = (0..CONTEXT_DIM)
+            .map(|i| ((ctx[i] - self.ctx_mean[i]) / self.ctx_std[i]).clamp(-6.0, 6.0))
+            .collect();
+        let t: Vec<f32> = (0..FEATURE_DIM)
+            .map(|i| ((tgt[i] - self.tgt_mean[i]) / self.tgt_std[i]).clamp(-6.0, 6.0))
+            .collect();
+        let zc = Self::l2_norm(&self.ctx_l2.forward(&Self::silu(&self.ctx_l1.forward(&c))));
+        let zp = Self::l2_norm(&self.pred_l2.forward(&Self::silu(&self.pred_l1.forward(&zc))));
+        let ze = Self::l2_norm(&self.ema_l2.forward(&Self::silu(&self.ema_l1.forward(&t))));
+        let dist = zp.iter().zip(&ze).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+        f64::from(((dist - self.val_mean) / self.val_std).max(0.0))
+    }
+}
+
+static JEPA_WEIGHTS_JSON: &str = include_str!("../vendor/shape/jepa_weights.json");
+static JEPA: LazyLock<Option<JepaModel>> = LazyLock::new(|| JepaModel::from_str(JEPA_WEIGHTS_JSON));
 
 /// Canonical structural shape metrics for a single function (identifier-blind).
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +184,7 @@ pub struct FunctionShape {
 pub struct ShapeJudgment {
     pub shape: FunctionShape,
     pub energy: f64,
+    pub jepa_z: f64,
     pub context_delta: f64,
     pub top_axes: Vec<String>,
 }
@@ -197,24 +351,33 @@ fn median(values: &mut [f64]) -> f64 {
     values[values.len() / 2]
 }
 
-/// Scores every function in `text` with both absolute clean-manifold energy and JEPA-style
-/// context-relative energy against the file's median function shape.
+/// Scores every function in `text` with real Code-JEPA latent energy + one-sided clean-manifold
+/// structural energy against the file's median function shape.
 pub fn judge_file(text: &str) -> Vec<ShapeJudgment> {
     let shapes = extract_shapes(text);
-    let scored: Vec<(FunctionShape, f64, Vec<String>)> = shapes
-        .into_iter()
-        .map(|s| {
-            let (e, axes) = score_shape(&s);
-            (s, e, axes)
+    let model = JEPA.as_ref();
+    let scored: Vec<(FunctionShape, f64, f64, Vec<String>)> = shapes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let (base_e, axes) = score_shape(s);
+            let jepa_z = if shapes.len() >= 2 && s.sloc >= 10 {
+                model.map_or(0.0, |m| m.energy_z(&context_vector(&shapes, i), &shape_vector(s)))
+            } else {
+                0.0
+            };
+            let energy = if base_e > 0.0 { base_e + 0.5 * jepa_z } else { 0.0 };
+            (s.clone(), energy, jepa_z, axes)
         })
         .collect();
-    let mut energies: Vec<f64> = scored.iter().map(|(_, e, _)| *e).collect();
+    let mut energies: Vec<f64> = scored.iter().map(|(_, e, _, _)| *e).collect();
     let file_median = median(&mut energies);
     scored
         .into_iter()
-        .map(|(shape, energy, top_axes)| ShapeJudgment {
+        .map(|(shape, energy, jepa_z, top_axes)| ShapeJudgment {
             shape,
             energy,
+            jepa_z,
             context_delta: (energy - file_median).max(0.0),
             top_axes,
         })
@@ -256,6 +419,7 @@ pub fn format_judgments(items: &[(String, Vec<ShapeJudgment>)], as_json: bool) -
                         "line": j.shape.line,
                         "function": j.shape.name,
                         "energy": (j.energy * 100.0).round() / 100.0,
+                        "jepa_z": (j.jepa_z * 100.0).round() / 100.0,
                         "context_delta": (j.context_delta * 100.0).round() / 100.0,
                         "anomalous": j.energy >= ANOMALY_ENERGY_THRESHOLD,
                         "axes": j.top_axes,
@@ -271,9 +435,10 @@ pub fn format_judgments(items: &[(String, Vec<ShapeJudgment>)], as_json: bool) -
             if j.energy >= 2.0 {
                 let tag = if j.energy >= ANOMALY_ENERGY_THRESHOLD { "ANOMALY" } else { "elevated" };
                 out.push_str(&format!(
-                    "{file}:{}: [{tag} E={:.2} Δ=+{:.2}] `{}` ({})\n",
+                    "{file}:{}: [{tag} E={:.2} JEPA={:.2}σ Δ=+{:.2}] `{}` ({})\n",
                     j.shape.line,
                     j.energy,
+                    j.jepa_z,
                     j.context_delta,
                     j.shape.name,
                     j.top_axes.join(", ")
