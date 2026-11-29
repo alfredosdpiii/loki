@@ -200,12 +200,54 @@ fn has_preceding_comment(
     false
 }
 
-fn rust_anti_slop_rules(relative: &str, text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
-    let in_test_file = crate::jsrules::TEST_PATH.is_match(relative);
-    let cfg_test_start = RUST_CFG_TEST.search(masked, 0).map(|m| m.start());
-    let in_test_at =
-        |offset: usize| in_test_file || cfg_test_start.is_some_and(|start| offset >= start);
+re!(
+    RUST_ALLOC_COMPARE,
+    r"(?:\.(?:to_string|to_owned)\s*\(\s*\)\s*[!=]=|[!=]=\s*[A-Za-z_]\w*\.(?:to_string|to_owned)\s*\(\s*\))"
+);
+re!(RUST_BARE_IGNORE, r"(?m)^\s*#\[\s*ignore\s*\]");
+re!(RUST_PTR_ARG, r"\bfn\s+[A-Za-z_]\w*[^{]*:\s*&(?:String|Vec<|PathBuf)\b");
+re!(RUST_SYNC_LOCK, r"\.(?:lock|read|write)\s*\(\s*\)");
+re!(RUST_AWAIT_TOKEN, r"\.await\b");
+re!(EX_INFINITY_CALL, r"\b(?:GenServer\.call|Task\.await)\s*\([^)]*,\s*:infinity\s*\)");
+re!(EX_ENUM_ITER, r"\bEnum\.(?:map|each)\s*\(");
+re!(EX_REPO_QUERY_CALL, r"\bRepo\.(?:get|get_by|one|all|preload)\s*\(");
+re!(EX_SQL_INTERP, r#"\b(?:fragment|Repo\.query!?)\s*\(\s*"[^"]*#\{"#);
+re!(EX_TASK_ASYNC, r"\bTask\.async\s*\(");
+re!(GO_FOR_LOOP, r"\bfor\b[^{]*\{");
+re!(GO_DEFER_STMT, r"\bdefer\b");
+re!(GO_ERRORF_NO_WRAP, r#"\bfmt\.Errorf\s*\(\s*"[^"]*%(?:v|s)[^"]*"\s*,\s*[^)]*\berr\b"#);
+re!(GO_HTTP_CALL, r"\bhttp\.(?:Get|Post|PostForm|Head)\s*\(");
+re!(GO_IGNORED_ERR, r"(?m)^\s*_\s*=\s*(?:os\.(?:WriteFile|Remove|RemoveAll|MkdirAll)|json\.Unmarshal|[a-zA-Z_]\w*\.(?:Exec|Commit|Close|Write)\s*\()");
 
+fn rust_async_slop_rules(masked: &Text, findings: &mut Vec<Finding>) {
+    for function in RUST_ASYNC_FN.iter(masked) {
+        let open = function.end() - 1;
+        let body = Text::new(masked.sl(open, matching_close(&masked.c, open)));
+        for blocking in RUST_BLOCKING_IN_ASYNC.iter(&body) {
+            findings.push((
+                "loki/blocking-in-async",
+                "blocking std call inside `async fn` stalls the async executor; use tokio::time/fs/process or spawn_blocking".into(),
+                open + blocking.start(),
+            ));
+        }
+        if let Some(lock) = RUST_SYNC_LOCK.search(&body, 0) {
+            let after_lock = body.sl(lock.end(), body.c.len());
+            let before_await = after_lock.split(".await").next().unwrap_or("");
+            if !after_lock.starts_with(".await")
+                && RUST_AWAIT_TOKEN.search(&Text::new(after_lock), 0).is_some()
+                && !before_await.contains('}')
+            {
+                findings.push((
+                    "loki/rust-await-holding-std-lock",
+                    "sync lock guard held across `.await` in `async fn` can deadlock or starve executor threads; drop the guard before `.await` or use tokio::sync::Mutex".into(),
+                    open + lock.start(),
+                ));
+            }
+        }
+    }
+}
+
+fn rust_attr_and_style_slop_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
     for found in RUST_ALLOW.iter(masked) {
         let inner = found.group(masked, 1).unwrap_or("");
         if !inner.contains("reason") && !has_preceding_comment(text, found.start(), 1, None) {
@@ -225,17 +267,40 @@ fn rust_anti_slop_rules(relative: &str, text: &Text, masked: &Text, findings: &m
             ));
         }
     }
-    for function in RUST_ASYNC_FN.iter(masked) {
-        let open = function.end() - 1;
-        let body = Text::new(masked.sl(open, matching_close(&masked.c, open)));
-        for blocking in RUST_BLOCKING_IN_ASYNC.iter(&body) {
+    for found in RUST_PTR_ARG.iter(masked) {
+        findings.push((
+            "loki/rust-ptr-arg",
+            "function parameter takes `&String`, `&Vec<T>`, or `&PathBuf`; accept `&str`, `&[T]`, or `&Path` to avoid caller allocations".into(),
+            found.start(),
+        ));
+    }
+    for found in RUST_ALLOC_COMPARE.iter(masked) {
+        findings.push((
+            "loki/rust-alloc-compare",
+            "unnecessary `.to_string()` / `.to_owned()` heap allocation just to compare strings; compare `&str` slices directly".into(),
+            found.start(),
+        ));
+    }
+    for found in RUST_BARE_IGNORE.iter(masked) {
+        if !has_preceding_comment(text, found.start(), 1, None) {
             findings.push((
-                "loki/blocking-in-async",
-                "blocking std call inside `async fn` stalls the async executor; use tokio::time/fs/process or spawn_blocking".into(),
-                open + blocking.start(),
+                "loki/rust-unexplained-ignore",
+                "bare `#[ignore]` disables a test without explanation; use `#[ignore = \"reason\"]` or add a preceding comment".into(),
+                found.start(),
             ));
         }
     }
+}
+
+fn rust_anti_slop_rules(relative: &str, text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
+    let in_test_file = crate::jsrules::TEST_PATH.is_match(relative);
+    let cfg_test_start = RUST_CFG_TEST.search(masked, 0).map(|m| m.start());
+    let in_test_at =
+        |offset: usize| in_test_file || cfg_test_start.is_some_and(|start| offset >= start);
+
+    rust_attr_and_style_slop_rules(text, masked, findings);
+    rust_async_slop_rules(masked, findings);
+
     for found in RUST_FIXED_SLEEP.iter(masked) {
         if in_test_at(found.start()) {
             findings.push((
@@ -376,6 +441,47 @@ re!(
     r"\.\s*(?:Query|QueryRow|Exec|Prepare)(Context)?\s*\("
 );
 
+fn go_anti_slop_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
+    for loop_hdr in GO_FOR_LOOP.iter(masked) {
+        let open = loop_hdr.end() - 1;
+        let body = Text::new(masked.sl(open, matching_close(&masked.c, open)));
+        if let Some(def) = GO_DEFER_STMT.search(&body, 0)
+            && !body.sl(0, def.start()).contains("func(")
+        {
+            findings.push((
+                "loki/go-defer-in-loop",
+                "`defer` inside a `for` loop leaks resources until the enclosing function returns; extract a helper or inline closure".into(),
+                open + def.start(),
+            ));
+        }
+    }
+    for found in GO_ERRORF_NO_WRAP.iter(text) {
+        if masked.sl(found.start(), found.start() + 3) == "fmt" {
+            findings.push((
+                "loki/go-errorf-without-wrap",
+                "`fmt.Errorf` formats `err` with `%v`/`%s` instead of `%w`, breaking `errors.Is`/`errors.As` chains".into(),
+                found.start(),
+            ));
+        }
+    }
+    for found in GO_HTTP_CALL.iter(masked) {
+        if !masked.s.contains(".Body.Close()") {
+            findings.push((
+                "loki/go-unclosed-http-body",
+                "`http.Get/Post/Head` without `defer resp.Body.Close()` leaks TCP sockets".into(),
+                found.start(),
+            ));
+        }
+    }
+    for found in GO_IGNORED_ERR.iter(masked) {
+        findings.push((
+            "loki/go-ignored-error",
+            "`_ = ...` silently discards a fallible Go error; check and handle or return the error".into(),
+            found.start(),
+        ));
+    }
+}
+
 fn go_security_rules(text: &Text, masked: &Text) -> Vec<Finding> {
     let m = &masked.c;
     let mut findings: Vec<Finding> = GO_SKIP_VERIFY
@@ -415,6 +521,7 @@ fn go_security_rules(text: &Text, masked: &Text) -> Vec<Finding> {
             findings.push(("loki/sql-injection", message.into(), call.start()));
         }
     }
+    go_anti_slop_rules(text, masked, &mut findings);
     findings
 }
 
@@ -723,32 +830,10 @@ fn has_preceding_hash_comment(text: &Text, offset: usize) -> bool {
     prev.starts_with('#') && !prev.contains("credo:disable")
 }
 
-fn elixir_anti_slop_rules(relative: &str, text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
-    for found in EX_BLANKET_RESCUE.iter(masked) {
-        findings.push((
-            "loki/blanket-rescue",
-            "blanket rescue/catch hides bugs and breaks BEAM crash-fast semantics; match specific exceptions or let the process crash".into(),
-            found.start(),
-        ));
-    }
-    for found in EX_REPO_ALL_THEN_FILTER.iter(masked) {
-        findings.push((
-            "loki/repo-all-then-filter",
-            "Repo.all(...) piped into Enum loads the whole table into memory; push filtering/counting into Ecto.Query".into(),
-            found.start(),
-        ));
-    }
-    for found in EX_UNSAFE_TO_ATOM.iter(masked) {
-        findings.push((
-            "loki/unsafe-to-atom",
-            "dynamic String.to_atom / :erlang.binary_to_atom can exhaust the BEAM atom table; use String.to_existing_atom/1".into(),
-            found.start(),
-        ));
-    }
+fn elixir_list_and_safety_slop_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
     for found in EX_UNSAFE_BINARY_TO_TERM.iter(masked) {
         let end = matching_close(&masked.c, found.end() - 1);
-        let args = text.sl(found.end(), end);
-        if !args.contains(":safe") {
+        if !text.sl(found.end(), end).contains(":safe") {
             findings.push((
                 "loki/unsafe-elixir-eval",
                 ":erlang.binary_to_term/1 without [:safe] allows arbitrary atom/fun creation; pass [:safe]".into(),
@@ -784,6 +869,69 @@ fn elixir_anti_slop_rules(relative: &str, text: &Text, masked: &Text, findings: 
             found.start(),
         ));
     }
+}
+
+fn elixir_ecto_and_otp_slop_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
+    for found in EX_INFINITY_CALL.iter(masked) {
+        findings.push((
+            "loki/elixir-infinity-call",
+            "GenServer.call/Task.await with `:infinity` timeout can deadlock forever; specify an explicit bounded timeout".into(),
+            found.start(),
+        ));
+    }
+    for enum_call in EX_ENUM_ITER.iter(masked) {
+        let open = enum_call.end() - 1;
+        let body = Text::new(masked.sl(open, matching_close(&masked.c, open)));
+        if let Some(repo) = EX_REPO_QUERY_CALL.search(&body, 0) {
+            findings.push((
+                "loki/elixir-ecto-n-plus-one",
+                "Ecto Repo query inside Enum.map/Enum.each causes N+1 database queries; use Repo.preload or a batched `where x.id in ^ids` query".into(),
+                open + repo.start(),
+            ));
+        }
+    }
+    for found in EX_SQL_INTERP.iter(text) {
+        if matches!(masked.sl(found.start(), found.start() + 4), "frag" | "Repo") {
+            findings.push((
+                "loki/elixir-sql-fragment-interpolation",
+                "string interpolation `#{...}` inside Ecto fragment/Repo.query risks SQL injection; use parameterized `?` or `$1` bindings".into(),
+                found.start(),
+            ));
+        }
+    }
+    for found in EX_TASK_ASYNC.iter(masked) {
+        if !masked.s.contains("Task.await") && !masked.s.contains("Task.yield") {
+            findings.push((
+                "loki/elixir-unawaited-task-async",
+                "`Task.async` without `Task.await`/`Task.yield` leaves an orphaned linked task; use `Task.Supervisor.start_child` for fire-and-forget".into(),
+                found.start(),
+            ));
+        }
+    }
+}
+
+fn elixir_anti_slop_rules(relative: &str, text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
+    for found in EX_BLANKET_RESCUE.iter(masked) {
+        findings.push((
+            "loki/blanket-rescue",
+            "blanket rescue/catch hides bugs and breaks BEAM crash-fast semantics; match specific exceptions or let the process crash".into(),
+            found.start(),
+        ));
+    }
+    for found in EX_REPO_ALL_THEN_FILTER.iter(masked) {
+        findings.push((
+            "loki/repo-all-then-filter",
+            "Repo.all(...) piped into Enum loads the whole table into memory; push filtering/counting into Ecto.Query".into(),
+            found.start(),
+        ));
+    }
+    for found in EX_UNSAFE_TO_ATOM.iter(masked) {
+        findings.push((
+            "loki/unsafe-to-atom",
+            "dynamic String.to_atom / :erlang.binary_to_atom can exhaust the BEAM atom table; use String.to_existing_atom/1".into(),
+            found.start(),
+        ));
+    }
     for found in EX_CREDO_DISABLE.iter(text) {
         if !has_preceding_hash_comment(text, found.start()) {
             findings.push((
@@ -802,6 +950,8 @@ fn elixir_anti_slop_rules(relative: &str, text: &Text, masked: &Text, findings: 
             ));
         }
     }
+    elixir_list_and_safety_slop_rules(text, masked, findings);
+    elixir_ecto_and_otp_slop_rules(text, masked, findings);
 }
 
 pub fn elixir_rules(text: &Text) -> Vec<Finding> {
@@ -1023,6 +1173,61 @@ mod tests {
         assert_eq!(
             check("test/a_test.exs", "Process.sleep(500)\n"),
             vec!["loki/elixir-fixed-sleep"]
+        );
+        assert_eq!(
+            check("lib/a.ex", "GenServer.call(pid, :ping, :infinity)\n"),
+            vec!["loki/elixir-infinity-call"]
+        );
+        assert_eq!(
+            rust_rules_for("src/a.rs", &Text::new("fn f(x: &str) -> bool { x.to_string() == \"ok\" }\n"))
+                .into_iter()
+                .map(|(r, _, _)| r)
+                .collect::<Vec<_>>(),
+            vec!["loki/rust-alloc-compare"]
+        );
+        assert_eq!(
+            rust_rules_for("src/a.rs", &Text::new("#[ignore]\nfn t() {}\n"))
+                .into_iter()
+                .map(|(r, _, _)| r)
+                .collect::<Vec<_>>(),
+            vec!["loki/rust-unexplained-ignore"]
+        );
+        assert!(
+            rust_rules_for("src/a.rs", &Text::new("#[ignore = \"requires live db\"]\nfn t() {}\n")).is_empty()
+        );
+        assert_eq!(
+            rust_rules_for("src/a.rs", &Text::new("fn f(s: &String) -> usize { s.len() }\n"))
+                .into_iter()
+                .map(|(r, _, _)| r)
+                .collect::<Vec<_>>(),
+            vec!["loki/rust-ptr-arg"]
+        );
+        assert_eq!(
+            rust_rules_for("src/a.rs", &Text::new("async fn f(m: &Mutex<u8>) { let _g = m.lock(); work().await; }\n"))
+                .into_iter()
+                .map(|(r, _, _)| r)
+                .collect::<Vec<_>>(),
+            vec!["loki/rust-await-holding-std-lock"]
+        );
+        let go_bad = Text::new(
+            "func f(files []string, err error) error {\n  for _, p := range files { defer close(p) }\n  _ = os.WriteFile(\"a\", nil, 0644)\n  resp, _ := http.Get(\"https://x\")\n  return fmt.Errorf(\"fail: %v\", err)\n}\n",
+        );
+        let go_r: Vec<&str> = go_rules(&go_bad).into_iter().map(|(r, _, _)| r).collect();
+        assert!(go_r.contains(&"loki/go-defer-in-loop"), "{go_r:?}");
+        assert!(go_r.contains(&"loki/go-errorf-without-wrap"), "{go_r:?}");
+        assert!(go_r.contains(&"loki/go-unclosed-http-body"), "{go_r:?}");
+        assert!(go_r.contains(&"loki/go-ignored-error"), "{go_r:?}");
+        assert_eq!(
+            check("lib/a.ex", "Enum.map(ids, fn id -> Repo.get(User, id) end)\n"),
+            vec!["loki/elixir-ecto-n-plus-one"]
+        );
+        assert_eq!(
+            check("lib/a.ex", "fragment(\"SELECT * FROM users WHERE name = '#{name}'\")\n"),
+            vec!["loki/elixir-sql-fragment-interpolation"]
+        );
+        assert_eq!(
+            check("lib/a.ex", "Task.async(fn -> work() end)\n"),
+            vec!["loki/elixir-unawaited-task-async"]
         );
     }
 }

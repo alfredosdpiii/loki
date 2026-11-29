@@ -1255,6 +1255,8 @@ fn check_eval_deserialize_redirect(
 
 static PY_BLANKET_SUPPRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)#\s*(type:\s*ignore|noqa)\s*$").unwrap());
+static PY_BARE_SKIP: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*@pytest\.mark\.skip(?:\s*\(\s*\))?\s*$").ok());
 
 fn is_swallowed_except_body(tree: &Tree, handler: usize) -> bool {
     let body = tree.list(handler, "body");
@@ -1294,6 +1296,112 @@ fn is_positive_sleep_literal(tree: &Tree, arg: usize) -> bool {
         .is_some_and(|v| v > 0.0)
 }
 
+fn check_python_mutable_defaults(
+    tree: &Tree,
+    offsets: &[usize],
+    node: usize,
+    findings: &mut Vec<crate::rules::Finding>,
+) -> Result<(), CheckError> {
+    let Some(args_node) = tree.node(node, "args") else {
+        return Ok(());
+    };
+    let mut defaults = tree.list(args_node, "defaults");
+    defaults.extend(tree.list(args_node, "kw_defaults"));
+    for def in defaults {
+        if matches!(tree.kind(def), "List" | "Dict" | "Set") {
+            findings.push((
+                "loki/mutable-default-arg",
+                "mutable default argument ([], {}, set()) is shared across calls; default to None and initialize inside the function".into(),
+                node_offset(tree, offsets, def)?,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_python_call_slop(
+    tree: &Tree,
+    offsets: &[usize],
+    node: usize,
+    in_test: bool,
+    findings: &mut Vec<crate::rules::Finding>,
+) -> Result<(), CheckError> {
+    let func = tree.func_text(node);
+    if matches!(
+        func,
+        "requests.get" | "requests.post" | "requests.put" | "requests.delete" | "requests.patch" | "requests.request"
+    ) && !tree
+        .list(node, "keywords")
+        .iter()
+        .any(|&kw| tree.str(kw, "arg") == Some("timeout"))
+    {
+        findings.push((
+            "loki/requests-no-timeout",
+            "requests HTTP call without explicit `timeout=` can hang indefinitely; pass a bounded timeout".into(),
+            node_offset(tree, offsets, node)?,
+        ));
+    } else if in_test
+        && matches!(func, "time.sleep" | "asyncio.sleep")
+        && tree
+            .list(node, "args")
+            .first()
+            .is_some_and(|&a| is_positive_sleep_literal(tree, a))
+    {
+        findings.push((
+            "loki/python-fixed-sleep",
+            "fixed sleep in test causes flakiness and slow suites; synchronize on an event, condition, or mock clock instead".into(),
+            node_offset(tree, offsets, node)?,
+        ));
+    }
+    Ok(())
+}
+
+fn check_python_cast_cascade(
+    tree: &Tree,
+    offsets: &[usize],
+    node: usize,
+    findings: &mut Vec<crate::rules::Finding>,
+) -> Result<(), CheckError> {
+    let args = tree.list(node, "args");
+    let to_any = args
+        .first()
+        .and_then(|&a| reference_name(tree, a))
+        .as_deref()
+        == Some("Any");
+    let nested = args.get(1).is_some_and(|&a| is_cast_call(tree, a));
+    if to_any || nested {
+        findings.push((
+            "loki/python-cast-cascade",
+            "type laundering: cast(Any, ...) or nested cast() discards static type checks; narrow with isinstance() or fix the type contract".into(),
+            node_offset(tree, offsets, node)?,
+        ));
+    }
+    Ok(())
+}
+
+fn check_python_regex_slop(text: &Text, findings: &mut Vec<crate::rules::Finding>) {
+    for caps in PY_BLANKET_SUPPRESS.captures_iter(&text.s) {
+        let Some(whole) = caps.get(0) else { continue };
+        findings.push((
+            "loki/unexplained-type-ignore",
+            format!(
+                "blanket `# {}` without a specific error code silences all checks on this line; specify the code (e.g. `# type: ignore[arg-type]` or `# noqa: S101`)",
+                caps.get(1).map_or("type: ignore", |g| g.as_str())
+            ),
+            text.index(whole.start()),
+        ));
+    }
+    if let Some(bare_skip) = PY_BARE_SKIP.as_ref() {
+        for m in bare_skip.find_iter(&text.s) {
+            findings.push((
+                "loki/skipped-test",
+                "bare `@pytest.mark.skip` disables a test without a reason; pass `reason=\"...\"` or fix the test".into(),
+                text.index(m.start()),
+            ));
+        }
+    }
+}
+
 fn check_python_slop(
     relative: &str,
     text: &Text,
@@ -1304,56 +1412,27 @@ fn check_python_slop(
 ) -> Result<(), CheckError> {
     let in_test = jsrules::TEST_PATH.is_match(relative);
     for &node in walked {
-        if tree.kind(node) == "ExceptHandler"
-            && is_broad_except(tree, node)
-            && is_swallowed_except_body(tree, node)
-        {
-            findings.push((
-                "loki/bare-except",
-                "swallowed exception: bare or broad except block silently discards errors; catch a specific exception and handle or re-raise it".into(),
-                node_offset(tree, offsets, node)?,
-            ));
-        } else if is_cast_call(tree, node) {
-            let args = tree.list(node, "args");
-            let to_any = args
-                .first()
-                .and_then(|&a| reference_name(tree, a))
-                .as_deref()
-                == Some("Any");
-            let nested = args.get(1).is_some_and(|&a| is_cast_call(tree, a));
-            if to_any || nested {
+        match tree.kind(node) {
+            "ExceptHandler" if is_broad_except(tree, node) && is_swallowed_except_body(tree, node) => {
                 findings.push((
-                    "loki/python-cast-cascade",
-                    "type laundering: cast(Any, ...) or nested cast() discards static type checks; narrow with isinstance() or fix the type contract".into(),
+                    "loki/bare-except",
+                    "swallowed exception: bare or broad except block silently discards errors; catch a specific exception and handle or re-raise it".into(),
                     node_offset(tree, offsets, node)?,
                 ));
             }
-        } else if in_test
-            && tree.kind(node) == "Call"
-            && matches!(tree.func_text(node), "time.sleep" | "asyncio.sleep")
-            && tree
-                .list(node, "args")
-                .first()
-                .is_some_and(|&a| is_positive_sleep_literal(tree, a))
-        {
-            findings.push((
-                "loki/python-fixed-sleep",
-                "fixed sleep in test causes flakiness and slow suites; synchronize on an event, condition, or mock clock instead".into(),
-                node_offset(tree, offsets, node)?,
-            ));
+            "FunctionDef" | "AsyncFunctionDef" => {
+                check_python_mutable_defaults(tree, offsets, node, findings)?;
+            }
+            "Call" if is_cast_call(tree, node) => {
+                check_python_cast_cascade(tree, offsets, node, findings)?;
+            }
+            "Call" => {
+                check_python_call_slop(tree, offsets, node, in_test, findings)?;
+            }
+            _ => {}
         }
     }
-    for caps in PY_BLANKET_SUPPRESS.captures_iter(&text.s) {
-        let whole = caps.get(0).expect("whole match");
-        findings.push((
-            "loki/unexplained-type-ignore",
-            format!(
-                "blanket `# {}` without a specific error code silences all checks on this line; specify the code (e.g. `# type: ignore[arg-type]` or `# noqa: S101`)",
-                caps.get(1).map_or("type: ignore", |g| g.as_str())
-            ),
-            text.index(whole.start()),
-        ));
-    }
+    check_python_regex_slop(text, findings);
     Ok(())
 }
 
@@ -2093,7 +2172,7 @@ mod tests {
                 vec![],
             ),
             (
-                "requests.get(u, verify=False)\n",
+                "requests.get(u, verify=False, timeout=5)\n",
                 vec!["loki/tls-verification"],
             ),
             (
@@ -2105,7 +2184,7 @@ mod tests {
                 vec!["loki/tls-verification"],
             ),
             (
-                "requests.get(u, verify=True)\ndispatch(f, verify=False)\n",
+                "requests.get(u, verify=True, timeout=5)\ndispatch(f, verify=False)\n",
                 vec![],
             ),
             (
@@ -2155,5 +2234,21 @@ mod tests {
             vec!["loki/python-fixed-sleep"]
         );
         assert_eq!(check("app.py", "time.sleep(0.5)\n"), vec![] as Vec<&str>);
+        assert_eq!(
+            check("app.py", "def add(item, items=[]):\n    return items\n"),
+            vec!["loki/mutable-default-arg"]
+        );
+        assert_eq!(
+            check("app.py", "import requests\nrequests.get('https://example.com')\n"),
+            vec!["loki/requests-no-timeout"]
+        );
+        assert_eq!(
+            check("app.py", "import requests\nrequests.get('https://example.com', timeout=5)\n"),
+            vec![] as Vec<&str>
+        );
+        assert_eq!(
+            check("tests/test_a.py", "@pytest.mark.skip\ndef test_x():\n    pass\n"),
+            vec!["loki/skipped-test"]
+        );
     }
 }

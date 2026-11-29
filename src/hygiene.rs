@@ -20,13 +20,15 @@ pub const HYGIENE_ENV: &str = "LOKI_HYGIENE";
 
 /// The kinds reported by default. `dense_line`, `deep_nesting`, `cramped_layout`, `poor_naming`,
 /// `defensive_bloat`, and `wrapper_ceremony` are opt-in under `all`.
-pub const DEFAULT_KINDS: [&str; 6] = [
+pub const DEFAULT_KINDS: [&str; 8] = [
     "swallowed_error",
     "noisy_comment",
     "duplicate_block",
     "special_casing",
     "stub_placeholder",
     "dead_compat_shim",
+    "narrator_comment_wall",
+    "orphan_private_helper",
 ];
 
 /// The languages the hygiene model is trained/compiled for.
@@ -535,9 +537,108 @@ fn is_rust_real_swallowed_error(after: &str, line_no: usize) -> bool {
     false
 }
 
-/// High-precision deterministic checks for unmistakable AI-slop stubs and dead compat shims.
-/// Runs only on added lines so clean code (e.g. `self.thread.start()`, `std::optional`) never false-positives.
-fn deterministic_slop_squiggles(after: &str, added: &HashSet<usize>) -> Vec<Squiggle> {
+fn is_non_doc_comment(trimmed: &str, suffix: Option<&str>) -> bool {
+    let hash_lang = matches!(suffix, Some(".py" | ".ex" | ".exs" | ".rb" | ".sh") | None);
+    let slash_lang = matches!(
+        suffix,
+        Some(".rs" | ".go" | ".ts" | ".tsx" | ".js" | ".jsx" | ".c" | ".cc" | ".cpp" | ".h" | ".java" | ".cs" | ".zig")
+            | None
+    );
+    if hash_lang && trimmed.starts_with('#') {
+        return !trimmed.starts_with("#!") && !trimmed.starts_with("#[");
+    }
+    if slash_lang && trimmed.starts_with("//") {
+        return !trimmed.starts_with("///") && !trimmed.starts_with("//!");
+    }
+    false
+}
+
+fn is_valid_ident(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn private_helper_name<'a>(trimmed: &'a str, suffix: Option<&str>) -> Option<&'a str> {
+    if matches!(suffix, Some(".py") | None)
+        && let Some(r) = trimmed.strip_prefix("def _")
+    {
+        if r.starts_with('_') {
+            return None;
+        }
+        let name = r.split('(').next()?.trim();
+        return is_valid_ident(name).then(|| trimmed[4..4 + 1 + name.len()].trim());
+    }
+    let rest = match suffix {
+        Some(".ex" | ".exs") => trimmed.strip_prefix("defp ")?,
+        Some(".rs") => trimmed.strip_prefix("fn ")?,
+        _ => return None,
+    };
+    let name = rest.split(['(', '<', ' ']).next()?.trim();
+    if !is_valid_ident(name) || name == "main" || name.starts_with("test_") {
+        return None;
+    }
+    Some(name)
+}
+
+fn count_ident_occurrences(text: &str, ident: &str) -> usize {
+    let bytes = text.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return 0;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut count = 0usize;
+    for start in 0..=bytes.len() - needle.len() {
+        if &bytes[start..start + needle.len()] == needle {
+            let left_ok = start == 0 || !is_word(bytes[start - 1]);
+            let right_ok = start + needle.len() == bytes.len() || !is_word(bytes[start + needle.len()]);
+            if left_ok && right_ok {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn check_narrator_comment_walls(
+    lines: &[&str],
+    sorted: &[usize],
+    suffix: Option<&str>,
+    found: &mut Vec<Squiggle>,
+) {
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    let mut prev_line = 0usize;
+    for &line_no in sorted {
+        let trimmed = lines.get(line_no.saturating_sub(1)).map_or("", |l| l.trim());
+        if trimmed.is_empty() || !is_non_doc_comment(trimmed, suffix) {
+            run_len = 0;
+            prev_line = line_no;
+            continue;
+        }
+        if run_len == 0 || line_no != prev_line + 1 {
+            run_start = line_no;
+            run_len = 1;
+        } else {
+            run_len += 1;
+        }
+        if run_len == 8 {
+            found.push(Squiggle {
+                line: run_start,
+                kind: "narrator_comment_wall".into(),
+                message: "8+ contiguous newly added comment lines; trim narration or use concise docstrings".into(),
+            });
+        }
+        prev_line = line_no;
+    }
+}
+
+fn check_deterministic_line(
+    after: &str,
+    lines: &[&str],
+    line_no: usize,
+    suffix: Option<&str>,
+    found: &mut Vec<Squiggle>,
+) {
     const STUB_MARKERS: [&str; 7] = [
         "raise NotImplementedError",
         "todo!(",
@@ -555,33 +656,48 @@ fn deterministic_slop_squiggles(after: &str, added: &HashSet<usize>) -> Vec<Squi
         "_v1_old(",
         "_deprecated_old(",
     ];
+    let Some(raw) = lines.get(line_no.saturating_sub(1)) else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if STUB_MARKERS.iter().any(|m| trimmed.contains(m)) {
+        found.push(Squiggle {
+            line: line_no,
+            kind: "stub_placeholder".into(),
+            message: "Unfinished stub, placeholder elision, or hardcoded dev-secret".into(),
+        });
+    } else if COMPAT_MARKERS.iter().any(|m| lower.contains(m)) {
+        found.push(Squiggle {
+            line: line_no,
+            kind: "dead_compat_shim".into(),
+            message: "Dead legacy suffix or backwards-compatibility shim".into(),
+        });
+    } else if let Some(name) = private_helper_name(trimmed, suffix) {
+        let prev_attr = line_no >= 2 && lines[line_no - 2].trim().starts_with("#[");
+        if !prev_attr && count_ident_occurrences(after, name) == 1 {
+            found.push(Squiggle {
+                line: line_no,
+                kind: "orphan_private_helper".into(),
+                message: format!("newly added private helper `{name}` has no callers in this file"),
+            });
+        }
+    }
+}
 
+/// High-precision deterministic checks for unmistakable AI-slop stubs, dead compat shims,
+/// narrator comment walls (8+ contiguous newly added non-doc comments), and orphaned private helpers.
+fn deterministic_slop_squiggles(after: &str, added: &HashSet<usize>, suffix: Option<&str>) -> Vec<Squiggle> {
     let mut found = Vec::new();
     let lines = py::splitlines(after, false);
     let mut sorted: Vec<usize> = added.iter().copied().collect();
     sorted.sort_unstable();
+    check_narrator_comment_walls(&lines, &sorted, suffix, &mut found);
     for line_no in sorted {
-        let Some(raw) = lines.get(line_no.saturating_sub(1)) else {
-            continue;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if STUB_MARKERS.iter().any(|m| trimmed.contains(m)) {
-            found.push(Squiggle {
-                line: line_no,
-                kind: "stub_placeholder".into(),
-                message: "Unfinished stub, placeholder elision, or hardcoded dev-secret".into(),
-            });
-        } else if COMPAT_MARKERS.iter().any(|m| lower.contains(m)) {
-            found.push(Squiggle {
-                line: line_no,
-                kind: "dead_compat_shim".into(),
-                message: "Dead legacy suffix or backwards-compatibility shim".into(),
-            });
-        }
+        check_deterministic_line(after, &lines, line_no, suffix, &mut found);
     }
     found
 }
@@ -612,7 +728,7 @@ fn merged_with_added(
     let is_python = suffix.as_deref() == Some(".py");
     let is_rust = suffix.as_deref() == Some(".rs");
     let nits: Vec<&Squiggle> = nits.iter().filter(|s| added.contains(&s.line)).collect();
-    let det = deterministic_slop_squiggles(after, added);
+    let det = deterministic_slop_squiggles(after, added, suffix.as_deref());
     let model = model
         .iter()
         .filter(|s| added.contains(&s.line))
@@ -886,10 +1002,30 @@ raise NotImplementedError(\"finish me\")
 # kept for backwards compatibility
 ";
         let added: HashSet<usize> = (1..=5).collect();
-        let found = deterministic_slop_squiggles(code, &added);
+        let found = deterministic_slop_squiggles(code, &added, Some(".py"));
         assert_eq!(found.len(), 2, "expected only lines 4 and 5: {found:?}");
         assert_eq!((found[0].line, found[0].kind.as_str()), (4, "stub_placeholder"));
         assert_eq!((found[1].line, found[1].kind.as_str()), (5, "dead_compat_shim"));
+
+        let orphan_and_wall = "\
+# line 1
+# line 2
+# line 3
+# line 4
+# line 5
+# line 6
+# line 7
+# line 8
+def _unused_helper(x):
+    return x + 1
+def _used_helper(x):
+    return x + 2
+val = _used_helper(1)
+";
+        let all_lines: HashSet<usize> = (1..=13).collect();
+        let hits = deterministic_slop_squiggles(orphan_and_wall, &all_lines, Some(".py"));
+        let pairs: Vec<(usize, &str)> = hits.iter().map(|s| (s.line, s.kind.as_str())).collect();
+        assert_eq!(pairs, vec![(1, "narrator_comment_wall"), (9, "orphan_private_helper")]);
     }
 
     #[test]

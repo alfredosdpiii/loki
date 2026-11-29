@@ -528,6 +528,114 @@ fn js_suppression_rules(text: &Text, findings: &mut Vec<Finding>) {
     }
 }
 
+re!(
+    EFFECT_SWALLOWED,
+    r"\bEffect\.(?:catchAll(?:Cause)?\s*\(\s*\([^)]*\)\s*=>\s*Effect\.void\b|ignore\b|orElseSucceed\s*\(\s*\([^)]*\)\s*=>\s*(?:null|undefined|\{\}|\[\])\s*\))"
+);
+re!(
+    EFFECT_UNTAGGED_FAIL,
+    r#"\bEffect\.fail\s*\(\s*(?:new\s+Error\s*\(|['"`])"#
+);
+re!(EFFECT_GEN_OPEN, r"\bEffect\.gen\s*\(");
+re!(EFFECT_RUN_CALL, r"\bEffect\.run(?:Sync|Promise|Fork)\s*\(");
+re!(EFFECT_RAW_AWAIT, r"\bawait\b");
+re!(JS_ASYNC_MAP, r"\.map\s*\(\s*async\b");
+re!(JS_ASYNC_PROMISE_EXEC, r"\bnew\s+Promise\s*\(\s*async\b");
+re!(
+    JS_TAUTOLOGY_TEST,
+    r"\bexpect\s*\(\s*(true|false)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)"
+);
+re!(JS_SKIPPED_TEST, r"(?m)^[ \t]*(?:it|test|describe)\.skip\s*\(");
+
+fn js_effect_gen_rules(masked: &Text, findings: &mut Vec<Finding>) {
+    for found in EFFECT_GEN_OPEN.iter(masked) {
+        let open = found.end() - 1;
+        let close = crate::text::matching_close(&masked.c, open);
+        let body = Text::new(masked.sl(open, close));
+        for run in EFFECT_RUN_CALL.iter(&body) {
+            findings.push((
+                "loki/effect-run-inside-effect",
+                "Effect.runSync/runPromise/runFork called inside Effect.gen breaks fiber cancellation and structured concurrency; yield* the Effect instead".into(),
+                open + run.start(),
+            ));
+        }
+        for raw_await in EFFECT_RAW_AWAIT.iter(&body) {
+            findings.push((
+                "loki/effect-await-in-gen",
+                "raw `await` inside Effect.gen breaks laziness and typed error channels; wrap with `yield* Effect.tryPromise(...)`".into(),
+                open + raw_await.start(),
+            ));
+        }
+    }
+}
+
+fn js_async_slop_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
+    for found in JS_ASYNC_MAP.iter(masked) {
+        let line_start = text.sl(0, found.start()).rfind('\n').map_or(0, |i| i + 1);
+        let prefix = masked.sl(line_start, found.start());
+        let wrapped = ["Promise.all", "Promise.allSettled", "Promise.race", "Promise.any"]
+            .iter()
+            .any(|p| prefix.contains(p));
+        if !wrapped {
+            findings.push((
+                "loki/js-unawaited-map-async",
+                "`.map(async ...)` returns an array of unresolved Promises unless wrapped in Promise.all / Promise.allSettled".into(),
+                found.start(),
+            ));
+        }
+    }
+    for found in JS_ASYNC_PROMISE_EXEC.iter(masked) {
+        findings.push((
+            "loki/js-async-promise-executor",
+            "`new Promise(async ...)` silently drops thrown errors instead of rejecting; use an async function directly".into(),
+            found.start(),
+        ));
+    }
+}
+
+fn js_effect_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
+    for found in EFFECT_SWALLOWED.iter(masked) {
+        findings.push((
+            "loki/effect-swallowed-error",
+            "Effect error silently swallowed (catchAll -> Effect.void / ignore / orElseSucceed fallback); handle with Effect.catchTag or log the error".into(),
+            found.start(),
+        ));
+    }
+    for found in EFFECT_UNTAGGED_FAIL.iter(text) {
+        if masked.sl(found.start(), found.start() + 6) == "Effect" {
+            findings.push((
+                "loki/effect-untagged-error",
+                "Effect.fail with raw string or Error loses typed error discrimination; use Data.TaggedError or Schema.TaggedError".into(),
+                found.start(),
+            ));
+        }
+    }
+    js_effect_gen_rules(masked, findings);
+    js_async_slop_rules(text, masked, findings);
+}
+
+fn js_test_weakening_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
+    for found in JS_TAUTOLOGY_TEST.iter(masked) {
+        findings.push((
+            "loki/tautological-test",
+            "tautological assertion `expect(true).toBe(true)` always passes and tests nothing".into(),
+            found.start(),
+        ));
+    }
+    for found in JS_SKIPPED_TEST.iter(masked) {
+        let before = text.sl(0, found.start());
+        let line_prefix = before.rfind('\n').map_or("", |idx| &before[..idx]);
+        let prev_line = line_prefix.rsplit('\n').next().unwrap_or("").trim();
+        if !prev_line.starts_with("//") {
+            findings.push((
+                "loki/skipped-test",
+                "skipped test (it.skip / test.skip / describe.skip) without a preceding `//` reason comment".into(),
+                found.start(),
+            ));
+        }
+    }
+}
+
 pub fn javascript_rules(text: &Text) -> Vec<Finding> {
     let masked = mask_javascript(text);
     let mut findings: Vec<Finding> = Vec::new();
@@ -542,6 +650,8 @@ pub fn javascript_rules(text: &Text) -> Vec<Finding> {
     js_prototype_pollution_rules(text, &masked, &mut findings);
     js_misc_rules(text, &masked, &mut findings);
     js_suppression_rules(text, &mut findings);
+    js_effect_rules(text, &masked, &mut findings);
+    js_test_weakening_rules(text, &masked, &mut findings);
     findings
 }
 
@@ -890,5 +1000,26 @@ mod tests {
             check("// eslint-disable-next-line no-console\nconsole.log(1);\n"),
             vec![] as Vec<&str>
         );
+    }
+
+    #[test]
+    fn loki_js_effect_and_test_weakening_rules() {
+        let bad = Text::new(
+            "const a = Effect.gen(function* () {\n  await fetch('/x');\n  Effect.runSync(other());\n  return yield* fetchUser().pipe(Effect.catchAll(() => Effect.void));\n});\nconst b = Effect.fail(new Error('boom'));\nconst c = items.map(async (x) => send(x));\nconst d = new Promise(async (resolve) => resolve(1));\nexpect(true).toBe(true);\nit.skip('broken', () => {});\n",
+        );
+        let rules: Vec<&str> = javascript_rules(&bad).into_iter().map(|(r, _, _)| r).collect();
+        assert!(rules.contains(&"loki/effect-swallowed-error"), "{rules:?}");
+        assert!(rules.contains(&"loki/effect-run-inside-effect"), "{rules:?}");
+        assert!(rules.contains(&"loki/effect-await-in-gen"), "{rules:?}");
+        assert!(rules.contains(&"loki/effect-untagged-error"), "{rules:?}");
+        assert!(rules.contains(&"loki/js-unawaited-map-async"), "{rules:?}");
+        assert!(rules.contains(&"loki/js-async-promise-executor"), "{rules:?}");
+        assert!(rules.contains(&"loki/tautological-test"), "{rules:?}");
+        assert!(rules.contains(&"loki/skipped-test"), "{rules:?}");
+
+        let clean = Text::new(
+            "const ok = Effect.gen(function* () {\n  return yield* fetchUser().pipe(Effect.catchTag('NotFound', (e) => Effect.logWarning(e)));\n});\nconst all = await Promise.all(items.map(async (x) => send(x)));\n// tracked in #123\nit.skip('pending upstream fix', () => {});\n",
+        );
+        assert!(javascript_rules(&clean).is_empty(), "{:?}", javascript_rules(&clean));
     }
 }
