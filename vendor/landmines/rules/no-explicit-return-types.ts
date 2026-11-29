@@ -1,6 +1,26 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
+function isAllowedReturnType(annotation: ESTree.TSType): boolean {
+  if (
+    annotation.type === "TSTypePredicate" ||
+    annotation.type === "TSNeverKeyword" ||
+    annotation.type === "TSUnknownKeyword"
+  ) {
+    return true;
+  }
+  if (
+    annotation.type === "TSTypeReference" &&
+    annotation.typeName.type === "Identifier" &&
+    (annotation.typeName.name === "Promise" || annotation.typeName.name === "PromiseLike") &&
+    annotation.typeArguments?.params.length === 1 &&
+    annotation.typeArguments.params[0]?.type === "TSUnknownKeyword"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export const noExplicitReturnTypes = defineRule({
   meta: {
     type: "suggestion",
@@ -19,8 +39,7 @@ export const noExplicitReturnTypes = defineRule({
         node.body !== null &&
         node.returnType !== undefined &&
         node.returnType !== null &&
-        node.returnType.typeAnnotation.type !== "TSTypePredicate" &&
-        node.returnType.typeAnnotation.type !== "TSNeverKeyword"
+        !isAllowedReturnType(node.returnType.typeAnnotation)
       ) {
         context.report({
           node: node.returnType,

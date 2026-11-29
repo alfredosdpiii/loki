@@ -15,7 +15,9 @@ pub mod autofix;
 pub mod child;
 pub mod compat;
 pub mod config;
+pub mod color;
 pub mod daemon;
+pub mod deadcode;
 pub mod diffguard;
 pub mod elixir;
 pub mod evidence;
@@ -685,14 +687,13 @@ const HYGIENE_RETRY: &str = "Fix each note above; a wrong one passes on retry if
 
 /// The landmines plugins `loki init` installs, run in the preview when present. The structure plugin is left out:
 /// its rules read the file's real location, which the preview's copies do not have.
-const LANDMINE_PLUGINS: [&str; 3] = ["testing", "style", "types"];
-const LANDMINE_RULES: [&str; 6] = [
+const LANDMINE_PLUGINS: [&str; 2] = ["testing", "style"];
+const LANDMINE_RULES: [&str; 5] = [
     "landmines-testing/no-fixed-sleep",
     "landmines-testing/no-flake-masking",
     "landmines-testing/no-test-doubles",
     "landmines-testing/no-unsignaled-poll",
     "landmines-style/no-comments",
-    "landmines-types/no-explicit-return-types",
 ];
 
 fn landmines_dir(root: &Path) -> Option<PathBuf> {

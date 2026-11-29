@@ -168,6 +168,18 @@ fn has_typescript_target(targets: &[PathBuf]) -> bool {
     })
 }
 
+const SHAPE_BLOCK_ENERGY: f64 = 4.0;
+
+fn shape_anomaly_blocks(note: &str) -> bool {
+    let Some((_, rest)) = note.split_once("loki/shape-anomaly: System-1 code-shape energy ") else {
+        return false;
+    };
+    rest.split_whitespace()
+        .next()
+        .and_then(|num| num.parse::<f64>().ok())
+        .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
+}
+
 fn partition_hygiene_notes(
     notes: Vec<String>,
     block_shape: bool,
@@ -175,7 +187,7 @@ fn partition_hygiene_notes(
     warnings: &mut Vec<String>,
 ) {
     for note in notes {
-        if block_shape && note.contains("loki/shape-anomaly:") {
+        if block_shape && shape_anomaly_blocks(&note) {
             messages.push(note);
         } else {
             warnings.push(note);
@@ -443,20 +455,22 @@ mod tests {
     #[test]
     fn shape_anomaly_blocks_only_when_slop_block_enabled() {
         let notes = vec![
-            "app.py:12: loki/shape-anomaly: System-1 code-shape energy 3.80".to_string(),
+            "app.py:12: loki/shape-anomaly: System-1 code-shape energy 4.25 (jepa 0.80σ, file delta +3.50)".to_string(),
+            "app.py:20: loki/shape-anomaly: System-1 code-shape energy 3.60 (jepa 0.30σ, file delta +2.80)".to_string(),
             "app.py:4: loki/edit-thrash: edited 4 times".to_string(),
         ];
 
         let (mut msgs, mut warns) = (Vec::new(), Vec::new());
         partition_hygiene_notes(notes.clone(), true, &mut msgs, &mut warns);
         assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].contains("loki/shape-anomaly:"));
-        assert_eq!(warns.len(), 1);
-        assert!(warns[0].contains("loki/edit-thrash:"));
+        assert!(msgs[0].contains("energy 4.25"));
+        assert_eq!(warns.len(), 2);
+        assert!(warns.iter().any(|w| w.contains("energy 3.60")));
+        assert!(warns.iter().any(|w| w.contains("loki/edit-thrash:")));
 
         let (mut msgs, mut warns) = (Vec::new(), Vec::new());
         partition_hygiene_notes(notes, false, &mut msgs, &mut warns);
         assert!(msgs.is_empty());
-        assert_eq!(warns.len(), 2);
+        assert_eq!(warns.len(), 3);
     }
 }

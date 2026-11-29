@@ -273,6 +273,107 @@ fn mobile_and_cpp_rules(relative: &str, suffix: Option<&str>, text: &Text, out: 
     }
 }
 
+fn py_async_blocking(text: &Text, out: &mut Vec<Finding>) {
+    const BLOCKING: [&str; 9] = [
+        "time.sleep(",
+        "urllib.request.urlopen(",
+        "requests.get(",
+        "requests.post(",
+        "requests.put(",
+        "requests.delete(",
+        "requests.patch(",
+        "requests.head(",
+        "requests.request(",
+    ];
+    let mut async_indent: Option<usize> = None;
+    let mut byte_off = 0usize;
+    for raw in text.s.split_inclusive('\n') {
+        let trimmed = raw.trim();
+        let indent = raw.len() - raw.trim_start().len();
+        if trimmed.starts_with("async def ") {
+            async_indent = Some(indent);
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if async_indent.is_some_and(|ai| indent <= ai) {
+                async_indent = None;
+            }
+            if async_indent.is_some() && BLOCKING.iter().any(|b| trimmed.contains(b)) {
+                out.push((
+                    "loki/py-async-blocking",
+                    "blocking I/O or time.sleep inside `async def` stalls the event loop; use `asyncio.sleep` or an async client".into(),
+                    text.index(byte_off),
+                ));
+            }
+        }
+        byte_off += raw.len();
+    }
+}
+
+fn rust_async_blocking(text: &Text, out: &mut Vec<Finding>) {
+    let mut in_async = false;
+    let mut brace_depth = 0isize;
+    let mut byte_off = 0usize;
+    for raw in text.s.split_inclusive('\n') {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with("//") && trimmed.contains("async fn ") {
+            in_async = true;
+            brace_depth = 0;
+        }
+        if in_async {
+            brace_depth += trimmed.matches('{').count() as isize;
+            brace_depth -= trimmed.matches('}').count() as isize;
+            if trimmed.contains("thread::sleep(") {
+                out.push((
+                    "loki/rust-async-blocking",
+                    "`std::thread::sleep` inside `async fn` blocks the executor thread; use `tokio::time::sleep`".into(),
+                    text.index(byte_off),
+                ));
+            }
+            if brace_depth <= 0 && trimmed.contains('}') {
+                in_async = false;
+            }
+        }
+        byte_off += raw.len();
+    }
+}
+
+fn go_context_leak(text: &Text, out: &mut Vec<Finding>) {
+    const CTX_FNS: [&str; 3] = [
+        "context.WithTimeout(",
+        "context.WithDeadline(",
+        "context.WithCancel(",
+    ];
+    let lines: Vec<&str> = text.s.split_inclusive('\n').collect();
+    let mut byte_off = 0usize;
+    for (i, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with("//") && CTX_FNS.iter().any(|c| trimmed.contains(c)) {
+            let has_cancel = lines[i + 1..(i + 11).min(lines.len())]
+                .iter()
+                .any(|l| {
+                    let lt = l.trim();
+                    lt.starts_with("defer ") || lt.contains("cancel()")
+                });
+            if !has_cancel {
+                out.push((
+                    "loki/go-context-leak",
+                    "context cancel function not deferred within 3 lines; add `defer cancel()` to prevent timer/goroutine leaks".into(),
+                    text.index(byte_off),
+                ));
+            }
+        }
+        byte_off += raw.len();
+    }
+}
+
+fn async_concurrency_rules(suffix: Option<&str>, text: &Text, out: &mut Vec<Finding>) {
+    match suffix {
+        Some(".py") => py_async_blocking(text, out),
+        Some(".rs") => rust_async_blocking(text, out),
+        Some(".go") => go_context_leak(text, out),
+        _ => {}
+    }
+}
+
 /// Runs extra language rule packs for SQL, React/JSX, Shell/Docker, Kotlin, Swift, and C/C++.
 pub fn extra_language_rules(relative: &str, text: &Text) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -289,6 +390,7 @@ pub fn extra_language_rules(relative: &str, text: &Text) -> Vec<Finding> {
         shell_and_docker_rules(relative, text, &mut out);
     } else {
         mobile_and_cpp_rules(relative, suffix.as_deref(), text, &mut out);
+        async_concurrency_rules(suffix.as_deref(), text, &mut out);
     }
     out
 }
@@ -326,5 +428,12 @@ mod tests {
         let cpp_hits: Vec<&str> = extra_language_rules("src/a.cpp", &cpp).into_iter().map(|f| f.0).collect();
         assert!(cpp_hits.contains(&"loki/cpp-unsafe-cstr"));
         assert!(cpp_hits.contains(&"loki/cpp-swallowed-catch"));
+
+        let py = extra_language_rules("app.py", &Text::new("async def fetch():\n    time.sleep(1)\n"));
+        assert!(py.iter().any(|f| f.0 == "loki/py-async-blocking"));
+        let rs = extra_language_rules("src/a.rs", &Text::new("async fn run() {\n    std::thread::sleep(d);\n}\n"));
+        assert!(rs.iter().any(|f| f.0 == "loki/rust-async-blocking"));
+        let go = extra_language_rules("a.go", &Text::new("ctx, cancel := context.WithTimeout(bg, d)\ndoWork(ctx)\n"));
+        assert!(go.iter().any(|f| f.0 == "loki/go-context-leak"));
     }
 }

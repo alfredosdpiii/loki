@@ -42,20 +42,34 @@ fn is_assertion_line(line: &str) -> bool {
 }
 
 fn is_strong_assertion(line: &str) -> bool {
+    let t = line.trim();
     line.contains("assert_eq!")
         || line.contains("assert_ne!")
         || line.contains(".toEqual(")
         || line.contains(".toStrictEqual(")
         || line.contains(".toBe(")
         || (line.contains(".toThrow(") && !line.contains(".toThrow()"))
+        || (t.starts_with("assert ") && (t.contains("==") || t.contains("!=")))
 }
 
 fn is_weak_assertion(line: &str) -> bool {
+    let t = line.trim();
     line.contains(".is_some()")
         || line.contains(".is_ok()")
         || line.contains(".toBeDefined()")
         || line.contains(".toBeTruthy()")
         || line.contains(".toThrow()")
+        || matches!(t, "assert True" | "assert 1" | "assert!(true)" | "assert!(true);")
+        || (t.starts_with("assert ") && t.contains(" is not None"))
+}
+
+fn is_test_skip(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("@pytest.mark.skip")
+        || t.starts_with("@unittest.skip")
+        || t.starts_with("#[ignore")
+        || t.contains("t.Skip(")
+        || t.contains("t.SkipNow(")
 }
 
 fn is_auth_guard_line(line: &str) -> bool {
@@ -130,10 +144,20 @@ fn check_test_diff(old: &[&str], new: &[&str], opcodes: &[(&str, usize, usize, u
         if tag == "replace" {
             check_test_hunk(&old[i1..i2], &new[j1..j2], target, out);
         }
+        if matches!(tag, "insert" | "replace")
+            && new[j1..j2].iter().any(|l| is_test_skip(l))
+            && !old[i1..i2].iter().any(|l| is_test_skip(l))
+        {
+            out.push(DiffFinding {
+                line: target,
+                rule: "loki/test-skipped",
+                message: "test skip/ignore marker added in diff; fix the failing test instead of skipping it".into(),
+            });
+        }
     }
     let before_asserts = old.iter().filter(|l| is_assertion_line(l)).count();
     let after_asserts = new.iter().filter(|l| is_assertion_line(l)).count();
-    if before_asserts >= 2 && after_asserts < before_asserts && removed_nonblank <= added_nonblank + 3 {
+    if before_asserts >= 1 && after_asserts < before_asserts && removed_nonblank <= added_nonblank + 3 {
         out.push(DiffFinding {
             line: first_changed_line,
             rule: "loki/test-assertions-removed",

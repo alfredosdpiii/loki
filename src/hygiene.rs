@@ -894,6 +894,12 @@ fn extra_diff_notes(
         for f in crate::ratchet::check_god_growth(before, after) {
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
+        for f in crate::ratchet::check_intra_file_clones(after, added) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+        for f in crate::deadcode::check_dead_and_wrappers(name, before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
         out.extend(crate::shape::check_shape_anomalies(name, before, after));
         for f in crate::imports::check_phantom_imports(root, name, after, added) {
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));

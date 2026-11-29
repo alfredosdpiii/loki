@@ -233,6 +233,102 @@ pub fn check_cross_file_duplicates(
     out
 }
 
+const SKELETON_KEYWORDS: [&str; 22] = [
+    "if", "else", "elif", "for", "while", "match", "switch", "case", "return", "break",
+    "continue", "try", "except", "catch", "def", "fn", "func", "function", "let", "const",
+    "var", "async",
+];
+
+fn skip_quoted_chars(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) {
+    while let Some(nc) = chars.next() {
+        if nc == '\\' {
+            let _ = chars.next();
+        } else if nc == quote {
+            break;
+        }
+    }
+}
+
+fn push_ident_skeleton(first: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    let mut ident = String::from(first);
+    while chars.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+        if let Some(ch) = chars.next() {
+            ident.push(ch);
+        }
+    }
+    let is_call = chars.peek() == Some(&'(');
+    if is_call || SKELETON_KEYWORDS.contains(&ident.as_str()) {
+        out.push_str(&ident);
+    } else {
+        out.push('$');
+    }
+}
+
+fn skeleton_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            out.push('#');
+            skip_quoted_chars(&mut chars, c);
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            push_ident_skeleton(c, &mut chars, &mut out);
+        } else if c.is_ascii_digit() {
+            while chars.peek().is_some_and(|ch| ch.is_ascii_digit() || *ch == '.') {
+                let _ = chars.next();
+            }
+            out.push('#');
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Detects newly added 8-line blocks that duplicate (even with renamed variables/literals) an
+/// earlier non-overlapping block in the same file.
+pub fn check_intra_file_clones(after: &str, added_lines: &HashSet<usize>) -> Vec<RatchetFinding> {
+    const INTRA_LINES: usize = 8;
+    if added_lines.len() < INTRA_LINES {
+        return Vec::new();
+    }
+    let skels: Vec<(usize, String)> = normalized_code_lines(after)
+        .into_iter()
+        .map(|(ln, line)| (ln, skeleton_line(&line)))
+        .collect();
+    let mut seen: HashMap<u64, usize> = HashMap::new();
+    let mut out = Vec::new();
+    let mut last_flagged: Option<usize> = None;
+    for win in skels.windows(INTRA_LINES) {
+        let distinct: HashSet<&str> = win.iter().map(|(_, s)| s.as_str()).collect();
+        let total_chars: usize = win.iter().map(|(_, s)| s.len()).sum();
+        if distinct.len() < 6 || total_chars < 100 {
+            continue;
+        }
+        let h = shingle_hash(win);
+        let start_line = win[0].0;
+        let Some(&orig_line) = seen.get(&h) else {
+            seen.insert(h, start_line);
+            continue;
+        };
+        if start_line < orig_line + INTRA_LINES
+            || last_flagged.is_some_and(|prev| start_line < prev + INTRA_LINES)
+            || !win.iter().all(|(ln, _)| added_lines.contains(ln))
+        {
+            continue;
+        }
+        out.push(RatchetFinding {
+            line: start_line,
+            rule: "loki/intra-file-duplicate",
+            message: format!(
+                "newly added block is a near-duplicate of line {orig_line} in the same file; extract a parameterized helper"
+            ),
+        });
+        last_flagged = Some(start_line);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +369,15 @@ fn parse_header(raw: &str) -> Vec<String> {
         assert_eq!(dupes.len(), 1, "{dupes:?}");
         assert_eq!(dupes[0].rule, "loki/cross-file-duplicate");
         assert!(dupes[0].message.contains("src/utils.rs:1"));
+
+        let renamed = shared
+            .replace("parse_header", "parse_footer")
+            .replace("cleaned", "trimmed")
+            .replace("out", "items");
+        let combined = format!("{shared}\n{renamed}");
+        let added_second: HashSet<usize> = (13..=26).collect();
+        let intra = check_intra_file_clones(&combined, &added_second);
+        assert_eq!(intra.len(), 1, "{intra:?}");
+        assert_eq!(intra[0].rule, "loki/intra-file-duplicate");
     }
 }

@@ -105,6 +105,7 @@ pub struct FunctionShape {
     pub call_chain_density: f64,
     pub indent_jaggedness: f64,
     pub deep_block_ratio: f64,
+    pub color: crate::color::ColorMetrics,
 }
 
 /// System-1 energy judgment for one function.
@@ -152,13 +153,38 @@ fn fn_header(trimmed: &str) -> Option<(String, usize)> {
     Some((name.to_string(), param_count))
 }
 
+fn strip_string_literals(trimmed: &str) -> String {
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            out.push(b as char);
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            if i < bytes.len() {
+                out.push(b as char);
+                i += 1;
+            }
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn branch_count(trimmed: &str) -> usize {
     const KWS: [&str; 8] = [
         "if ", "elif ", "else if ", "for ", "while ", "match ", "case ", "catch ",
     ];
-    KWS.iter().filter(|&&kw| trimmed.contains(kw)).count()
-        + trimmed.matches("\x26\x26").count()
-        + trimmed.matches("\x7c\x7c").count()
+    let masked = strip_string_literals(trimmed);
+    KWS.iter().filter(|&&kw| masked.contains(kw)).count()
+        + masked.matches("\x26\x26").count()
+        + masked.matches("\x7c\x7c").count()
 }
 
 fn is_comment(trimmed: &str) -> bool {
@@ -226,11 +252,12 @@ fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) 
         let depth = indent_level(raw).saturating_sub(base_indent);
         max_nest = max_nest.max(depth);
         nest_sum += depth;
+        let masked = strip_string_literals(trimmed);
         cc += branch_count(trimmed);
         if trimmed.starts_with("return ") && depth >= 1 {
             early_ret += 1;
         }
-        tally_flow(trimmed, depth, prev_depth, &mut flow);
+        tally_flow(&masked, depth, prev_depth, &mut flow);
         prev_depth = depth;
     }
     let denom = sloc.max(1) as f64;
@@ -253,6 +280,7 @@ fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) 
         call_chain_density: flow.call_chains as f64 / denom,
         indent_jaggedness: flow.indent_changes as f64 / denom,
         deep_block_ratio: flow.deep_lines as f64 / denom,
+        color: crate::color::measure_color(body),
     }
 }
 
@@ -340,6 +368,9 @@ pub fn score_shape(s: &FunctionShape) -> (f64, Vec<String>) {
         .into_iter()
         .map(|(_, val, mu, sigma, label)| (((val - mu) / sigma).max(0.0), label))
         .collect();
+    if let Some(color_hit) = crate::color::color_energy(s.sloc, &s.color) {
+        z_list.push(color_hit);
+    }
     let sum_sq: f64 = z_list.iter().map(|(z, _)| z * z).sum();
     let energy = sum_sq.sqrt();
     z_list.sort_by(|a, b| b.0.total_cmp(&a.0));

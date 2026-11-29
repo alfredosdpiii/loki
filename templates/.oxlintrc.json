@@ -59,20 +59,28 @@
     }
   ],
   "rules": {
+    "eqeqeq": "error",
     "no-empty": "error",
     "no-empty-function": "warn",
+    "no-eval": "error",
+    "no-throw-literal": "error",
     "no-async-promise-executor": "error",
     "no-promise-executor-return": "error",
     "no-unsafe-finally": "error",
     "no-unsafe-optional-chaining": "error",
     "no-constant-binary-expression": "error",
     "no-debugger": "error",
+    "import/no-self-import": "error",
+    "import/consistent-type-specifier-style": ["error", "prefer-top-level"],
+    "typescript/consistent-type-imports": "error",
+    "typescript/no-confusing-non-null-assertion": "error",
     "typescript/no-explicit-any": "warn",
     "typescript/no-non-null-assertion": "warn",
     "typescript/ban-ts-comment": ["error", { "ts-expect-error": "allow-with-description", "ts-ignore": true, "ts-nocheck": true }],
     "typescript/consistent-type-assertions": ["warn", { "assertionStyle": "as", "objectLiteralTypeAssertions": "never" }],
     "promise/catch-or-return": "warn",
     "promise/no-nesting": "warn",
+    "unicorn/prefer-set-has": "error",
     "unicorn/prefer-structured-clone": "warn",
     "jest/no-disabled-tests": "error",
     "vitest/no-disabled-tests": "error",
@@ -87,7 +95,7 @@
     "landmines-structure/colocated-tests": "error",
     "landmines-structure/package-exports": "error",
     "landmines-structure/test-file-names": "error",
-    "landmines-types/no-explicit-return-types": "error",
+    "landmines-types/no-explicit-return-types": "warn",
     "anti-slop/no-array-filter-map": "warn",
     "anti-slop/no-barrel-reexport-star": "warn",
     "anti-slop/no-boolean-flag-params": "warn",
@@ -125,5 +133,17 @@
     "react-you-might-not-need-an-effect/no-chain-state-updates": "warn",
     "react-you-might-not-need-an-effect/no-event-handler": "warn",
     "unicorn/no-array-sort": "warn"
-  }
+  },
+  "overrides": [
+    {
+      "files": [
+        "**/*.{test,spec,integration,e2e}.{ts,tsx,mts,cts}",
+        "**/__tests__/**/*.{ts,tsx,mts,cts}"
+      ],
+      "rules": {
+        "typescript/no-explicit-any": "off",
+        "typescript/no-non-null-assertion": "off"
+      }
+    }
+  ]
 }

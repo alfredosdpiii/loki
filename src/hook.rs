@@ -1390,13 +1390,16 @@ fn oxlint_violations(
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let binary = resolve_tool(root, "oxlint").unwrap_or_else(|| "None".into());
-    let command: Vec<String> = vec![
+    let mut command: Vec<String> = vec![
         binary,
         "--fix".into(),
         "--format".into(),
         "unix".into(),
-        display.into(),
     ];
+    if resolve_tool(root, "tsgolint").is_some() || resolve_tool(root, "tsrs").is_some() {
+        command.push("--type-aware".into());
+    }
+    command.push(display.into());
     let result = deadline
         .timeout()
         .and_then(|t| proc::run(&command, root, None, &[], t).map_err(CheckError::from));
