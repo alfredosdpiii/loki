@@ -42,7 +42,10 @@ pub fn shape_vector(s: &FunctionShape) -> [f32; FEATURE_DIM] {
     ]
 }
 
-fn sibling_stats(vecs: &[[f32; FEATURE_DIM]], skip: usize) -> ([f32; FEATURE_DIM], [f32; FEATURE_DIM]) {
+fn sibling_stats(
+    vecs: &[[f32; FEATURE_DIM]],
+    skip: usize,
+) -> ([f32; FEATURE_DIM], [f32; FEATURE_DIM]) {
     let n = vecs.len().saturating_sub(1).max(1) as f32;
     let mut mean = [0.0f32; FEATURE_DIM];
     for (_, v) in vecs.iter().enumerate().filter(|(i, _)| *i != skip) {
@@ -67,7 +70,11 @@ fn sibling_stats(vecs: &[[f32; FEATURE_DIM]], skip: usize) -> ([f32; FEATURE_DIM
 pub fn context_vector(shapes: &[FunctionShape], idx: usize) -> [f32; CONTEXT_DIM] {
     let vecs: Vec<[f32; FEATURE_DIM]> = shapes.iter().map(shape_vector).collect();
     let (mean, std) = sibling_stats(&vecs, idx);
-    let prev = idx.checked_sub(1).and_then(|i| vecs.get(i)).copied().unwrap_or(mean);
+    let prev = idx
+        .checked_sub(1)
+        .and_then(|i| vecs.get(i))
+        .copied()
+        .unwrap_or(mean);
     let next = vecs.get(idx + 1).copied().unwrap_or(mean);
     let mut out = [0.0f32; CONTEXT_DIM];
     out[0..18].copy_from_slice(&mean);
@@ -137,13 +144,18 @@ fn fn_header(trimmed: &str) -> Option<(String, usize)> {
     let param_count = if params_slice.is_empty() {
         0
     } else {
-        params_slice.split(',').filter(|p| !p.trim().is_empty()).count()
+        params_slice
+            .split(',')
+            .filter(|p| !p.trim().is_empty())
+            .count()
     };
     Some((name.to_string(), param_count))
 }
 
 fn branch_count(trimmed: &str) -> usize {
-    const KWS: [&str; 8] = ["if ", "elif ", "else if ", "for ", "while ", "match ", "case ", "catch "];
+    const KWS: [&str; 8] = [
+        "if ", "elif ", "else if ", "for ", "while ", "match ", "case ", "catch ",
+    ];
     KWS.iter().filter(|&&kw| trimmed.contains(kw)).count()
         + trimmed.matches("\x26\x26").count()
         + trimmed.matches("\x7c\x7c").count()
@@ -186,14 +198,16 @@ fn tally_flow(trimmed: &str, depth: usize, prev_depth: usize, f: &mut FlowCounts
     }
     f.try_catch += usize::from(CATCHES.iter().any(|p| trimmed.contains(p)));
     f.assigns += usize::from(ASSIGNS.iter().any(|p| trimmed.starts_with(p)));
-    f.call_chains += usize::from(trimmed.matches('.').count() >= 2 || trimmed.matches('(').count() >= 2);
+    f.call_chains +=
+        usize::from(trimmed.matches('.').count() >= 2 || trimmed.matches('(').count() >= 2);
     f.guards += usize::from(depth == 1 && trimmed.starts_with("return "));
 }
 
 fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) -> FunctionShape {
     let base_indent = body.first().map_or(0, |l| indent_level(l));
     let (mut sloc, mut cc, mut max_nest, mut nest_sum) = (0usize, 1usize, 0usize, 0usize);
-    let (mut early_ret, mut comments, mut long_lines, mut prev_depth) = (0usize, 0usize, 0usize, 0usize);
+    let (mut early_ret, mut comments, mut long_lines, mut prev_depth) =
+        (0usize, 0usize, 0usize, 0usize);
     let mut flow = FlowCounts::default();
 
     for &raw in body {
@@ -267,7 +281,12 @@ pub fn extract_shapes(text: &str) -> Vec<FunctionShape> {
                 break;
             }
         }
-        out.push(finalize_shape(name.clone(), start + 1, *params, &lines[*start..end]));
+        out.push(finalize_shape(
+            name.clone(),
+            start + 1,
+            *params,
+            &lines[*start..end],
+        ));
     }
     out
 }
@@ -280,12 +299,42 @@ pub fn score_shape(s: &FunctionShape) -> (f64, Vec<String>) {
     }
     let cc_density = s.cc as f64 / s.sloc.max(1) as f64;
     let axes: [(&str, f64, f64, f64, String); 6] = [
-        ("sloc", s.sloc as f64, 30.0, 25.0, format!("sloc={}", s.sloc)),
+        (
+            "sloc",
+            s.sloc as f64,
+            30.0,
+            25.0,
+            format!("sloc={}", s.sloc),
+        ),
         ("cc", s.cc as f64, 6.0, 4.0, format!("cc={}", s.cc)),
-        ("nesting", s.max_nesting as f64, 3.0, 1.5, format!("nesting={}", s.max_nesting)),
-        ("params", s.param_count as f64, 4.0, 2.0, format!("params={}", s.param_count)),
-        ("branch_density", cc_density, 0.25, 0.15, format!("branch_density={cc_density:.2}")),
-        ("long_lines", s.long_line_ratio, 0.25, 0.20, format!("long_lines={:.0}%", s.long_line_ratio * 100.0)),
+        (
+            "nesting",
+            s.max_nesting as f64,
+            3.0,
+            1.5,
+            format!("nesting={}", s.max_nesting),
+        ),
+        (
+            "params",
+            s.param_count as f64,
+            4.0,
+            2.0,
+            format!("params={}", s.param_count),
+        ),
+        (
+            "branch_density",
+            cc_density,
+            0.25,
+            0.15,
+            format!("branch_density={cc_density:.2}"),
+        ),
+        (
+            "long_lines",
+            s.long_line_ratio,
+            0.25,
+            0.20,
+            format!("long_lines={:.0}%", s.long_line_ratio * 100.0),
+        ),
     ];
     let mut z_list: Vec<(f64, String)> = axes
         .into_iter()
@@ -325,7 +374,11 @@ pub fn judge_file(text: &str) -> Vec<ShapeJudgment> {
             } else {
                 0.0
             };
-            let energy = if base_e > 0.0 { base_e + 0.5 * jepa_z } else { 0.0 };
+            let energy = if base_e > 0.0 {
+                base_e + 0.5 * jepa_z
+            } else {
+                0.0
+            };
             (s.clone(), energy, jepa_z, axes)
         })
         .collect();
@@ -354,12 +407,13 @@ pub fn check_shape_anomalies(relative: &str, before: &str, after: &str) -> Vec<S
         let prev = old_energies.get(&j.shape.name).copied().unwrap_or(0.0);
         let regressed = j.energy >= ANOMALY_ENERGY_THRESHOLD
             && j.energy >= prev + 1.0
-            && (j.context_delta >= CONTEXT_DELTA_THRESHOLD || j.energy >= ANOMALY_ENERGY_THRESHOLD + 1.2);
+            && (j.context_delta >= CONTEXT_DELTA_THRESHOLD
+                || j.energy >= ANOMALY_ENERGY_THRESHOLD + 1.2);
         if regressed {
             let axes = j.top_axes.join(", ");
             notes.push(format!(
-                "{relative}:{}: loki/shape-anomaly: System-1 code-shape energy {:.2} (file delta +{:.2}) on `{}` [{axes}]; simplify nesting/branching or split helper",
-                j.shape.line, j.energy, j.context_delta, j.shape.name
+                "{relative}:{}: loki/shape-anomaly: System-1 code-shape energy {:.2} (jepa {:.2}σ, file delta +{:.2}) on `{}` [{axes}]; simplify nesting/branching or split helper",
+                j.shape.line, j.energy, j.jepa_z, j.context_delta, j.shape.name
             ));
         }
     }
@@ -392,7 +446,11 @@ pub fn format_judgments(items: &[(String, Vec<ShapeJudgment>)], as_json: bool) -
     for (file, list) in items {
         for j in list {
             if j.energy >= 2.0 {
-                let tag = if j.energy >= ANOMALY_ENERGY_THRESHOLD { "ANOMALY" } else { "elevated" };
+                let tag = if j.energy >= ANOMALY_ENERGY_THRESHOLD {
+                    "ANOMALY"
+                } else {
+                    "elevated"
+                };
                 out.push_str(&format!(
                     "{file}:{}: [{tag} E={:.2} JEPA={:.2}σ Δ=+{:.2}] `{}` ({})\n",
                     j.shape.line,

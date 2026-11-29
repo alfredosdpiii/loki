@@ -101,7 +101,11 @@ pub type Preview<'a> = (&'a str, &'a Value);
 
 /// `loki --root ROOT protect --file F... [--preview HOST]`: refuse protected or out-of-root targets, then preview
 /// the write.
-pub fn protect(root: &Path, files: &[String], preview: Option<Preview>) -> Result<Report, CheckError> {
+pub fn protect(
+    root: &Path,
+    files: &[String],
+    preview: Option<Preview>,
+) -> Result<Report, CheckError> {
     let root = resolve(root);
     let config = load(&root).inspect_err(|error| failure_evidence(error, "invalid-policy"))?;
     protect_with(&root, &config, files, preview)
@@ -164,20 +168,52 @@ fn has_typescript_target(targets: &[PathBuf]) -> bool {
     })
 }
 
-fn collect_written_hygiene(root: &Path, config: &Config, targets: &[PathBuf], warnings: &mut Vec<String>) {
+fn partition_hygiene_notes(
+    notes: Vec<String>,
+    block_shape: bool,
+    messages: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    for note in notes {
+        if block_shape && note.contains("loki/shape-anomaly:") {
+            messages.push(note);
+        } else {
+            warnings.push(note);
+        }
+    }
+}
+
+fn collect_written_hygiene(
+    root: &Path,
+    config: &Config,
+    targets: &[PathBuf],
+    messages: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CheckError> {
     let env_level = std::env::var(crate::hygiene::HYGIENE_ENV).ok();
     let level = crate::hygiene::level(env_level.as_deref(), config);
     if level == crate::hygiene::Level::Off {
-        return;
+        return Ok(());
     }
     let relatives: Vec<String> = targets
         .iter()
-        .filter_map(|p| p.strip_prefix(root).ok().map(|r| r.to_string_lossy().into_owned()))
+        .filter_map(|p| {
+            p.strip_prefix(root)
+                .ok()
+                .map(|r| r.to_string_lossy().into_owned())
+        })
         .collect();
     if relatives.is_empty() {
-        return;
+        return Ok(());
     }
-    warnings.extend(crate::hygiene::written(root, &relatives, level));
+    let block_shape = config::slop_block(config).map_err(CheckError::Value)?;
+    partition_hygiene_notes(
+        crate::hygiene::written(root, &relatives, level),
+        block_shape,
+        messages,
+        warnings,
+    );
+    Ok(())
 }
 
 fn collect_written_slop(
@@ -251,7 +287,11 @@ fn run_stage(
     }
 }
 
-fn apply_stage(out: StageOut, messages: &mut Vec<String>, warnings: &mut Vec<String>) -> Result<(), CheckError> {
+fn apply_stage(
+    out: StageOut,
+    messages: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CheckError> {
     if let Some(ev) = out.evidence {
         crate::evidence::merge(ev);
     }
@@ -273,7 +313,11 @@ fn run_parallel_hook_checks(
     let ts_deadline = deadline.capped(12.0);
     let stages = std::thread::scope(|s| {
         let ts = run_ts.then(|| {
-            s.spawn(move || run_stage(recording, |w| crate::typescript::typescript_findings(root, config, ts_deadline, w)))
+            s.spawn(move || {
+                run_stage(recording, |w| {
+                    crate::typescript::typescript_findings(root, config, ts_deadline, w)
+                })
+            })
         });
         let slop = s.spawn(move || {
             run_stage(recording, |w| {
@@ -284,11 +328,16 @@ fn run_parallel_hook_checks(
         });
         let hyg = s.spawn(move || {
             run_stage(recording, |w| {
-                collect_written_hygiene(root, config, targets, w);
-                Ok(Vec::new())
+                let mut m = Vec::new();
+                collect_written_hygiene(root, config, targets, &mut m, w)?;
+                Ok(m)
             })
         });
-        let tgt = s.spawn(move || run_stage(recording, |w| check_targets(root, config, targets, python, deadline, w)));
+        let tgt = s.spawn(move || {
+            run_stage(recording, |w| {
+                check_targets(root, config, targets, python, deadline, w)
+            })
+        });
         [
             ts.map(|h| h.join().expect("typescript hook thread")),
             Some(slop.join().expect("slop hook thread")),
@@ -356,7 +405,11 @@ pub fn hook(root: &Path, files: &[String], python: Option<&str>) -> Result<Repor
 }
 
 /// The protected-path refusals for `paths`.
-pub fn protected(root: &Path, config: &Config, paths: &[String]) -> Result<Vec<String>, CheckError> {
+pub fn protected(
+    root: &Path,
+    config: &Config,
+    paths: &[String],
+) -> Result<Vec<String>, CheckError> {
     let mut messages = Vec::new();
     for path in paths {
         messages.extend(protect_path(path, root, config)?);
@@ -381,4 +434,29 @@ pub fn protect_violations(
         )?);
     }
     Ok(messages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::partition_hygiene_notes;
+
+    #[test]
+    fn shape_anomaly_blocks_only_when_slop_block_enabled() {
+        let notes = vec![
+            "app.py:12: loki/shape-anomaly: System-1 code-shape energy 3.80".to_string(),
+            "app.py:4: loki/edit-thrash: edited 4 times".to_string(),
+        ];
+
+        let (mut msgs, mut warns) = (Vec::new(), Vec::new());
+        partition_hygiene_notes(notes.clone(), true, &mut msgs, &mut warns);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].contains("loki/shape-anomaly:"));
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("loki/edit-thrash:"));
+
+        let (mut msgs, mut warns) = (Vec::new(), Vec::new());
+        partition_hygiene_notes(notes, false, &mut msgs, &mut warns);
+        assert!(msgs.is_empty());
+        assert_eq!(warns.len(), 2);
+    }
 }
