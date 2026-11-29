@@ -535,6 +535,57 @@ fn is_rust_real_swallowed_error(after: &str, line_no: usize) -> bool {
     false
 }
 
+/// High-precision deterministic checks for unmistakable AI-slop stubs and dead compat shims.
+/// Runs only on added lines so clean code (e.g. `self.thread.start()`, `std::optional`) never false-positives.
+fn deterministic_slop_squiggles(after: &str, added: &HashSet<usize>) -> Vec<Squiggle> {
+    const STUB_MARKERS: [&str; 7] = [
+        "raise NotImplementedError",
+        "todo!(",
+        "unimplemented!(",
+        "// ... rest of",
+        "# ... rest of",
+        "\"dev-secret",
+        "'dev-secret",
+    ];
+    const COMPAT_MARKERS: [&str; 6] = [
+        "kept for backwards compatibility",
+        "kept for backward compatibility",
+        "_legacy_old(",
+        "_old_backup(",
+        "_v1_old(",
+        "_deprecated_old(",
+    ];
+
+    let mut found = Vec::new();
+    let lines = py::splitlines(after, false);
+    let mut sorted: Vec<usize> = added.iter().copied().collect();
+    sorted.sort_unstable();
+    for line_no in sorted {
+        let Some(raw) = lines.get(line_no.saturating_sub(1)) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if STUB_MARKERS.iter().any(|m| trimmed.contains(m)) {
+            found.push(Squiggle {
+                line: line_no,
+                kind: "stub_placeholder".into(),
+                message: "Unfinished stub, placeholder elision, or hardcoded dev-secret".into(),
+            });
+        } else if COMPAT_MARKERS.iter().any(|m| lower.contains(m)) {
+            found.push(Squiggle {
+                line: line_no,
+                kind: "dead_compat_shim".into(),
+                message: "Dead legacy suffix or backwards-compatibility shim".into(),
+            });
+        }
+    }
+    found
+}
+
 fn note(name: &str, after: &str, tool: &str, squiggle: &Squiggle) -> String {
     let line = crate::hook::line_text(after, squiggle.line as i64);
     let snippet: String = line.chars().take(SNIPPET_CHARS).collect();
@@ -561,6 +612,7 @@ fn merged_with_added(
     let is_python = suffix.as_deref() == Some(".py");
     let is_rust = suffix.as_deref() == Some(".rs");
     let nits: Vec<&Squiggle> = nits.iter().filter(|s| added.contains(&s.line)).collect();
+    let det = deterministic_slop_squiggles(after, added);
     let model = model
         .iter()
         .filter(|s| added.contains(&s.line))
@@ -568,9 +620,11 @@ fn merged_with_added(
         .filter(|s| !(moved.contains(&s.line) && is_refactor_noisy_kind(&s.kind)))
         .filter(|s| !(is_python && s.kind == "swallowed_error" && !is_python_real_swallowed_error(after, s.line)))
         .filter(|s| !(is_rust && s.kind == "swallowed_error" && !is_rust_real_swallowed_error(after, s.line)))
-        .filter(|s| !nits.iter().any(|n| n.line == s.line && n.kind == s.kind));
+        .filter(|s| !nits.iter().any(|n| n.line == s.line && n.kind == s.kind))
+        .filter(|s| !det.iter().any(|d| d.line == s.line && d.kind == s.kind));
     nits.iter()
         .map(|s| note(name, after, "nits", s))
+        .chain(det.iter().map(|s| note(name, after, "hygiene", s)))
         .chain(model.map(|s| note(name, after, "hygiene", s)))
         .collect()
 }
@@ -821,6 +875,22 @@ fn score_active(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deterministic_slop_catches_real_stubs_and_ignores_normal_code() {
+        let code = "\
+self.thread.start()
+cls.source = f\"/tmp/{name}\"
+static Value put(const std::optional<T>& x){return x?encode(*x):Value{};}
+raise NotImplementedError(\"finish me\")
+# kept for backwards compatibility
+";
+        let added: HashSet<usize> = (1..=5).collect();
+        let found = deterministic_slop_squiggles(code, &added);
+        assert_eq!(found.len(), 2, "expected only lines 4 and 5: {found:?}");
+        assert_eq!((found[0].line, found[0].kind.as_str()), (4, "stub_placeholder"));
+        assert_eq!((found[1].line, found[1].kind.as_str()), (5, "dead_compat_shim"));
+    }
 
     #[test]
     fn rust_swallowed_error_ignores_normal_let_and_cleanup_keeps_discards() {
