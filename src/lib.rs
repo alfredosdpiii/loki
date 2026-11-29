@@ -27,6 +27,7 @@ pub mod hygiene_model;
 pub mod imports;
 pub mod init;
 pub mod installation;
+pub mod jepa;
 pub mod jsrules;
 pub mod langrules;
 pub mod learned;

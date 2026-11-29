@@ -5,18 +5,17 @@
 
 use crate::py;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
 
-pub const FEATURE_DIM: usize = 10;
-pub const CONTEXT_DIM: usize = 40;
+pub const FEATURE_DIM: usize = 18;
+pub const CONTEXT_DIM: usize = 72;
 
 /// Thresholds calibrated so clean idiomatic functions sit at energy ~0..2 and anomalous
 /// AI-slop shapes (bolted-on God functions, deep defensive nesting, dense branching) spike > 3.2.
 const ANOMALY_ENERGY_THRESHOLD: f64 = 3.2;
 const CONTEXT_DELTA_THRESHOLD: f64 = 1.6;
 
-/// Canonical 10-D identifier-blind structural shape vector for a function (used by both
-/// Code-JEPA training and pure-Rust inference).
+/// Canonical 18-D identifier-blind structural + control-flow shape vector for a function
+/// (used by both Code-JEPA v2 training and pure-Rust inference).
 pub fn shape_vector(s: &FunctionShape) -> [f32; FEATURE_DIM] {
     let sloc = s.sloc.max(1) as f32;
     let cc = s.cc.max(1) as f32;
@@ -32,6 +31,14 @@ pub fn shape_vector(s: &FunctionShape) -> [f32; FEATURE_DIM] {
         s.comment_ratio as f32,
         s.long_line_ratio as f32,
         cc / nest,
+        s.guard_density as f32,
+        s.loop_density as f32,
+        s.nested_loop_ratio as f32,
+        s.try_catch_density as f32,
+        s.assign_density as f32,
+        s.call_chain_density as f32,
+        s.indent_jaggedness as f32,
+        s.deep_block_ratio as f32,
     ]
 }
 
@@ -55,7 +62,7 @@ fn sibling_stats(vecs: &[[f32; FEATURE_DIM]], skip: usize) -> ([f32; FEATURE_DIM
     (mean, std)
 }
 
-/// Builds the 40-D surrounding-file context vector `[sibling_mean, sibling_std, prev_fn, next_fn]`
+/// Builds the 72-D surrounding-file context vector `[sibling_mean, sibling_std, prev_fn, next_fn]`
 /// for function `idx` inside `shapes`.
 pub fn context_vector(shapes: &[FunctionShape], idx: usize) -> [f32; CONTEXT_DIM] {
     let vecs: Vec<[f32; FEATURE_DIM]> = shapes.iter().map(shape_vector).collect();
@@ -63,108 +70,14 @@ pub fn context_vector(shapes: &[FunctionShape], idx: usize) -> [f32; CONTEXT_DIM
     let prev = idx.checked_sub(1).and_then(|i| vecs.get(i)).copied().unwrap_or(mean);
     let next = vecs.get(idx + 1).copied().unwrap_or(mean);
     let mut out = [0.0f32; CONTEXT_DIM];
-    out[0..10].copy_from_slice(&mean);
-    out[10..20].copy_from_slice(&std);
-    out[20..30].copy_from_slice(&prev);
-    out[30..40].copy_from_slice(&next);
+    out[0..18].copy_from_slice(&mean);
+    out[18..36].copy_from_slice(&std);
+    out[36..54].copy_from_slice(&prev);
+    out[54..72].copy_from_slice(&next);
     out
 }
 
-struct DenseLayer {
-    in_dim: usize,
-    out_dim: usize,
-    w: Vec<f32>,
-    b: Vec<f32>,
-}
-
-impl DenseLayer {
-    fn from_json(v: &Value) -> Option<Self> {
-        let in_dim = v.get("in")?.as_u64()? as usize;
-        let out_dim = v.get("out")?.as_u64()? as usize;
-        let w: Vec<f32> = v.get("w")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-        let b: Vec<f32> = v.get("b")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-        (w.len() == in_dim * out_dim && b.len() == out_dim).then_some(Self { in_dim, out_dim, w, b })
-    }
-
-    fn forward(&self, x: &[f32]) -> Vec<f32> {
-        let mut y = self.b.clone();
-        for o in 0..self.out_dim {
-            let row = &self.w[o * self.in_dim..(o + 1) * self.in_dim];
-            let mut sum = y[o];
-            for i in 0..self.in_dim {
-                sum += row[i] * x[i];
-            }
-            y[o] = sum;
-        }
-        y
-    }
-}
-
-struct JepaModel {
-    ctx_mean: Vec<f32>,
-    ctx_std: Vec<f32>,
-    tgt_mean: Vec<f32>,
-    tgt_std: Vec<f32>,
-    ctx_l1: DenseLayer,
-    ctx_l2: DenseLayer,
-    ema_l1: DenseLayer,
-    ema_l2: DenseLayer,
-    pred_l1: DenseLayer,
-    pred_l2: DenseLayer,
-    val_mean: f32,
-    val_std: f32,
-}
-
-impl JepaModel {
-    fn from_str(raw: &str) -> Option<Self> {
-        let v: Value = serde_json::from_str(raw).ok()?;
-        let arr = |k: &str| -> Option<Vec<f32>> {
-            Some(v.get(k)?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
-        };
-        Some(Self {
-            ctx_mean: arr("ctx_mean")?,
-            ctx_std: arr("ctx_std")?,
-            tgt_mean: arr("tgt_mean")?,
-            tgt_std: arr("tgt_std")?,
-            ctx_l1: DenseLayer::from_json(v.get("ctx_l1")?)?,
-            ctx_l2: DenseLayer::from_json(v.get("ctx_l2")?)?,
-            ema_l1: DenseLayer::from_json(v.get("ema_l1")?)?,
-            ema_l2: DenseLayer::from_json(v.get("ema_l2")?)?,
-            pred_l1: DenseLayer::from_json(v.get("pred_l1")?)?,
-            pred_l2: DenseLayer::from_json(v.get("pred_l2")?)?,
-            val_mean: v.get("val_mean")?.as_f64()? as f32,
-            val_std: v.get("val_std")?.as_f64()?.max(1e-4) as f32,
-        })
-    }
-
-    fn silu(x: &[f32]) -> Vec<f32> {
-        x.iter().map(|&v| v / (1.0 + (-v).exp())).collect()
-    }
-
-    fn l2_norm(x: &[f32]) -> Vec<f32> {
-        let n = x.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-        x.iter().map(|v| v / n).collect()
-    }
-
-    fn energy_z(&self, ctx: &[f32; CONTEXT_DIM], tgt: &[f32; FEATURE_DIM]) -> f64 {
-        let c: Vec<f32> = (0..CONTEXT_DIM)
-            .map(|i| ((ctx[i] - self.ctx_mean[i]) / self.ctx_std[i]).clamp(-6.0, 6.0))
-            .collect();
-        let t: Vec<f32> = (0..FEATURE_DIM)
-            .map(|i| ((tgt[i] - self.tgt_mean[i]) / self.tgt_std[i]).clamp(-6.0, 6.0))
-            .collect();
-        let zc = Self::l2_norm(&self.ctx_l2.forward(&Self::silu(&self.ctx_l1.forward(&c))));
-        let zp = Self::l2_norm(&self.pred_l2.forward(&Self::silu(&self.pred_l1.forward(&zc))));
-        let ze = Self::l2_norm(&self.ema_l2.forward(&Self::silu(&self.ema_l1.forward(&t))));
-        let dist = zp.iter().zip(&ze).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
-        f64::from(((dist - self.val_mean) / self.val_std).max(0.0))
-    }
-}
-
-static JEPA_WEIGHTS_JSON: &str = include_str!("../vendor/shape/jepa_weights.json");
-static JEPA: LazyLock<Option<JepaModel>> = LazyLock::new(|| JepaModel::from_str(JEPA_WEIGHTS_JSON));
-
-/// Canonical structural shape metrics for a single function (identifier-blind).
+/// Canonical structural + control-flow shape metrics for a single function (identifier-blind).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionShape {
     pub name: String,
@@ -177,6 +90,14 @@ pub struct FunctionShape {
     pub param_count: usize,
     pub comment_ratio: f64,
     pub long_line_ratio: f64,
+    pub guard_density: f64,
+    pub loop_density: f64,
+    pub nested_loop_ratio: f64,
+    pub try_catch_density: f64,
+    pub assign_density: f64,
+    pub call_chain_density: f64,
+    pub indent_jaggedness: f64,
+    pub deep_block_ratio: f64,
 }
 
 /// System-1 energy judgment for one function.
@@ -241,10 +162,39 @@ fn indent_level(raw: &str) -> usize {
     spaces / 4
 }
 
+#[derive(Default)]
+struct FlowCounts {
+    loops: usize,
+    nested_loops: usize,
+    try_catch: usize,
+    assigns: usize,
+    call_chains: usize,
+    indent_changes: usize,
+    deep_lines: usize,
+    guards: usize,
+}
+
+fn tally_flow(trimmed: &str, depth: usize, prev_depth: usize, f: &mut FlowCounts) {
+    const LOOPS: [&str; 3] = ["for ", "while ", "loop {"];
+    const CATCHES: [&str; 4] = ["try", "catch ", "except", "rescue"];
+    const ASSIGNS: [&str; 3] = ["let ", "const ", "var "];
+    f.indent_changes += usize::from(depth != prev_depth);
+    f.deep_lines += usize::from(depth >= 3);
+    if LOOPS.iter().any(|p| trimmed.starts_with(p)) {
+        f.loops += 1;
+        f.nested_loops += usize::from(depth >= 2);
+    }
+    f.try_catch += usize::from(CATCHES.iter().any(|p| trimmed.contains(p)));
+    f.assigns += usize::from(ASSIGNS.iter().any(|p| trimmed.starts_with(p)));
+    f.call_chains += usize::from(trimmed.matches('.').count() >= 2 || trimmed.matches('(').count() >= 2);
+    f.guards += usize::from(depth == 1 && trimmed.starts_with("return "));
+}
+
 fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) -> FunctionShape {
     let base_indent = body.first().map_or(0, |l| indent_level(l));
     let (mut sloc, mut cc, mut max_nest, mut nest_sum) = (0usize, 1usize, 0usize, 0usize);
-    let (mut early_ret, mut comments, mut long_lines) = (0usize, 0usize, 0usize);
+    let (mut early_ret, mut comments, mut long_lines, mut prev_depth) = (0usize, 0usize, 0usize, 0usize);
+    let mut flow = FlowCounts::default();
 
     for &raw in body {
         let trimmed = raw.trim();
@@ -266,6 +216,8 @@ fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) 
         if trimmed.starts_with("return ") && depth >= 1 {
             early_ret += 1;
         }
+        tally_flow(trimmed, depth, prev_depth, &mut flow);
+        prev_depth = depth;
     }
     let denom = sloc.max(1) as f64;
     FunctionShape {
@@ -279,6 +231,14 @@ fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) 
         param_count,
         comment_ratio: comments as f64 / (sloc + comments).max(1) as f64,
         long_line_ratio: long_lines as f64 / denom,
+        guard_density: flow.guards as f64 / denom,
+        loop_density: flow.loops as f64 / denom,
+        nested_loop_ratio: flow.nested_loops as f64 / flow.loops.max(1) as f64,
+        try_catch_density: flow.try_catch as f64 / denom,
+        assign_density: flow.assigns as f64 / denom,
+        call_chain_density: flow.call_chains as f64 / denom,
+        indent_jaggedness: flow.indent_changes as f64 / denom,
+        deep_block_ratio: flow.deep_lines as f64 / denom,
     }
 }
 
@@ -355,14 +315,13 @@ fn median(values: &mut [f64]) -> f64 {
 /// structural energy against the file's median function shape.
 pub fn judge_file(text: &str) -> Vec<ShapeJudgment> {
     let shapes = extract_shapes(text);
-    let model = JEPA.as_ref();
     let scored: Vec<(FunctionShape, f64, f64, Vec<String>)> = shapes
         .iter()
         .enumerate()
         .map(|(i, s)| {
             let (base_e, axes) = score_shape(s);
             let jepa_z = if shapes.len() >= 2 && s.sloc >= 10 {
-                model.map_or(0.0, |m| m.energy_z(&context_vector(&shapes, i), &shape_vector(s)))
+                crate::jepa::score_jepa(&context_vector(&shapes, i), &shape_vector(s))
             } else {
                 0.0
             };
