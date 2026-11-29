@@ -47,15 +47,17 @@ const OWNED_TEMPLATES: [(&str, &str, &[u8]); 3] = [
 ];
 
 /// `vendor/anti-slop`, installed as `.loki/oxlint/anti-slop`.
-const ANTI_SLOP: [(&str, &[u8]); 35] = [
+const ANTI_SLOP: [(&str, &[u8]); 37] = [
     asset!("vendor/anti-slop/LICENSE"),
     asset!("vendor/anti-slop/index.ts"),
     asset!("vendor/anti-slop/effect.ts"),
+    asset!("vendor/anti-slop/react-effects.ts"),
     asset!("vendor/anti-slop/rules/no-array-filter-map.ts"),
     asset!("vendor/anti-slop/rules/no-barrel-reexport-star.ts"),
     asset!("vendor/anti-slop/rules/no-boolean-flag-params.ts"),
     asset!("vendor/anti-slop/rules/no-chained-type-assertions.ts"),
     asset!("vendor/anti-slop/rules/no-conditional-empty-object-spread.ts"),
+    asset!("vendor/anti-slop/rules/no-direct-use-effect.ts"),
     asset!("vendor/anti-slop/rules/no-dynamic-delete.ts"),
     asset!("vendor/anti-slop/rules/no-json-parse-cast.ts"),
     asset!("vendor/anti-slop/rules/no-known-value-widening.ts"),

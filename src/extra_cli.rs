@@ -96,7 +96,41 @@ fn run_upgrade(root: &Path, args: &[String]) -> ExitCode {
     }
 }
 
-/// Dispatches `loki stats`, `loki fix`, and `loki upgrade`; returns `None` for all other subcommands.
+fn run_shape(root: &Path, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki shape [-h] [--json] [FILE ...]\n\nRun Loki's System-1 code-shape energy judge on files (defaults to git-modified files)."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let as_json = args.iter().any(|a| a == "--json");
+    let mut files: Vec<String> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .cloned()
+        .collect();
+    if files.is_empty() {
+        let deadline = Deadline::after(5.0);
+        if let Ok(raw) = loki::git::git_output(root, &["diff", "--name-only", "HEAD", "--"], deadline, None) {
+            files = String::from_utf8_lossy(&raw)
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
+        }
+    }
+    let items: Vec<(String, Vec<loki::shape::ShapeJudgment>)> = files
+        .into_iter()
+        .filter_map(|rel| {
+            let text = std::fs::read_to_string(root.join(&rel)).ok()?;
+            Some((rel, loki::shape::judge_file(&text)))
+        })
+        .collect();
+    print!("{}", loki::shape::format_judgments(&items, as_json));
+    ExitCode::SUCCESS
+}
+
+/// Dispatches `loki stats`, `loki fix`, `loki upgrade`, and `loki shape`; returns `None` for all other subcommands.
 pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
     let (raw_root, idx) = parse_root_and_rest(argv);
     let cmd = argv.get(idx)?.as_str();
@@ -106,6 +140,7 @@ pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
         "stats" => Some(run_stats(&root, rest)),
         "fix" => Some(run_fix(&root, rest)),
         "upgrade" => Some(run_upgrade(&root, rest)),
+        "shape" => Some(run_shape(&root, rest)),
         _ => None,
     }
 }

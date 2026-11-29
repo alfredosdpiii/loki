@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 const CC_WARN_THRESHOLD: usize = 12;
 const CC_MIN_DELTA: usize = 3;
 const CLONE_SHINGLE_LINES: usize = 8;
+const GOD_FN_SLOC: usize = 80;
+const GOD_FILE_SLOC: usize = 500;
 
 /// One ratchet finding on a modified/added file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,7 @@ struct FuncMetric {
     name: String,
     line: usize,
     cc: usize,
+    sloc: usize,
 }
 
 fn fn_header_name(trimmed: &str) -> Option<String> {
@@ -68,9 +71,17 @@ fn extract_functions(text: &str) -> Vec<FuncMetric> {
             if let Some(prev) = current.take() {
                 out.push(prev);
             }
-            current = Some(FuncMetric { name, line: idx + 1, cc: 1 });
+            current = Some(FuncMetric { name, line: idx + 1, cc: 1, sloc: 1 });
         } else if let Some(ref mut cur) = current {
+            if !trimmed.is_empty() {
+                cur.sloc += 1;
+            }
             cur.cc += line_branch_points(trimmed);
+            if *raw == "}" {
+                if let Some(done) = current.take() {
+                    out.push(done);
+                }
+            }
         }
     }
     if let Some(prev) = current {
@@ -95,6 +106,46 @@ pub fn check_cc_regression(before: &str, after: &str) -> Vec<RatchetFinding> {
                 message: format!(
                     "function `{}` cyclomatic complexity grew ({prev_cc} -> {}, threshold {CC_WARN_THRESHOLD}); extract a focused helper",
                     f.name, f.cc
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// Checks if a diff grows any function past `GOD_FN_SLOC` (80) or the file past `GOD_FILE_SLOC` (500).
+pub fn check_god_growth(before: &str, after: &str) -> Vec<RatchetFinding> {
+    let mut out = Vec::new();
+    let old_file_sloc = py::splitlines(before, false)
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let new_file_sloc = py::splitlines(after, false)
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    if new_file_sloc > GOD_FILE_SLOC && new_file_sloc >= old_file_sloc + 20 {
+        out.push(RatchetFinding {
+            line: 1,
+            rule: "loki/god-file-growth",
+            message: format!(
+                "file grew to {new_file_sloc} SLOC (was {old_file_sloc}, threshold {GOD_FILE_SLOC}); split into cohesive modules"
+            ),
+        });
+    }
+    let old_slocs: HashMap<String, usize> = extract_functions(before)
+        .into_iter()
+        .map(|f| (f.name, f.sloc))
+        .collect();
+    for f in extract_functions(after) {
+        let prev = old_slocs.get(&f.name).copied().unwrap_or(0);
+        if f.sloc > GOD_FN_SLOC && f.sloc >= prev + 10 {
+            out.push(RatchetFinding {
+                line: f.line,
+                rule: "loki/god-function-growth",
+                message: format!(
+                    "function `{}` grew to {} SLOC (was {prev}, threshold {GOD_FN_SLOC}); extract cohesive helpers",
+                    f.name, f.sloc
                 ),
             });
         }

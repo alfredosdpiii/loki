@@ -185,6 +185,7 @@ pub fn content_rule_findings(
         Some("go") => crate::langrules::go_rules(text),
         _ => vec![],
     });
+    findings.extend(crate::extrarules::extra_language_rules(relative, text));
     Ok(findings)
 }
 

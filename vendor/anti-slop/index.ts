@@ -5,6 +5,7 @@ import { noBarrelReexportStarRule } from "./rules/no-barrel-reexport-star.ts";
 import { noBooleanFlagParamsRule } from "./rules/no-boolean-flag-params.ts";
 import { noChainedTypeAssertionsRule } from "./rules/no-chained-type-assertions.ts";
 import { noConditionalEmptyObjectSpreadRule } from "./rules/no-conditional-empty-object-spread.ts";
+import { noDirectUseEffectRule } from "./rules/no-direct-use-effect.ts";
 import { noDynamicDeleteRule } from "./rules/no-dynamic-delete.ts";
 import { noJsonParseCastRule } from "./rules/no-json-parse-cast.ts";
 import { noKnownValueWideningRule } from "./rules/no-known-value-widening.ts";
@@ -34,6 +35,7 @@ const antiSlopPlugin = eslintCompatPlugin({
 		"no-boolean-flag-params": noBooleanFlagParamsRule,
 		"no-chained-type-assertions": noChainedTypeAssertionsRule,
 		"no-conditional-empty-object-spread": noConditionalEmptyObjectSpreadRule,
+		"no-direct-use-effect": noDirectUseEffectRule,
 		"no-dynamic-delete": noDynamicDeleteRule,
 		"no-json-parse-cast": noJsonParseCastRule,
 		"no-known-value-widening": noKnownValueWideningRule,

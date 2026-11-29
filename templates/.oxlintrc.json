@@ -38,6 +38,10 @@
       "specifier": "./.loki/oxlint/anti-slop/effect.ts"
     },
     {
+      "name": "react-you-might-not-need-an-effect",
+      "specifier": "./.loki/oxlint/anti-slop/react-effects.ts"
+    },
+    {
       "name": "landmines-testing",
       "specifier": "./.loki/oxlint/landmines/plugins/testing.ts"
     },
@@ -89,6 +93,7 @@
     "anti-slop/no-boolean-flag-params": "warn",
     "anti-slop/no-chained-type-assertions": "warn",
     "anti-slop/no-conditional-empty-object-spread": "warn",
+    "anti-slop/no-direct-use-effect": "warn",
     "anti-slop/no-dynamic-delete": "warn",
     "anti-slop/no-json-parse-cast": "warn",
     "anti-slop/no-known-value-widening": "warn",
@@ -113,6 +118,12 @@
     "anti-slop-effect/no-manual-tagged-construction": "warn",
     "anti-slop-effect/no-service-constructor-imports": "warn",
     "anti-slop-effect/prefer-effect-match": "warn",
+    "react-you-might-not-need-an-effect/no-empty-effect": "warn",
+    "react-you-might-not-need-an-effect/no-derived-state": "warn",
+    "react-you-might-not-need-an-effect/no-initialize-state": "warn",
+    "react-you-might-not-need-an-effect/no-reset-all-state-on-prop-change": "warn",
+    "react-you-might-not-need-an-effect/no-chain-state-updates": "warn",
+    "react-you-might-not-need-an-effect/no-event-handler": "warn",
     "unicorn/no-array-sort": "warn"
   }
 }
