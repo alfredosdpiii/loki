@@ -388,7 +388,38 @@ fn install_vendored_assets(target: &Path, force: bool) -> Result<(), InitError> 
     if !config_path.exists() {
         write(&config_path, TEMPLATE)?;
     }
+    write(&target.join(".loki/.version"), format!("{}\n", crate::VERSION).as_bytes())?;
     Ok(())
+}
+
+fn refresh_oxlint_plugins(root: &Path, loki_dir: &Path) -> Result<(), InitError> {
+    copy_owned_tree(&ANTI_SLOP, "vendor/anti-slop/", &loki_dir.join("oxlint/anti-slop"), true)?;
+    copy_owned_tree(&LANDMINES, "vendor/landmines/", &loki_dir.join("oxlint/landmines"), true)?;
+    if root.join(".oxlintrc.json").is_file() {
+        install_oxlint_config(root)?;
+    }
+    Ok(())
+}
+
+/// Non-destructively upgrades vendored Oxlint plugins (`.loki/oxlint/*`) and merges missing
+/// template entries into `.oxlintrc.json` whenever `.loki/.version` differs from `crate::VERSION`
+/// (or `force` is true). Leaves `.loki/loki.json` and `.loki/learned-rules.toml` untouched.
+/// Returns `Ok(true)` if an upgrade was performed, `Ok(false)` if already up to date.
+pub fn upgrade_assets(root: &Path, force: bool) -> Result<bool, InitError> {
+    let loki_dir = root.join(".loki");
+    let version_file = loki_dir.join(".version");
+    let current = std::fs::read_to_string(&version_file).unwrap_or_default();
+    if !loki_dir.is_dir() || (!force && current.trim() == crate::VERSION) {
+        return Ok(false);
+    }
+    if loki_dir.join("oxlint").is_dir() || root.join(".oxlintrc.json").is_file() {
+        refresh_oxlint_plugins(root, &loki_dir)?;
+    }
+    if loki_dir.join("vendor/codehygiene").is_dir() {
+        copy_owned_tree(&CODEHYGIENE, "vendor/codehygiene/", &loki_dir.join("vendor/codehygiene"), true)?;
+    }
+    write(&version_file, format!("{}\n", crate::VERSION).as_bytes())?;
+    Ok(true)
 }
 
 fn install_shims(target: &Path) -> Result<(), InitError> {

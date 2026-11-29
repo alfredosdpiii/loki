@@ -68,7 +68,35 @@ fn run_fix(root: &Path, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Dispatches `loki stats` and `loki fix`; returns `None` for all other subcommands.
+fn run_upgrade(root: &Path, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki upgrade [-h] [--force]\n\nRefresh vendored Oxlint/hygiene assets in .loki/ and merge new rules into .oxlintrc.json without touching .loki/loki.json."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let force = args.iter().any(|a| a == "--force");
+    match loki::init::upgrade_assets(root, force) {
+        Ok(true) => {
+            println!("Upgraded .loki/ vendored assets to v{}.", loki::VERSION);
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            if root.join(".loki").is_dir() {
+                println!(".loki/ is already at v{} (pass --force to refresh).", loki::VERSION);
+            } else {
+                println!("No .loki/ directory found in {}; run `loki init` first.", root.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("loki upgrade: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Dispatches `loki stats`, `loki fix`, and `loki upgrade`; returns `None` for all other subcommands.
 pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
     let (raw_root, idx) = parse_root_and_rest(argv);
     let cmd = argv.get(idx)?.as_str();
@@ -77,6 +105,7 @@ pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
     match cmd {
         "stats" => Some(run_stats(&root, rest)),
         "fix" => Some(run_fix(&root, rest)),
+        "upgrade" => Some(run_upgrade(&root, rest)),
         _ => None,
     }
 }

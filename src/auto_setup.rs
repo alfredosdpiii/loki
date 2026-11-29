@@ -340,6 +340,12 @@ pub fn commit_loki(context: &SetupContext<'_>, root: &Path, timeout_ms: Option<u
 pub fn setup(context: &SetupContext<'_>) -> Setup {
     let root = git_root(context, context.cwd).unwrap_or_else(|| crate::abspath(Path::new("/"), context.cwd));
     if root.join(".loki").join("loki.py").is_file() {
+        if writable(&root) && matches!(crate::init::upgrade_assets(&root, false), Ok(true)) {
+            return Setup::Notice(format!(
+                "Loki upgraded vendored rules in .loki/ to v{}.",
+                crate::VERSION
+            ));
+        }
         return Setup::Quiet;
     }
     let Some(eligible) = auto_init_eligibility(context) else {
