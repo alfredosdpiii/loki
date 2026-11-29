@@ -258,7 +258,10 @@ loki scan                          # everything changed since the last commit
 loki scan --base origin/main       # everything on your branch
 loki slop                          # sloppiness score and complexity hotspots
 loki slop --base main              # how this branch changed the score
-loki hygiene --base main           # codehygiene and nits notes on added lines
+loki hygiene --base main           # codehygiene, nits, diffguard, ratchet and shape notes on added lines
+loki shape src/app.ts              # System-1 code-shape energy judge
+loki stats                         # per-rule trigger counts and estimated precision
+loki fix                           # preview deterministic auto-fixes (--apply to write)
 ```
 
 The installed CI workflow runs `scan --strict` on every push and pull request.
@@ -268,8 +271,13 @@ Strict mode fails when an analyzer is missing instead of skipping it.
 
 ```bash
 cargo install loki-guardrails --force
-loki init --dir . --force          # updates vendored plugins and hooks in .loki/; review and commit
+loki upgrade                       # refreshes vendored plugins in .loki/ and merges new .oxlintrc.json rules
+                                   # without touching .loki/loki.json or .loki/learned-rules.toml
 ```
+
+Existing repositories also auto-refresh vendored plugins on session start when
+`.loki/.version` is older than the installed `loki` binary. Use
+`loki init --dir . --force` if you want to reset managed templates and hooks.
 
 The [install guide](https://github.com/alfredosdpiii/loki/blob/main/docs/reference.md#install)
 covers each host in detail.
@@ -306,12 +314,14 @@ edits, so an agent can't switch it off.
 
 | Language | On every write | Tool-free rules |
 | --- | --- | --- |
-| **Python** | Net-new Ruff and mypy (annotated code), import and AST checks | request-trusted authorization, SSRF, path traversal, shell `-c`, timing-unsafe compares, ReDoS, tautological tests, SQL injection, `eval` and unsafe deserialization of request data, unsafe `yaml.load`, open redirects, disabled TLS |
-| **TypeScript / JS** | Oxlint (with vendored `anti-slop` + [landmines](https://github.com/interfere-inc/landmines) plugins), project type check (pre-write), floating promises, numeric `.sort()` | XSS sinks, open redirects, `eval`, command and SQL injection, SSRF, prototype pollution, `postMessage` origin, timer leaks, ReDoS, disabled TLS |
-| **Go** | gofmt, go vet, golangci-lint with gosec on changed lines | zip slip, SQL built with `Sprintf`/`+`, shell `-c`, `InsecureSkipVerify` |
-| **Rust** | rustfmt, net-new Clippy and compiler errors | placeholders, unchecked `get_unchecked`, unflushed `BufWriter`, shell `-c`, SQL built with `format!`, `danger_accept_invalid_*` |
-| **Elixir / Phoenix** | mix format, net-new Credo and Sobelow | request-trusted authorization, SSRF, open redirects, structural `DateTime` sorts, unhandled `File` results, leaked handles |
-| **Any file** | protected paths, root confinement | hardcoded credentials, merge-conflict markers, GitHub Actions script injection |
+| **Python** | Net-new Ruff and mypy (annotated code), import and AST checks | request-trusted authorization, SSRF, path traversal, shell `-c`, timing-unsafe compares, ReDoS, tautological & bare skipped tests, mutable default args, `requests.*` without `timeout=`, SQL injection, `eval` and unsafe deserialization of request data, unsafe `yaml.load`, open redirects, disabled TLS |
+| **TypeScript / JS / React / Effect** | Oxlint (vendored `anti-slop` + `anti-slop-effect` + `react-you-might-not-need-an-effect` + [landmines](https://github.com/interfere-inc/landmines)), project type check (pre-write), floating promises, numeric `.sort()` | XSS sinks, open redirects, `eval`, command and SQL injection, SSRF, prototype pollution, `postMessage` origin, timer leaks, ReDoS, disabled TLS, Effect swallowed errors / `run*` & `await` in `Effect.gen` / untagged `Effect.fail`, unawaited `.map(async)`, `new Promise(async)`, React direct `useEffect` / derived-state effects / index keys / uncleaned effects, tautological & skipped tests |
+| **Go** | gofmt, go vet, golangci-lint with gosec on changed lines | zip slip, SQL built with `Sprintf`/`+`, shell `-c`, `InsecureSkipVerify`, `defer` in loops, `fmt.Errorf` without `%w`, unclosed HTTP bodies, `_ =` ignored errors |
+| **Rust** | rustfmt, net-new Clippy and compiler errors | placeholders, unchecked `get_unchecked`, unflushed `BufWriter`, shell `-c`, SQL built with `format!`, `danger_accept_invalid_*`, `.to_string()` comparisons, `&String`/`&Vec`/`&PathBuf` args, `std::sync` locks held across `.await`, bare `#[ignore]` |
+| **Elixir / Phoenix** | mix format, net-new Credo and Sobelow | request-trusted authorization, SSRF, open redirects, structural `DateTime` sorts, unhandled `File` results, leaked handles, `:infinity` calls, Ecto N+1 in `Enum.map/each`, SQL fragment interpolation, unawaited `Task.async` |
+| **SQL / Shell / Docker** | net-new content rules | `DROP`/`TRUNCATE` without `-- SAFETY:`, non-concurrent `CREATE INDEX`, `UPDATE`/`DELETE` without `WHERE`, `NOT NULL` without `DEFAULT`, `SELECT *`, missing `set -euo pipefail`, unquoted `rm -rf $VAR`, `FROM :latest`, root `Dockerfile`, `curl \| sh` |
+| **Kotlin / Swift / C++** | net-new content rules | `GlobalScope.launch/async`, Kotlin `!!` in prod, `DispatchQueue.main.sync`, silent `try?`, empty `catch (...) {}`, `gets`/`strcpy`/`strcat`/`sprintf` |
+| **Diff & Behavioral** | pre-write, post-write & autoreview | hardcoded credentials, merge-conflict markers, GitHub Actions injection, slopsquatting package installs (`pip`/`uv`/`npm`/`pnpm`/`yarn`/`bun`/`cargo add`), phantom relative imports, removed/weakened test assertions, inflated test timeouts, deleted auth guards, `A → B → A` edit oscillation/thrash, CC & god-function/file growth ratchets, System-1 code-shape anomalies, `.loki/learned-rules.toml` |
 
 Missing analyzers are reported as `NOT CHECKED`, never as clean, and
 `LOKI_STRICT=1` turns them into failures. The [reference](https://github.com/alfredosdpiii/loki/blob/main/docs/reference.md)
@@ -383,15 +393,22 @@ Every GIF below is real output from `loki` (`docs/demo/record-scenarios.sh`).
 
 ## Oxlint + landmines + anti-slop
 
-For TypeScript and JavaScript repositories, `loki init` installs both
-[anti-slop](https://github.com/dmmulroy/anti-slop) and
-[interfere-inc/landmines](https://github.com/interfere-inc/landmines) directly
-into `.loki/oxlint/` and wires them into `.oxlintrc.json`. Both plugins are
-vendored with zero extra npm dependencies beyond `oxlint` and `@oxlint/plugins`.
-When installed, `landmines` plugins run in the pre-write Oxlint preview, and a
-missing `oxlint` refuses TypeScript writes instead of passing them unchecked.
+For TypeScript and JavaScript repositories, `loki init` (and `loki upgrade`) installs four
+vendored Oxlint plugin suites directly into `.loki/oxlint/` and merges them into
+`.oxlintrc.json` with zero extra npm dependencies beyond `oxlint` and `@oxlint/plugins`:
 
-The four `landmines` plugins block common AI-agent shortcuts at `"error"` level:
+- **`anti-slop` (25 rules):** extends [dmmulroy/anti-slop](https://github.com/dmmulroy/anti-slop)
+  with `no-json-parse-cast`, `no-silent-catch-fallback`, `no-boolean-flag-params`,
+  `no-pass-through-wrapper`, `no-barrel-reexport-star`, `no-dynamic-delete`,
+  `no-type-predicate-without-check`, and `no-direct-use-effect` (allowing only `useMountEffect`).
+- **`anti-slop-effect` (5 rules):** `no-manual-effect-error-tag`,
+  `no-manual-tag-comparison`, `no-manual-tagged-construction`,
+  `no-service-constructor-imports`, `prefer-effect-match`.
+- **`react-you-might-not-need-an-effect` (6 rules):** `no-empty-effect`,
+  `no-derived-state`, `no-initialize-state`, `no-reset-all-state-on-prop-change`,
+  `no-chain-state-updates`, `no-event-handler`.
+- **`landmines` (10 rules, `"error"` level):** [interfere-inc/landmines](https://github.com/interfere-inc/landmines),
+  running in the pre-write Oxlint preview (a missing `oxlint` refuses TypeScript writes instead of passing them unchecked):
 
 - **`landmines-testing`:** `no-test-doubles` (mocks, stubbed globals, fake
   responses), `no-fixed-sleep`, `no-flake-masking` (retries and raised
@@ -446,6 +463,32 @@ loki hygiene --base main           # everything added on this branch
 loki hygiene --level all           # include layout, naming and lower-precision nits
 loki hygiene --json                # machine-readable findings and not_checked notes
 ```
+
+## System-1 code-shape judge & agent guardrails
+
+Beyond static linters, Loki runs a set of pure-Rust diff-aware and behavioral
+checks in milliseconds:
+
+- **System-1 code-shape judge (`loki shape`):** encodes each function into an
+  identifier-blind structural vector (SLOC, CC, nesting, branch density, params,
+  long lines) and computes one-sided clean-manifold energy plus context-relative
+  file delta (`loki/shape-anomaly`) so bolted-on God functions stand out without
+  lexical overfitting.
+- **Test-integrity & deleted-guardrail diff gate (`diffguard`):** flags diffs
+  that remove or weaken test assertions (`assert_eq!` → `is_some()`), inflate
+  timeouts/retries, or strip auth/permission checks from production code.
+- **Edit-thrash & oscillation detector (`thrash`):** tracks recent per-file edit
+  hashes in `.git/loki-edit-history.jsonl` to catch `A → B → A` revert cycles
+  and repeated patching of the same hunk.
+- **Slop & growth ratchets (`ratchet`):** flags per-function complexity
+  regressions, god-function (> 80 SLOC) / god-file (> 500 SLOC) growth, and
+  verbatim 8+ line cross-file duplicates.
+- **Supply-chain & import guards (`supplychain`, `imports`):** blocks
+  Damerau-Levenshtein slopsquatted package names in `pip`/`uv`/`npm`/`pnpm`/`yarn`/`bun`/`cargo add`
+  commands and flags newly added relative imports that don't resolve on disk.
+- **Project learned rules, telemetry & auto-fix:** loads `.loki/learned-rules.toml`
+  automatically, tracks fired vs bypassed rule precision in `loki stats [--json]`,
+  and applies unambiguous deterministic fixes via `loki fix [--apply]`.
 
 ## Structural sloppiness
 
