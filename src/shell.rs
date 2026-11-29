@@ -977,6 +977,9 @@ pub fn shell_writes_violation(
     let Some(command) = command.as_str().filter(|c| !py::strip(c).is_empty()) else {
         return Ok(None);
     };
+    if let Some(hit) = crate::supplychain::check_install_command(command).into_iter().next() {
+        return Ok(Some(format!("loki: {hit}")));
+    }
     let Some(targets) = shell_write_targets(command, base).filter(|t| !t.is_empty()) else {
         return Ok(None);
     };

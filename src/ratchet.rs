@@ -1,0 +1,226 @@
+//! Live slop ratchet and cross-file copy-paste detector:
+//! - Flags functions whose structural cyclomatic complexity regresses past threshold in a diff.
+//! - Flags newly added 8+ non-blank line blocks that duplicate an existing block in another file.
+
+use crate::py;
+use std::collections::{HashMap, HashSet};
+
+const CC_WARN_THRESHOLD: usize = 12;
+const CC_MIN_DELTA: usize = 3;
+const CLONE_SHINGLE_LINES: usize = 8;
+
+/// One ratchet finding on a modified/added file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatchetFinding {
+    pub line: usize,
+    pub rule: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+struct FuncMetric {
+    name: String,
+    line: usize,
+    cc: usize,
+}
+
+fn fn_header_name(trimmed: &str) -> Option<String> {
+    const PREFIXES: [&str; 11] = [
+        "pub async fn ",
+        "pub(crate) fn ",
+        "pub fn ",
+        "async fn ",
+        "fn ",
+        "async def ",
+        "def ",
+        "defp ",
+        "func ",
+        "export function ",
+        "function ",
+    ];
+    let rest = PREFIXES.iter().find_map(|p| trimmed.strip_prefix(p))?;
+    let name = rest.split(['(', '<', ' ', ':']).next()?.trim();
+    let valid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    valid.then(|| name.to_string())
+}
+
+fn line_branch_points(trimmed: &str) -> usize {
+    if trimmed.starts_with("//") || trimmed.starts_with('#') {
+        return 0;
+    }
+    const KWS: [&str; 8] = ["if ", "elif ", "else if ", "for ", "while ", "match ", "case ", "catch "];
+    let kw_hits = KWS.iter().filter(|&&kw| trimmed.contains(kw)).count();
+    let and_hits = trimmed.matches("\x26\x26").count();
+    let or_hits = trimmed.matches("\x7c\x7c").count();
+    kw_hits + and_hits + or_hits
+}
+
+fn extract_functions(text: &str) -> Vec<FuncMetric> {
+    let lines = py::splitlines(text, false);
+    let mut out = Vec::new();
+    let mut current: Option<FuncMetric> = None;
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed == "#[cfg(test)]" {
+            break;
+        }
+        if let Some(name) = fn_header_name(trimmed) {
+            if let Some(prev) = current.take() {
+                out.push(prev);
+            }
+            current = Some(FuncMetric { name, line: idx + 1, cc: 1 });
+        } else if let Some(ref mut cur) = current {
+            cur.cc += line_branch_points(trimmed);
+        }
+    }
+    if let Some(prev) = current {
+        out.push(prev);
+    }
+    out
+}
+
+/// Checks if any function in `after` crossed the cyclomatic complexity ratchet vs `before`.
+pub fn check_cc_regression(before: &str, after: &str) -> Vec<RatchetFinding> {
+    let old_map: HashMap<String, usize> = extract_functions(before)
+        .into_iter()
+        .map(|f| (f.name, f.cc))
+        .collect();
+    let mut out = Vec::new();
+    for f in extract_functions(after) {
+        let prev_cc = old_map.get(&f.name).copied().unwrap_or(0);
+        if f.cc > CC_WARN_THRESHOLD && f.cc >= prev_cc + CC_MIN_DELTA {
+            out.push(RatchetFinding {
+                line: f.line,
+                rule: "loki/slop-cc-regression",
+                message: format!(
+                    "function `{}` cyclomatic complexity grew ({prev_cc} -> {}, threshold {CC_WARN_THRESHOLD}); extract a focused helper",
+                    f.name, f.cc
+                ),
+            });
+        }
+    }
+    out
+}
+
+fn normalized_code_lines(text: &str) -> Vec<(usize, String)> {
+    py::splitlines(text, false)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, raw)| {
+            let t = raw.trim();
+            if t.is_empty()
+                || t.starts_with("//")
+                || t.starts_with('#')
+                || t == "{"
+                || t == "}"
+                || t == ");"
+            {
+                return None;
+            }
+            let compact: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            (compact.len() >= 3).then_some((i + 1, compact))
+        })
+        .collect()
+}
+
+fn shingle_hash(window: &[(usize, String)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (_, line) in window {
+        for b in line.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Checks newly added lines in `relative` against other repo files `(other_path, other_text)`
+/// for verbatim 8+ line copy-pasted blocks.
+pub fn check_cross_file_duplicates(
+    relative: &str,
+    after: &str,
+    added_lines: &HashSet<usize>,
+    other_files: &[(&str, &str)],
+) -> Vec<RatchetFinding> {
+    if added_lines.len() < CLONE_SHINGLE_LINES || other_files.is_empty() {
+        return Vec::new();
+    }
+    let mut index: HashMap<u64, (&str, usize)> = HashMap::new();
+    for &(other_path, other_text) in other_files {
+        if other_path == relative {
+            continue;
+        }
+        let norm = normalized_code_lines(other_text);
+        for win in norm.windows(CLONE_SHINGLE_LINES) {
+            index.entry(shingle_hash(win)).or_insert((other_path, win[0].0));
+        }
+    }
+    let cur = normalized_code_lines(after);
+    let mut out = Vec::new();
+    let mut last_flagged_line: Option<usize> = None;
+    for win in cur.windows(CLONE_SHINGLE_LINES) {
+        let start_line = win[0].0;
+        if last_flagged_line.is_some_and(|prev| start_line < prev + CLONE_SHINGLE_LINES) {
+            continue;
+        }
+        if !win.iter().all(|(ln, _)| added_lines.contains(ln)) {
+            continue;
+        }
+        if let Some(&(other_path, other_line)) = index.get(&shingle_hash(win)) {
+            out.push(RatchetFinding {
+                line: start_line,
+                rule: "loki/cross-file-duplicate",
+                message: format!(
+                    "newly added block duplicates `{other_path}:{other_line}`; reuse or extract the existing helper instead of copy-pasting"
+                ),
+            });
+            last_flagged_line = Some(start_line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catches_cc_regression_and_cross_file_duplicate() {
+        let before = "fn work(x: i32) -> i32 { x + 1 }\n";
+        let after = "\
+fn work(x: i32) -> i32 {
+    if a && b || c { return 1; }
+    if d && e || f { return 2; }
+    if g && h || i { return 3; }
+    if j && k || l { return 4; }
+    if m { return 5; }
+    0
+}
+";
+        let hits = check_cc_regression(before, after);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].rule, "loki/slop-cc-regression");
+
+        let shared = "\
+fn parse_header(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        let cleaned = part.trim().to_ascii_lowercase();
+        if !cleaned.is_empty() && cleaned.contains('=') {
+            out.push(cleaned);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+";
+        let added: HashSet<usize> = (1..=12).collect();
+        let dupes = check_cross_file_duplicates("src/new.rs", shared, &added, &[("src/utils.rs", shared)]);
+        assert_eq!(dupes.len(), 1, "{dupes:?}");
+        assert_eq!(dupes[0].rule, "loki/cross-file-duplicate");
+        assert!(dupes[0].message.contains("src/utils.rs:1"));
+    }
+}

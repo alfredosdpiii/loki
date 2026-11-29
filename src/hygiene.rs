@@ -677,8 +677,10 @@ fn check_deterministic_line(
             message: "Dead legacy suffix or backwards-compatibility shim".into(),
         });
     } else if let Some(name) = private_helper_name(trimmed, suffix) {
+        let cfg_test_line = lines.iter().position(|l| l.trim() == "#[cfg(test)]").map(|i| i + 1);
+        let in_cfg_test = cfg_test_line.is_some_and(|t| line_no >= t);
         let prev_attr = line_no >= 2 && lines[line_no - 2].trim().starts_with("#[");
-        if !prev_attr && count_ident_occurrences(after, name) == 1 {
+        if !in_cfg_test && !prev_attr && count_ident_occurrences(after, name) == 1 {
             found.push(Squiggle {
                 line: line_no,
                 kind: "orphan_private_helper".into(),
@@ -865,7 +867,46 @@ fn against(
         return vec![];
     }
 
-    score_active(&active, level, nits_launchers, deadline)
+    let mut notes = score_active(&active, level, nits_launchers, deadline);
+    notes.extend(extra_diff_notes(&root, &active, &before_map, deadline));
+    notes
+}
+
+fn extra_diff_notes(
+    root: &Path,
+    active: &[Active],
+    before_map: &HashMap<String, String>,
+    deadline: Deadline,
+) -> Vec<String> {
+    let learned = crate::learned::load_rules(root);
+    let git_dir = git_output(root, &["rev-parse", "--absolute-git-dir"], deadline, None)
+        .ok()
+        .map(|raw| std::path::PathBuf::from(String::from_utf8_lossy(&raw).trim()));
+    let mut out = Vec::new();
+    for (name, after, added, _) in active {
+        let before = before_map.get(*name).map_or("", String::as_str);
+        for f in crate::diffguard::check_diff(name, before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+        for f in crate::ratchet::check_cc_regression(before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+        for f in crate::imports::check_phantom_imports(root, name, after, added) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+        for f in crate::learned::check_text(&learned, name, after) {
+            if added.contains(&f.line) {
+                out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+            }
+        }
+        if let Some(ref gd) = git_dir
+            && let (Some(&lo), Some(&hi)) = (added.iter().min(), added.iter().max())
+            && let Some(msg) = crate::thrash::record_and_check(gd, name, after, lo, hi)
+        {
+            out.push(msg);
+        }
+    }
+    out
 }
 
 /// Notes on the lines each previewed change `(name, before, after)` adds, then a `NOT CHECKED` line for each checker
@@ -912,13 +953,16 @@ pub fn first_refusals(
     let Ok(git_dir) = git_output(root, &["rev-parse", "--absolute-git-dir"], deadline, None) else {
         return (vec![], notes);
     };
-    let record = Path::new(String::from_utf8_lossy(&git_dir).trim()).join("loki-hygiene-refused");
+    let git_dir_path = Path::new(String::from_utf8_lossy(&git_dir).trim()).to_path_buf();
+    let record = git_dir_path.join("loki-hygiene-refused");
     let text = std::fs::read_to_string(&record).unwrap_or_default();
     let known: HashSet<&str> = text.lines().collect();
 
     let (repeated, fresh): (Vec<String>, Vec<String>) = notes
         .into_iter()
         .partition(|note| known.contains(refusal_key(note).as_str()));
+    crate::telemetry::record_notes(&git_dir_path, &fresh, "fired");
+    crate::telemetry::record_notes(&git_dir_path, &repeated, "bypassed");
     let added: String = fresh.iter().map(|note| refusal_key(note) + "\n").collect();
     let saved = std::fs::OpenOptions::new()
         .create(true)

@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod extra_cli;
 mod shell_cli;
 
 const COMMANDS: [&str; 14] = [
@@ -1227,6 +1228,9 @@ const HANDLERS: &[(&str, Handler)] = &[
 ];
 
 fn dispatch(argv: &[String]) -> ExitCode {
+    if let Some(code) = extra_cli::dispatch(argv) {
+        return code;
+    }
     if let Some(code) = shell_cli::dispatch(argv) {
         return code;
     }
