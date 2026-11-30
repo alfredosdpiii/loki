@@ -92,6 +92,11 @@ Erosion at 0.097 vs 0.559 and Verbosity at 0.111 vs 0.158.
 All 36 problems in this run are Python on Codex 0.159.2. Full scores and raw
 `result.json` are posted on `SprocketLab/slop-code-bench#55`.
 
+Follow-up 36-problem / 196-checkpoint runs with Code-JEPA v2 (`loki/shape-anomaly`
+blocking under `slop.block`) pushed structural quality further:
+- **Loki `v0.4.5`** (blocking `E >= 3.2`): **0.0857 Erosion** (-87.8% vs baseline, all-time best), **0.1085 Verbosity** (-50.2%), 29.08% Iso Solve, 11.73% Strict Solve, $0.45/ckpt.
+- **Loki `v0.4.6`** (blocking `E >= 4.0` + deterministic Color axis + deadcode/clone/async guards): **0.0914 Erosion** (-87.0%), **0.1089 Verbosity** (-50.0%), **64.80% Core Solve**, 12.24% Strict Solve, $0.44/ckpt.
+
 #### Before and after Loki on the same problem
 
 On `dag_execution` checkpoint 3 with `gpt-6.1-sol` at `medium` effort on Codex
@@ -469,20 +474,32 @@ loki hygiene --json                # machine-readable findings and not_checked n
 Beyond static linters, Loki runs a set of pure-Rust diff-aware and behavioral
 checks in milliseconds:
 
-- **System-1 code-shape judge (`loki shape`):** encodes each function into an
-  identifier-blind structural vector (SLOC, CC, nesting, branch density, params,
-  long lines) and computes one-sided clean-manifold energy plus context-relative
-  file delta (`loki/shape-anomaly`) so bolted-on God functions stand out without
-  lexical overfitting.
+- **System-1 code-shape & color judge (`loki shape`):** encodes each function into
+  an identifier-blind 18-D structural vector scored by a pure-Rust **Code-JEPA v2**
+  model (trained exclusively on 20,436 clean functions from 19 human-authored repos)
+  plus a deterministic Sandi Metz **"Color"** axis for flat mixed-abstraction /
+  magic-literal functions (`src/color.rs`). Under `slop.block: true`, severe
+  anomalies (`E >= 4.0`) hard-block while `3.2–4.0` warn.
 - **Test-integrity & deleted-guardrail diff gate (`diffguard`):** flags diffs
-  that remove or weaken test assertions (`assert_eq!` → `is_some()`), inflate
+  that remove or weaken test assertions (`assert_eq!` → `is_some()`, `assert x == 1` → `assert True`),
+  add skip/ignore markers (`@pytest.mark.skip`, `#[ignore]`, `t.Skip`), inflate
   timeouts/retries, or strip auth/permission checks from production code.
+- **Dead-code & helper-itis detector (`deadcode`):** catches newly added internal
+  functions never called outside their own body (`loki/unwired-function`, immune
+  to comments and self-recursion) and single-use 1-line pass-through wrappers
+  (`loki/trivial-wrapper`).
 - **Edit-thrash & oscillation detector (`thrash`):** tracks recent per-file edit
   hashes in `.git/loki-edit-history.jsonl` to catch `A → B → A` revert cycles
   and repeated patching of the same hunk.
 - **Slop & growth ratchets (`ratchet`):** flags per-function complexity
-  regressions, god-function (> 80 SLOC) / god-file (> 500 SLOC) growth, and
-  verbatim 8+ line cross-file duplicates.
+  regressions, god-function (> 80 SLOC) / god-file (> 500 SLOC) growth,
+  verbatim 8+ line cross-file duplicates, and identifier-normalized intra-file
+  near-duplicate clones (`loki/intra-file-duplicate`).
+- **Async & concurrency guards (`extrarules`) + Cloudflare Oxlint rules:** catches
+  blocking I/O/`time.sleep`/`urllib` inside Python `async def`, `std::thread::sleep`
+  inside Rust `async fn`, uncancelled Go `context.WithTimeout/Deadline/Cancel`,
+  merges `@cloudflare/oxlint-config` strict TS rules with test-file overrides, and
+  auto-enables Oxlint `--type-aware` when `tsgolint` or `tsrs` is present.
 - **Supply-chain & import guards (`supplychain`, `imports`):** blocks
   Damerau-Levenshtein slopsquatted package names in `pip`/`uv`/`npm`/`pnpm`/`yarn`/`bun`/`cargo add`
   commands and flags newly added relative imports that don't resolve on disk.
