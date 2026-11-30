@@ -112,7 +112,13 @@ functions exceeded CC 10, and the 92-line `evaluate()` monolith became a
 | Max function CC | 53 | **10** |
 | Longest top function | 92 lines | **24 lines** |
 
-Without Loki (`pipeline.py:754`, CC 53, 92 lines, excerpt):
+<table>
+<tr>
+<th width="50%">Without Loki (<code>pipeline.py:754</code> — CC 53, 92 lines)</th>
+<th width="50%">With Loki Strict (<code>pipeline_runner.py:969</code> — CC 2, 16 lines + helpers)</th>
+</tr>
+<tr>
+<td valign="top">
 
 ```python
 def evaluate(self, node: Node, gate: bool = False):
@@ -144,7 +150,8 @@ def evaluate(self, node: Node, gate: bool = False):
         # ... continues 60+ more lines for unary, binary, call
 ```
 
-With Loki Strict (`pipeline_runner.py:969`, CC 2, 16 lines + small helpers):
+</td>
+<td valign="top">
 
 ```python
 def evaluate(self, expr):
@@ -176,6 +183,10 @@ def variable(self, expr):
         return self.reference(name)
     raise InvalidPipe(f"Undefined variable {name}")
 ```
+
+</td>
+</tr>
+</table>
 
 ### Head-to-head vs Interlinked CLI
 
