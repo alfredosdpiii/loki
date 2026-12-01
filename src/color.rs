@@ -191,9 +191,221 @@ pub fn color_energy(sloc: usize, m: &ColorMetrics) -> Option<(f64, String)> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionalRecordFinding {
+    pub line: usize,
+    pub rule: &'static str,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct RecordUsage {
+    first_line: usize,
+    indices: u8,
+    hits: usize,
+    tag_checked: bool,
+}
+
+fn is_positional_target_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("/test")
+        || lower.starts_with("test_")
+        || lower.contains("_test.")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+    {
+        return false;
+    }
+    [".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_benign_sequence_ident(ident: &str) -> bool {
+    ident.len() < 2
+        || matches!(
+            ident,
+            "match"
+                | "argv"
+                | "groups"
+                | "parts"
+                | "tokens"
+                | "lines"
+                | "rows"
+                | "cols"
+                | "bytes"
+                | "chars"
+                | "cells"
+                | "fields"
+                | "self"
+                | "cls"
+                | "this"
+                | "super"
+                | "sys"
+                | "os"
+                | "re"
+                | "json"
+        )
+}
+
+fn strip_line_comment(raw: &str, is_py: bool) -> &str {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i = skip_quoted(bytes, i).0;
+            continue;
+        }
+        let comment = if is_py {
+            b == b'#'
+        } else {
+            b == b'/' && bytes.get(i + 1) == Some(&b'/')
+        };
+        if comment {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+const TAG_OPS: [&str; 12] = [
+    "== \"", "== '", "!= \"", "!= '", "=== \"", "=== '", "!== \"", "!== '", "in {", "in (",
+    "not in {", "not in (",
+];
+
+fn is_tag_check_around(line: &str, ident_start: usize, close_bracket: usize, slot: u8) -> bool {
+    if slot != 0 {
+        return false;
+    }
+    if line[..ident_start].trim_end().ends_with('[') {
+        return true;
+    }
+    let after = line[close_bracket + 1..].trim_start();
+    TAG_OPS.iter().any(|op| after.starts_with(op))
+}
+
+fn parse_slot(bytes: &[u8], i: usize) -> Option<u8> {
+    let d = *bytes.get(i + 1)?;
+    (bytes.get(i) == Some(&b'[') && matches!(d, b'0'..=b'5') && bytes.get(i + 2) == Some(&b']'))
+        .then(|| d - b'0')
+}
+
+fn record_slot(
+    usage: &mut std::collections::BTreeMap<String, RecordUsage>,
+    ident: &str,
+    line_no: usize,
+    slot: u8,
+    tag_checked: bool,
+) {
+    let entry = usage.entry(ident.to_string()).or_default();
+    if entry.first_line == 0 {
+        entry.first_line = line_no;
+    }
+    entry.indices |= 1u8 << slot;
+    entry.hits += 1;
+    entry.tag_checked |= tag_checked;
+}
+
+fn scan_positional_line(
+    line: &str,
+    line_no: usize,
+    usage: &mut std::collections::BTreeMap<String, RecordUsage>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i = skip_quoted(bytes, i).0;
+            continue;
+        }
+        if !(b.is_ascii_alphabetic() || b == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let Some(slot) = parse_slot(bytes, i) else {
+            continue;
+        };
+        let ident = &line[start..i];
+        let close = i + 2;
+        i = close + 1;
+        if !is_benign_sequence_ident(ident) {
+            record_slot(
+                usage,
+                ident,
+                line_no,
+                slot,
+                is_tag_check_around(line, start, close, slot),
+            );
+        }
+    }
+}
+
+fn collect_positional_records(
+    text: &str,
+    is_py: bool,
+) -> std::collections::BTreeMap<String, RecordUsage> {
+    let mut usage = std::collections::BTreeMap::new();
+    for (idx, raw) in crate::py::splitlines(text, false).into_iter().enumerate() {
+        let code = strip_line_comment(raw, is_py);
+        if code.contains('[') {
+            scan_positional_line(code, idx + 1, &mut usage);
+        }
+    }
+    usage.retain(|_, u| {
+        let distinct = u.indices.count_ones();
+        (distinct >= 2 && u.hits >= 4) || (u.tag_checked && distinct >= 2)
+    });
+    usage
+}
+
+fn format_slots(ident: &str, mask: u8) -> String {
+    (0u8..=5)
+        .filter(|s| mask & (1u8 << s) != 0)
+        .map(|s| format!("{ident}[{s}]"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Detects newly introduced positional tuple records (`node[0]`, `node[1]`, `args[0]`, `args[1]`)
+/// in Python/JS/TS files and recommends named fields (`@dataclass`, `NamedTuple`, or typed object).
+pub fn check_positional_records(
+    relative: &str,
+    before: &str,
+    after: &str,
+) -> Vec<PositionalRecordFinding> {
+    if !is_positional_target_path(relative) {
+        return Vec::new();
+    }
+    let is_py = relative.to_ascii_lowercase().ends_with(".py");
+    let old = collect_positional_records(before, is_py);
+    let mut out = Vec::new();
+    for (ident, u) in collect_positional_records(after, is_py) {
+        if old.contains_key(&ident) {
+            continue;
+        }
+        let slots = format_slots(&ident, u.indices);
+        out.push(PositionalRecordFinding {
+            line: u.first_line,
+            rule: "loki/positional-record",
+            message: format!(
+                "positional tuple indexing on `{ident}` ({slots}; {} hits); use a @dataclass, NamedTuple, or typed object with named fields",
+                u.hits
+            ),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{color_energy, measure_color};
+    use super::{check_positional_records, color_energy, measure_color};
 
     #[test]
     fn flags_mixed_abstraction_and_ignores_clean_lookup_table() {
@@ -225,10 +437,24 @@ mod tests {
             "    service.emit_metric(\"legacy.fallback.hit\", 1)",
             "    return service.respond(status, headers, payload)",
         ];
-        let Some((e, label)) = color_energy(12, &measure_color(&mixed)) else {
-            panic!("should flag mixed abstraction");
-        };
-        assert!(e >= 2.0, "expected strong color energy, got {e}");
-        assert!(label.contains("mixed_abstraction="), "{label}");
+        let hit = color_energy(12, &measure_color(&mixed));
+        assert!(hit.is_some(), "should flag mixed abstraction");
+        if let Some((e, label)) = hit {
+            assert!(e >= 2.0, "expected strong color energy, got {e}");
+            assert!(label.contains("mixed_abstraction="), "{label}");
+        }
+    }
+
+    #[test]
+    fn flags_positional_tuple_records_and_ignores_benign_indexing() {
+        let ast_tuples = "def evaluate(node, ctx):\n    if node[0] == \"string\":\n        return ctx.interpolate(node[1])\n    return evaluate(node[2], ctx)\n";
+        let findings = check_positional_records("pipe_eval.py", "", ast_tuples);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "loki/positional-record");
+        assert!(findings[0].message.contains("`node`"), "{findings:?}");
+
+        let benign = "def parse(lines, match, argv):\n    first = lines[0]\n    second = lines[1]\n    name = match[1] or match[2]\n    path = argv[1]\n    p = (1, 2)\n    return first, second, name, path, p[0] + p[1], items[0]\n";
+        assert!(check_positional_records("app.py", "", benign).is_empty());
+        assert!(check_positional_records("pipe_eval.py", ast_tuples, ast_tuples).is_empty());
     }
 }

@@ -29,10 +29,16 @@ fn is_test_path(path: &str) -> bool {
 }
 
 fn strip_internal_prefix(trimmed: &str) -> Option<&str> {
-    if let Some(r) = trimmed.strip_prefix("async def ").or_else(|| trimmed.strip_prefix("def ")) {
+    if let Some(r) = trimmed
+        .strip_prefix("async def ")
+        .or_else(|| trimmed.strip_prefix("def "))
+    {
         return (r.starts_with('_') && !r.starts_with("__")).then_some(r);
     }
-    if let Some(r) = trimmed.strip_prefix("async fn ").or_else(|| trimmed.strip_prefix("fn ")) {
+    if let Some(r) = trimmed
+        .strip_prefix("async fn ")
+        .or_else(|| trimmed.strip_prefix("fn "))
+    {
         return Some(r);
     }
     if let Some(r) = trimmed.strip_prefix("func ") {
@@ -80,7 +86,10 @@ fn extract_internal_fns(text: &str) -> Vec<InternalFn> {
     }
     let mut out = Vec::new();
     for (idx, (start, name)) in headers.iter().enumerate() {
-        let limit = headers.get(idx + 1).map_or(stop, |(next, _)| *next).min(stop);
+        let limit = headers
+            .get(idx + 1)
+            .map_or(stop, |(next, _)| *next)
+            .min(stop);
         let mut body_lines = Vec::new();
         let mut end_idx = limit;
         for (offset, raw) in lines[*start + 1..limit].iter().enumerate() {
@@ -107,8 +116,14 @@ fn extract_internal_fns(text: &str) -> Vec<InternalFn> {
     out
 }
 
-fn count_external_code_refs(lines: &[&str], word: &str, own_start_1: usize, own_end_1: usize) -> usize {
+fn count_external_code_refs(
+    lines: &[&str],
+    word: &str,
+    own_start_1: usize,
+    own_end_1: usize,
+) -> (usize, usize) {
     let mut total = 0usize;
+    let mut direct_calls = 0usize;
     for (idx, raw) in lines.iter().enumerate() {
         let ln = idx + 1;
         if ln >= own_start_1 && ln <= own_end_1 {
@@ -116,27 +131,35 @@ fn count_external_code_refs(lines: &[&str], word: &str, own_start_1: usize, own_
         }
         let code_part = raw.split("//").next().unwrap_or(raw);
         let code_part = code_part.split('#').next().unwrap_or(code_part);
-        total += count_word_occurrences(code_part, word);
+        let (refs, calls) = count_word_occurrences(code_part, word);
+        total += refs;
+        direct_calls += calls;
     }
-    total
+    (total, direct_calls)
 }
 
-fn count_word_occurrences(text: &str, word: &str) -> usize {
+fn count_word_occurrences(text: &str, word: &str) -> (usize, usize) {
     let bytes = text.as_bytes();
     let wlen = word.len();
     let mut count = 0usize;
+    let mut calls = 0usize;
     let mut pos = 0usize;
     while let Some(rel) = text[pos..].find(word) {
         let start = pos + rel;
         let end = start + wlen;
-        let left_ok = start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        let right_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
         if left_ok && right_ok {
             count += 1;
+            if bytes[end..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'(') {
+                calls += 1;
+            }
         }
         pos = end;
     }
-    count
+    (count, calls)
 }
 
 fn is_trivial_passthrough(body: &[String]) -> bool {
@@ -179,32 +202,60 @@ pub fn check_dead_and_wrappers(relative: &str, before: &str, after: &str) -> Vec
         .collect();
     let after_lines = py::splitlines(after, false);
     let mut out = Vec::new();
+    let mut micro_helpers: Vec<(usize, String)> = Vec::new();
     for f in extract_internal_fns(after) {
-        if old_names.contains(&f.name) {
-            continue;
-        }
-        let external_refs = count_external_code_refs(&after_lines, &f.name, f.line, f.end_line);
-        if external_refs == 0 {
-            out.push(DeadCodeFinding {
-                line: f.line,
-                rule: "loki/unwired-function",
-                message: format!(
-                    "newly added internal function `{}` is never called in {relative}; wire it up or delete dead code",
-                    f.name
-                ),
-            });
-        } else if external_refs == 1 && is_trivial_passthrough(&f.body_lines) {
-            out.push(DeadCodeFinding {
-                line: f.line,
-                rule: "loki/trivial-wrapper",
-                message: format!(
-                    "internal function `{}` is a single-use 1-line pass-through wrapper; inline it instead of adding indirection",
-                    f.name
-                ),
-            });
+        if !old_names.contains(&f.name) {
+            classify_new_fn(relative, &after_lines, f, &mut out, &mut micro_helpers);
         }
     }
+    if micro_helpers.len() >= 3 {
+        let names = micro_helpers
+            .iter()
+            .map(|(_, n)| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(DeadCodeFinding {
+            line: micro_helpers[0].0,
+            rule: "loki/micro-helper-sprawl",
+            message: format!(
+                "added {} single-use <=3-line internal helpers ({names}); inline trivial fragments instead of slicing functions to dodge complexity limits",
+                micro_helpers.len()
+            ),
+        });
+    }
     out
+}
+
+fn classify_new_fn(
+    relative: &str,
+    after_lines: &[&str],
+    f: InternalFn,
+    out: &mut Vec<DeadCodeFinding>,
+    micro_helpers: &mut Vec<(usize, String)>,
+) {
+    let (external_refs, direct_calls) =
+        count_external_code_refs(after_lines, &f.name, f.line, f.end_line);
+    if external_refs == 0 {
+        out.push(DeadCodeFinding {
+            line: f.line,
+            rule: "loki/unwired-function",
+            message: format!(
+                "newly added internal function `{}` is never called in {relative}; wire it up or delete dead code",
+                f.name
+            ),
+        });
+    } else if external_refs == 1 && is_trivial_passthrough(&f.body_lines) {
+        out.push(DeadCodeFinding {
+            line: f.line,
+            rule: "loki/trivial-wrapper",
+            message: format!(
+                "internal function `{}` is a single-use 1-line pass-through wrapper; inline it instead of adding indirection",
+                f.name
+            ),
+        });
+    } else if external_refs == 1 && direct_calls == 1 && f.body_lines.len() <= 3 {
+        micro_helpers.push((f.line, f.name));
+    }
 }
 
 #[cfg(test)]
@@ -230,8 +281,68 @@ def run(x):
     return _real_helper(a)
 ";
         let findings = check_dead_and_wrappers("app.py", before, after);
-        assert!(findings.iter().any(|f| f.rule == "loki/unwired-function" && f.message.contains("_orphan_helper")), "{findings:?}");
-        assert!(findings.iter().any(|f| f.rule == "loki/trivial-wrapper" && f.message.contains("_wrap_compute")), "{findings:?}");
-        assert!(!findings.iter().any(|f| f.message.contains("_real_helper")), "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "loki/unwired-function" && f.message.contains("_orphan_helper")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "loki/trivial-wrapper" && f.message.contains("_wrap_compute")),
+            "{findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.message.contains("_real_helper")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn flags_micro_helper_sprawl_but_allows_dispatch_tables() {
+        let sprawl = "\
+def _step_a(x):
+    y = x + 1
+    return y * 2
+
+def _step_b(x):
+    y = x - 1
+    return y * 3
+
+def _step_c(x):
+    y = x + 5
+    return y // 2
+
+def run(x):
+    return _step_a(x) + _step_b(x) + _step_c(x)
+";
+        let findings = check_dead_and_wrappers("app.py", "", sprawl);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "loki/micro-helper-sprawl"),
+            "{findings:?}"
+        );
+
+        let dispatch = "\
+def _h1(x):
+    return x + 1
+
+def _h2(x):
+    return x + 2
+
+def _h3(x):
+    return x + 3
+
+HANDLERS = {\"a\": _h1, \"b\": _h2, \"c\": _h3}
+";
+        let dispatch_findings = check_dead_and_wrappers("app.py", "", dispatch);
+        assert!(
+            !dispatch_findings
+                .iter()
+                .any(|f| f.rule == "loki/micro-helper-sprawl"),
+            "{dispatch_findings:?}"
+        );
     }
 }

@@ -33,8 +33,8 @@ pub const DEFAULT_KINDS: [&str; 8] = [
 
 /// The languages the hygiene model is trained/compiled for.
 const SUFFIXES: [&str; 21] = [
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go", ".ex", ".exs", ".c", ".h", ".cc", ".cpp",
-    ".cxx", ".hpp", ".zig", ".java", ".cs", ".lua",
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go", ".ex", ".exs", ".c", ".h",
+    ".cc", ".cpp", ".cxx", ".hpp", ".zig", ".java", ".cs", ".lua",
 ];
 const SECONDS: f64 = 20.0;
 const CHANGED_SECONDS: f64 = 60.0;
@@ -56,7 +56,12 @@ pub fn level(env: Option<&str>, settings: &Map<String, Value>) -> Level {
     let named = env
         .map(|v| v.trim().to_lowercase())
         .filter(|v| !v.is_empty())
-        .or_else(|| settings.get("hygiene").and_then(Value::as_str).map(String::from));
+        .or_else(|| {
+            settings
+                .get("hygiene")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
     match named.as_deref() {
         Some("all") => Level::All,
         Some("off" | "0" | "false" | "no" | "none") => Level::Off,
@@ -73,7 +78,11 @@ pub struct Squiggle {
 }
 
 fn squiggles_from_reply(reply: Vec<Vec<(usize, String, String)>>) -> Vec<Vec<Squiggle>> {
-    let squiggle = |(line, kind, message)| Squiggle { line, kind, message };
+    let squiggle = |(line, kind, message)| Squiggle {
+        line,
+        kind,
+        message,
+    };
     reply
         .into_iter()
         .map(|file| file.into_iter().map(squiggle).collect())
@@ -100,8 +109,16 @@ pub(crate) fn drive(
         let mut command = launcher.clone();
         command.extend(["-I", "-c", driver].map(String::from));
         let timeout = deadline.timeout().map_err(|_| "timed out".to_string())?;
-        match proc::run(&command, &std::env::temp_dir(), Some(request.as_bytes()), &env, timeout) {
-            Ok(out) if out.code == 0 => return parse(&out.stdout).ok_or_else(|| "unreadable reply".to_string()),
+        match proc::run(
+            &command,
+            &std::env::temp_dir(),
+            Some(request.as_bytes()),
+            &env,
+            timeout,
+        ) {
+            Ok(out) if out.code == 0 => {
+                return parse(&out.stdout).ok_or_else(|| "unreadable reply".to_string());
+            }
             Ok(out) if out.code == FAILED => {
                 let stderr = proc::text(&out.stderr);
                 return Err(stderr
@@ -177,7 +194,10 @@ impl WarmWorker {
             .and_then(|()| self.stdin.flush())
             .map_err(|error| error.to_string())?;
         let mut reply = String::new();
-        let read = self.stdout.read_line(&mut reply).map_err(|error| error.to_string())?;
+        let read = self
+            .stdout
+            .read_line(&mut reply)
+            .map_err(|error| error.to_string())?;
         if read == 0 {
             return Err("worker exited".into());
         }
@@ -210,7 +230,10 @@ pub(crate) fn parse_value(value: Value) -> Option<Vec<Vec<Squiggle>>> {
 
 /// The model's squiggles for each text, evaluated in-process in pure Rust.
 pub fn score(texts: &[&str], _deadline: Deadline) -> Result<Vec<Vec<Squiggle>>, String> {
-    texts.iter().map(|text| crate::hygiene_model::score_code(text)).collect()
+    texts
+        .iter()
+        .map(|text| crate::hygiene_model::score_code(text))
+        .collect()
 }
 
 type ScoreSlot = std::sync::Mutex<Option<Result<Vec<Squiggle>, String>>>;
@@ -218,7 +241,10 @@ type ParallelScores = (Vec<Option<Vec<Squiggle>>>, usize);
 
 /// Scores each `(text, added_lines)` pair in parallel (up to `MAX_WORKERS` threads), stopping
 /// before new files once `deadline` expires so partial results are preserved instead of discarded.
-fn score_windowed_parallel(items: &[(&str, &HashSet<usize>)], deadline: Deadline) -> Result<ParallelScores, String> {
+fn score_windowed_parallel(
+    items: &[(&str, &HashSet<usize>)],
+    deadline: Deadline,
+) -> Result<ParallelScores, String> {
     if items.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -229,7 +255,9 @@ fn score_windowed_parallel(items: &[(&str, &HashSet<usize>)], deadline: Deadline
         .min(items.len());
     let next = AtomicUsize::new(0);
     let timed_out = AtomicBool::new(false);
-    let results: Vec<ScoreSlot> = (0..items.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let results: Vec<ScoreSlot> = (0..items.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -282,8 +310,17 @@ fn added_lines(before: &str, after: &str) -> HashSet<usize> {
 /// Collects a multiset of contiguous 3-line normalized shingles from removed hunks in
 /// `git diff -U0 base --`. Requiring 3 consecutive non-blank lines prevents single deleted lines
 /// (like `return None` or `pass`) from ever masking real new issues elsewhere.
-fn removed_shingles_pool(root: &Path, base: &str, deadline: Deadline) -> HashMap<[String; 3], usize> {
-    let Ok(raw) = git_output(root, &["diff", "-U0", "--no-color", base, "--"], deadline, None) else {
+fn removed_shingles_pool(
+    root: &Path,
+    base: &str,
+    deadline: Deadline,
+) -> HashMap<[String; 3], usize> {
+    let Ok(raw) = git_output(
+        root,
+        &["diff", "-U0", "--no-color", base, "--"],
+        deadline,
+        None,
+    ) else {
         return HashMap::new();
     };
     let mut pool = HashMap::new();
@@ -354,7 +391,12 @@ fn moved_block_lines(
 fn is_refactor_noisy_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "duplicate_block" | "special_casing" | "deep_nesting" | "cramped_layout" | "dense_line" | "poor_naming"
+        "duplicate_block"
+            | "special_casing"
+            | "deep_nesting"
+            | "cramped_layout"
+            | "dense_line"
+            | "poor_naming"
     )
 }
 
@@ -399,7 +441,8 @@ fn line_uses_ident(line: &str, ident: &str) -> bool {
     for start in 0..=bytes.len() - needle.len() {
         if &bytes[start..start + needle.len()] == needle {
             let left_ok = start == 0 || !is_word(bytes[start - 1]);
-            let right_ok = start + needle.len() == bytes.len() || !is_word(bytes[start + needle.len()]);
+            let right_ok =
+                start + needle.len() == bytes.len() || !is_word(bytes[start + needle.len()]);
             if left_ok && right_ok {
                 return true;
             }
@@ -476,7 +519,9 @@ fn is_python_real_swallowed_error(after: &str, line_no: usize) -> bool {
     // If the body propagates, logs, warns, or records the failure, it is not swallowed.
     for code in &body_lines {
         if code.starts_with("raise")
-            && (code.len() == 5 || code.as_bytes()[5].is_ascii_whitespace() || code.as_bytes()[5] == b'(')
+            && (code.len() == 5
+                || code.as_bytes()[5].is_ascii_whitespace()
+                || code.as_bytes()[5] == b'(')
         {
             return false;
         }
@@ -541,8 +586,21 @@ fn is_non_doc_comment(trimmed: &str, suffix: Option<&str>) -> bool {
     let hash_lang = matches!(suffix, Some(".py" | ".ex" | ".exs" | ".rb" | ".sh") | None);
     let slash_lang = matches!(
         suffix,
-        Some(".rs" | ".go" | ".ts" | ".tsx" | ".js" | ".jsx" | ".c" | ".cc" | ".cpp" | ".h" | ".java" | ".cs" | ".zig")
-            | None
+        Some(
+            ".rs"
+                | ".go"
+                | ".ts"
+                | ".tsx"
+                | ".js"
+                | ".jsx"
+                | ".c"
+                | ".cc"
+                | ".cpp"
+                | ".h"
+                | ".java"
+                | ".cs"
+                | ".zig"
+        ) | None
     );
     if hash_lang && trimmed.starts_with('#') {
         return !trimmed.starts_with("#!") && !trimmed.starts_with("#[");
@@ -590,7 +648,8 @@ fn count_ident_occurrences(text: &str, ident: &str) -> usize {
     for start in 0..=bytes.len() - needle.len() {
         if &bytes[start..start + needle.len()] == needle {
             let left_ok = start == 0 || !is_word(bytes[start - 1]);
-            let right_ok = start + needle.len() == bytes.len() || !is_word(bytes[start + needle.len()]);
+            let right_ok =
+                start + needle.len() == bytes.len() || !is_word(bytes[start + needle.len()]);
             if left_ok && right_ok {
                 count += 1;
             }
@@ -609,7 +668,9 @@ fn check_narrator_comment_walls(
     let mut run_len = 0usize;
     let mut prev_line = 0usize;
     for &line_no in sorted {
-        let trimmed = lines.get(line_no.saturating_sub(1)).map_or("", |l| l.trim());
+        let trimmed = lines
+            .get(line_no.saturating_sub(1))
+            .map_or("", |l| l.trim());
         if trimmed.is_empty() || !is_non_doc_comment(trimmed, suffix) {
             run_len = 0;
             prev_line = line_no;
@@ -677,7 +738,10 @@ fn check_deterministic_line(
             message: "Dead legacy suffix or backwards-compatibility shim".into(),
         });
     } else if let Some(name) = private_helper_name(trimmed, suffix) {
-        let cfg_test_line = lines.iter().position(|l| l.trim() == "#[cfg(test)]").map(|i| i + 1);
+        let cfg_test_line = lines
+            .iter()
+            .position(|l| l.trim() == "#[cfg(test)]")
+            .map(|i| i + 1);
         let in_cfg_test = cfg_test_line.is_some_and(|t| line_no >= t);
         let prev_attr = line_no >= 2 && lines[line_no - 2].trim().starts_with("#[");
         if !in_cfg_test && !prev_attr && count_ident_occurrences(after, name) == 1 {
@@ -692,7 +756,11 @@ fn check_deterministic_line(
 
 /// High-precision deterministic checks for unmistakable AI-slop stubs, dead compat shims,
 /// narrator comment walls (8+ contiguous newly added non-doc comments), and orphaned private helpers.
-fn deterministic_slop_squiggles(after: &str, added: &HashSet<usize>, suffix: Option<&str>) -> Vec<Squiggle> {
+fn deterministic_slop_squiggles(
+    after: &str,
+    added: &HashSet<usize>,
+    suffix: Option<&str>,
+) -> Vec<Squiggle> {
     let mut found = Vec::new();
     let lines = py::splitlines(after, false);
     let mut sorted: Vec<usize> = added.iter().copied().collect();
@@ -736,8 +804,16 @@ fn merged_with_added(
         .filter(|s| added.contains(&s.line))
         .filter(|s| level == Level::All || DEFAULT_KINDS.contains(&s.kind.as_str()))
         .filter(|s| !(moved.contains(&s.line) && is_refactor_noisy_kind(&s.kind)))
-        .filter(|s| !(is_python && s.kind == "swallowed_error" && !is_python_real_swallowed_error(after, s.line)))
-        .filter(|s| !(is_rust && s.kind == "swallowed_error" && !is_rust_real_swallowed_error(after, s.line)))
+        .filter(|s| {
+            !(is_python
+                && s.kind == "swallowed_error"
+                && !is_python_real_swallowed_error(after, s.line))
+        })
+        .filter(|s| {
+            !(is_rust
+                && s.kind == "swallowed_error"
+                && !is_rust_real_swallowed_error(after, s.line))
+        })
         .filter(|s| !nits.iter().any(|n| n.line == s.line && n.kind == s.kind))
         .filter(|s| !det.iter().any(|d| d.line == s.line && d.kind == s.kind));
     nits.iter()
@@ -766,7 +842,13 @@ pub fn merged(
 }
 
 /// [`merged`] for the model alone.
-pub fn notes(name: &str, before: &str, after: &str, squiggles: &[Squiggle], level: Level) -> Vec<String> {
+pub fn notes(
+    name: &str,
+    before: &str,
+    after: &str,
+    squiggles: &[Squiggle],
+    level: Level,
+) -> Vec<String> {
     merged(name, before, after, squiggles, &[], level)
 }
 
@@ -783,7 +865,12 @@ pub fn written(root: &Path, files: &[String], level: Level) -> Vec<String> {
 }
 
 /// [`written`], with nits run by `nits_launchers`.
-pub fn written_with(root: &Path, files: &[String], level: Level, nits_launchers: &[Vec<String>]) -> Vec<String> {
+pub fn written_with(
+    root: &Path,
+    files: &[String],
+    level: Level,
+    nits_launchers: &[Vec<String>],
+) -> Vec<String> {
     against(root, files, "HEAD", level, nits_launchers, SECONDS)
 }
 
@@ -814,12 +901,22 @@ pub fn changed(root: &Path, base: &str, level: Level) -> Vec<String> {
     };
     let mut unique = BTreeSet::new();
     for raw in [&listed, &untracked] {
-        for name in String::from_utf8_lossy(raw).split('\0').filter(|name| !name.is_empty()) {
+        for name in String::from_utf8_lossy(raw)
+            .split('\0')
+            .filter(|name| !name.is_empty())
+        {
             unique.insert(name.to_string());
         }
     }
     let files: Vec<String> = unique.into_iter().take(MAX_CHANGED_FILES).collect();
-    against(root, &files, base, level, &nits::launchers(), CHANGED_SECONDS)
+    against(
+        root,
+        &files,
+        base,
+        level,
+        &nits::launchers(),
+        CHANGED_SECONDS,
+    )
 }
 
 fn against(
@@ -837,7 +934,11 @@ fn against(
     let sources: Vec<(&str, String)> = files
         .iter()
         .filter(|name| checked(name))
-        .filter_map(|name| proc::read_text(&root.join(name)).ok().map(|text| (name.as_str(), text)))
+        .filter_map(|name| {
+            proc::read_text(&root.join(name))
+                .ok()
+                .map(|text| (name.as_str(), text))
+        })
         .collect();
     if sources.is_empty() {
         return vec![];
@@ -898,6 +999,9 @@ fn extra_diff_notes(
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
         for f in crate::deadcode::check_dead_and_wrappers(name, before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+        for f in crate::color::check_positional_records(name, before, after) {
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
         out.extend(crate::shape::check_shape_anomalies(name, before, after));
@@ -996,10 +1100,17 @@ fn score_active(
     deadline: Deadline,
 ) -> Vec<String> {
     let mut gaps = Vec::new();
-    let active_sources: Vec<(&str, String)> = active.iter().map(|(n, a, _, _)| (*n, a.clone())).collect();
+    let active_sources: Vec<(&str, String)> =
+        active.iter().map(|(n, a, _, _)| (*n, a.clone())).collect();
     // nits first: it answers in a fraction of a second, the model can take most of the deadline.
     let parsed = if active_sources.iter().any(|(name, _)| nits::reads(name)) {
-        nits::score(nits_launchers, &active_sources, level == Level::All, deadline).unwrap_or_else(|reason| {
+        nits::score(
+            nits_launchers,
+            &active_sources,
+            level == Level::All,
+            deadline,
+        )
+        .unwrap_or_else(|reason| {
             gaps.push(format!("NOT CHECKED nits: {reason}"));
             vec![vec![]; active.len()]
         })
@@ -1026,12 +1137,16 @@ fn score_active(
     }
 
     let mut found = Vec::new();
-    for (((name, after, added, moved), model_opt), nits_list) in active.iter().zip(&scored).zip(&parsed) {
+    for (((name, after, added, moved), model_opt), nits_list) in
+        active.iter().zip(&scored).zip(&parsed)
+    {
         let model = model_opt.as_deref().unwrap_or(&[]);
         if model.is_empty() && nits_list.is_empty() {
             continue;
         }
-        found.extend(merged_with_added(name, after, added, moved, model, nits_list, level));
+        found.extend(merged_with_added(
+            name, after, added, moved, model, nits_list, level,
+        ));
     }
     if found.len() > MAX_NOTES {
         let more = found.len() - MAX_NOTES;
@@ -1058,8 +1173,14 @@ raise NotImplementedError(\"finish me\")
         let added: HashSet<usize> = (1..=5).collect();
         let found = deterministic_slop_squiggles(code, &added, Some(".py"));
         assert_eq!(found.len(), 2, "expected only lines 4 and 5: {found:?}");
-        assert_eq!((found[0].line, found[0].kind.as_str()), (4, "stub_placeholder"));
-        assert_eq!((found[1].line, found[1].kind.as_str()), (5, "dead_compat_shim"));
+        assert_eq!(
+            (found[0].line, found[0].kind.as_str()),
+            (4, "stub_placeholder")
+        );
+        assert_eq!(
+            (found[1].line, found[1].kind.as_str()),
+            (5, "dead_compat_shim")
+        );
 
         let orphan_and_wall = "\
 # line 1
@@ -1079,7 +1200,10 @@ val = _used_helper(1)
         let all_lines: HashSet<usize> = (1..=13).collect();
         let hits = deterministic_slop_squiggles(orphan_and_wall, &all_lines, Some(".py"));
         let pairs: Vec<(usize, &str)> = hits.iter().map(|s| (s.line, s.kind.as_str())).collect();
-        assert_eq!(pairs, vec![(1, "narrator_comment_wall"), (9, "orphan_private_helper")]);
+        assert_eq!(
+            pairs,
+            vec![(1, "narrator_comment_wall"), (9, "orphan_private_helper")]
+        );
     }
 
     #[test]
@@ -1179,15 +1303,21 @@ fn b() {
         ];
         let notes = merged_with_added("a.rs", after, &added, &moved, &model, &[], Level::On);
         assert!(
-            !notes.iter().any(|n| n.starts_with("a.rs:2: loki/hygiene-duplicate-block")),
+            !notes
+                .iter()
+                .any(|n| n.starts_with("a.rs:2: loki/hygiene-duplicate-block")),
             "moved block should suppress duplicate-block: {notes:?}"
         );
         assert!(
-            notes.iter().any(|n| n.starts_with("a.rs:2: loki/hygiene-swallowed-error")),
+            notes
+                .iter()
+                .any(|n| n.starts_with("a.rs:2: loki/hygiene-swallowed-error")),
             "moved block must NEVER suppress swallowed-error: {notes:?}"
         );
         assert!(
-            notes.iter().any(|n| n.starts_with("a.rs:7: loki/hygiene-duplicate-block")),
+            notes
+                .iter()
+                .any(|n| n.starts_with("a.rs:7: loki/hygiene-duplicate-block")),
             "duplicated second copy must still flag duplicate-block: {notes:?}"
         );
     }
