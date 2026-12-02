@@ -74,7 +74,7 @@
     "import/consistent-type-specifier-style": ["error", "prefer-top-level"],
     "typescript/consistent-type-imports": "error",
     "typescript/no-confusing-non-null-assertion": "error",
-    "typescript/no-explicit-any": "warn",
+    "typescript/no-explicit-any": "error",
     "typescript/no-non-null-assertion": "warn",
     "typescript/ban-ts-comment": ["error", { "ts-expect-error": "allow-with-description", "ts-ignore": true, "ts-nocheck": true }],
     "typescript/consistent-type-assertions": ["warn", { "assertionStyle": "as", "objectLiteralTypeAssertions": "never" }],

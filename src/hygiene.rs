@@ -298,7 +298,7 @@ fn score_windowed_parallel(
 }
 
 /// The 1-based lines of `after` that are not in `before`.
-fn added_lines(before: &str, after: &str) -> HashSet<usize> {
+pub(crate) fn added_lines(before: &str, after: &str) -> HashSet<usize> {
     let (old, new) = (py::splitlines(before, false), py::splitlines(after, false));
     py::opcodes(&old, &new)
         .into_iter()
@@ -1013,6 +1013,9 @@ fn extra_diff_notes(
         for f in crate::datamodel::check_stringly_typed_records(name, before, after) {
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
+        for f in crate::datamodel::check_untyped_record_fields(name, before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
         out.extend(crate::shape::check_shape_anomalies(name, before, after));
         if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {
             out.push(frag);
@@ -1050,6 +1053,9 @@ fn preview_structural_notes(name: &str, before: &str, after: &str) -> Vec<String
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
     for f in crate::datamodel::check_stringly_typed_records(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::datamodel::check_untyped_record_fields(name, before, after) {
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
     if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {

@@ -1362,6 +1362,154 @@ fn mypy_baseline_errors(
     mypy_previous_errors(root, paths, &before, deadline)
 }
 
+fn parse_ty_errors(stdout: &str, added: &HashMap<String, HashSet<usize>>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in py::splitlines(stdout, false) {
+        let Some((head, msg)) = raw.split_once(": error[") else {
+            continue;
+        };
+        let parts: Vec<&str> = head.rsplitn(3, ':').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let path = parts[2].trim();
+        let Ok(line) = parts[1].trim().parse::<usize>() else {
+            continue;
+        };
+        if added.get(path).is_some_and(|set| set.contains(&line)) {
+            crate::evidence::finding("ty", Some(path));
+            out.push(format!("{path}:{line}: ty[{msg}"));
+        }
+    }
+    out.truncate(MAX_VIOLATIONS);
+    out
+}
+
+fn parse_pyright_errors(
+    root: &Path,
+    stdout: &str,
+    added: &HashMap<String, HashSet<usize>>,
+) -> Vec<String> {
+    let Ok(doc) = serde_json::from_str::<Value>(stdout) else {
+        return vec![];
+    };
+    let Some(items) = doc.get("generalDiagnostics").and_then(Value::as_array) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("severity").and_then(Value::as_str) != Some("error") {
+            continue;
+        }
+        let Some(file) = item.get("file").and_then(Value::as_str) else {
+            continue;
+        };
+        let rel = Path::new(file)
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| file.to_string());
+        let Some(line0) = item.pointer("/range/start/line").and_then(Value::as_u64) else {
+            continue;
+        };
+        let line = line0 as usize + 1;
+        if !added.get(&rel).is_some_and(|set| set.contains(&line)) {
+            continue;
+        }
+        let rule = item.get("rule").and_then(Value::as_str).unwrap_or("error");
+        let msg = item.get("message").and_then(Value::as_str).unwrap_or("");
+        crate::evidence::finding(&format!("pyright:{rule}"), Some(&rel));
+        out.push(format!("{rel}:{line}: pyright[{rule}]: {msg}"));
+    }
+    out.truncate(MAX_VIOLATIONS);
+    out
+}
+
+fn added_lines_by_path(
+    root: &Path,
+    paths: &[String],
+    after: &HashMap<String, String>,
+    deadline: Deadline,
+) -> Result<HashMap<String, HashSet<usize>>, CheckError> {
+    let before = read_head_texts(root, paths, deadline)?;
+    let mut out = HashMap::new();
+    for name in paths {
+        let old = before.get(name).map_or("", String::as_str);
+        let new = after.get(name).map_or("", String::as_str);
+        out.insert(name.clone(), crate::hygiene::added_lines(old, new));
+    }
+    Ok(out)
+}
+
+fn ty_violations(
+    root: &Path,
+    binary: String,
+    paths: &[String],
+    after: &HashMap<String, String>,
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
+    let mut cmd = vec![
+        binary,
+        "check".into(),
+        "--output-format".into(),
+        "concise".into(),
+    ];
+    cmd.extend(paths.iter().cloned());
+    let output = proc::run(&cmd, root, None, &[], deadline.timeout()?)?;
+    let stdout = proc::text(&output.stdout);
+    if output.code == 0 || stdout.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let added = added_lines_by_path(root, paths, after, deadline)?;
+    Ok(parse_ty_errors(&stdout, &added))
+}
+
+fn pyright_violations(
+    root: &Path,
+    binary: String,
+    paths: &[String],
+    after: &HashMap<String, String>,
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
+    let mut cmd = vec![binary, "--outputjson".into()];
+    cmd.extend(paths.iter().cloned());
+    let output = proc::run(&cmd, root, None, &[], deadline.timeout()?)?;
+    let stdout = proc::text(&output.stdout);
+    if output.code == 0 || !stdout.trim_start().starts_with('{') {
+        return Ok(vec![]);
+    }
+    let added = added_lines_by_path(root, paths, after, deadline)?;
+    Ok(parse_pyright_errors(root, &stdout, &added))
+}
+
+/// Net-new Python type errors via `ty`, `mypy`, or `pyright` (first available).
+fn python_type_violations(
+    root: &Path,
+    paths: &[String],
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
+    if paths.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(ty) = resolve_tool(root, "ty") {
+        let after = read_worktree_texts(root, paths)?;
+        if !any_annotated_python(&after, paths)? {
+            return Ok(vec![]);
+        }
+        return ty_violations(root, ty, paths, &after, deadline);
+    }
+    if mypy_binary(root).is_some() {
+        return mypy_violations(root, paths, deadline);
+    }
+    if let Some(pyright) = resolve_tool(root, "pyright") {
+        let after = read_worktree_texts(root, paths)?;
+        if !any_annotated_python(&after, paths)? {
+            return Ok(vec![]);
+        }
+        return pyright_violations(root, pyright, paths, &after, deadline);
+    }
+    Ok(vec![])
+}
+
 /// Net-new mypy errors in written files, against their committed text.
 fn mypy_violations(
     root: &Path,
@@ -1390,12 +1538,7 @@ fn oxlint_violations(
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let binary = resolve_tool(root, "oxlint").unwrap_or_else(|| "None".into());
-    let mut command: Vec<String> = vec![
-        binary,
-        "--fix".into(),
-        "--format".into(),
-        "unix".into(),
-    ];
+    let mut command: Vec<String> = vec![binary, "--fix".into(), "--format".into(), "unix".into()];
     if resolve_tool(root, "tsgolint").is_some() || resolve_tool(root, "tsrs").is_some() {
         command.push("--type-aware".into());
     }
@@ -1858,7 +2001,7 @@ fn check_python_batch(
     if violations.is_empty() {
         optional(
             "python types",
-            mypy_violations(root, &names, deadline),
+            python_type_violations(root, &names, deadline),
             strict,
             violations,
             warnings,
@@ -2345,5 +2488,26 @@ mod tests {
             ),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn parses_ty_and_pyright_errors_on_added_lines() {
+        let mut added = HashMap::new();
+        added.insert("app.py".to_string(), HashSet::from([2usize]));
+
+        let ty_out = "app.py:2:12: error[invalid-return-type] Return type does not match\n\
+                      app.py:9:1: error[unresolved-reference] Unresolved name\n";
+        let ty_hits = parse_ty_errors(ty_out, &added);
+        assert_eq!(ty_hits.len(), 1, "{ty_hits:?}");
+        assert!(ty_hits[0].contains("app.py:2: ty[invalid-return-type]"));
+
+        let pr_out = r#"{"generalDiagnostics":[
+            {"file":"/repo/app.py","severity":"error","rule":"reportReturnType","message":"bad return","range":{"start":{"line":1,"character":4}}},
+            {"file":"/repo/app.py","severity":"warning","rule":"reportUnused","message":"unused","range":{"start":{"line":1,"character":0}}},
+            {"file":"/repo/app.py","severity":"error","rule":"reportGeneral","message":"old","range":{"start":{"line":8,"character":0}}}
+        ]}"#;
+        let pr_hits = parse_pyright_errors(Path::new("/repo"), pr_out, &added);
+        assert_eq!(pr_hits.len(), 1, "{pr_hits:?}");
+        assert!(pr_hits[0].contains("app.py:2: pyright[reportReturnType]: bad return"));
     }
 }

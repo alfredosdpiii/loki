@@ -365,6 +365,124 @@ pub fn check_stringly_typed_records(
     out
 }
 
+fn py_indent(raw: &str) -> usize {
+    raw.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn is_typed_record_class(trimmed: &str, prev_was_dataclass: bool) -> Option<String> {
+    let rest = trimmed.strip_prefix("class ")?;
+    let name = rest.split(['(', ':', ' ']).next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let is_named_record =
+        prev_was_dataclass || rest.contains("NamedTuple") || rest.contains("TypedDict");
+    is_named_record.then(|| name.to_string())
+}
+
+fn is_untyped_field_annotation(raw_ann: &str) -> bool {
+    let cleaned = raw_ann
+        .split('#')
+        .next()
+        .unwrap_or(raw_ann)
+        .trim()
+        .trim_end_matches("| None")
+        .trim_start_matches("None |")
+        .trim();
+    matches!(
+        cleaned,
+        "Any"
+            | "typing.Any"
+            | "object"
+            | "tuple"
+            | "dict"
+            | "list"
+            | "set"
+            | "tuple[Any, ...]"
+            | "dict[str, Any]"
+            | "list[Any]"
+    )
+}
+
+fn collect_untyped_record_fields(text: &str) -> BTreeMap<(String, String), (usize, String)> {
+    let mut out = BTreeMap::new();
+    let mut prev_dataclass = false;
+    let mut cur_class: Option<(String, usize)> = None;
+    for (idx, raw) in py::splitlines(text, false).into_iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = py_indent(raw);
+        if let Some((_, cls_indent)) = &cur_class
+            && (indent <= *cls_indent
+                || trimmed.starts_with("def ")
+                || trimmed.starts_with("async def ")
+                || trimmed.starts_with('@'))
+        {
+            cur_class = None;
+        }
+        if trimmed.starts_with("@dataclass") {
+            prev_dataclass = true;
+            continue;
+        }
+        if let Some(cls_name) = is_typed_record_class(trimmed, prev_dataclass) {
+            cur_class = Some((cls_name, indent));
+            prev_dataclass = false;
+            continue;
+        }
+        prev_dataclass = false;
+        let Some((ref cls_name, _)) = cur_class else {
+            continue;
+        };
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let field = lhs.trim();
+        if !field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let ann = rhs.split('=').next().unwrap_or(rhs).trim();
+        if is_untyped_field_annotation(ann) {
+            out.insert((cls_name.clone(), field.into()), (idx + 1, ann.into()));
+        }
+    }
+    out
+}
+
+/// Detects newly introduced bare `tuple`/`dict`/`list`/`Any` fields on `@dataclass`/`NamedTuple`/`TypedDict`.
+pub fn check_untyped_record_fields(
+    relative: &str,
+    before: &str,
+    after: &str,
+) -> Vec<DataModelFinding> {
+    if is_test_path(relative) || !relative.to_ascii_lowercase().ends_with(".py") {
+        return Vec::new();
+    }
+    let old = collect_untyped_record_fields(before);
+    let mut out = Vec::new();
+    for ((cls, field), (line, ann)) in collect_untyped_record_fields(after) {
+        if old.contains_key(&(cls.clone(), field.clone())) {
+            continue;
+        }
+        let msg = format!(
+            "untyped field `{cls}.{field}: {ann}`; parameterize container or use typed variant"
+        );
+        out.push(DataModelFinding {
+            line,
+            rule: "loki/untyped-record-field",
+            message: msg,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +539,30 @@ def handle(req, config):
         return req[\"headers\"] + config[\"host\"] + config[\"port\"] + config[\"token\"]
 ";
         assert!(check_stringly_typed_records("app.py", "", benign).is_empty());
+    }
+
+    #[test]
+    fn flags_untyped_dataclass_fields() {
+        let untyped = "\
+@dataclass
+class Node:
+    kind: str
+    args: tuple = ()
+    meta: dict = field(default_factory=dict)
+";
+        let hits = check_untyped_record_fields("parser.py", "", untyped);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].rule, "loki/untyped-record-field");
+        assert!(check_untyped_record_fields("parser.py", untyped, untyped).is_empty());
+
+        let typed = "\
+@dataclass
+class Binary:
+    op: str
+    left: Expr
+    right: Expr
+    tags: list[str] = field(default_factory=list)
+";
+        assert!(check_untyped_record_fields("parser.py", "", typed).is_empty());
     }
 }
