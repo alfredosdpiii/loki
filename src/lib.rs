@@ -13,10 +13,11 @@ pub mod apply;
 pub mod auto_setup;
 pub mod autofix;
 pub mod child;
+pub mod color;
 pub mod compat;
 pub mod config;
-pub mod color;
 pub mod daemon;
+pub mod datamodel;
 pub mod deadcode;
 pub mod diffguard;
 pub mod elixir;
@@ -186,8 +187,10 @@ pub fn resolve(path: &Path) -> PathBuf {
     let absolute = std::env::current_dir()
         .map(|cwd| cwd.join(path))
         .unwrap_or_else(|_| path.to_path_buf());
-    let mut pending: std::collections::VecDeque<PathBuf> =
-        absolute.components().map(|c| PathBuf::from(c.as_os_str())).collect();
+    let mut pending: std::collections::VecDeque<PathBuf> = absolute
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
     let mut out = PathBuf::from("/");
     let mut hops = 0;
     while let Some(part) = pending.pop_front() {
@@ -217,7 +220,9 @@ pub fn resolve(path: &Path) -> PathBuf {
 }
 
 fn relative_posix(path: &Path, root: &Path) -> Option<String> {
-    path.strip_prefix(root).ok().map(|p| p.to_string_lossy().into_owned())
+    path.strip_prefix(root)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// `path_matches`: `/**` suffix matches a subtree, otherwise `fnmatch`.
@@ -235,13 +240,19 @@ pub fn path_matches(path: &str, pattern: &str) -> bool {
 
 pub fn valid_path(path: &str) -> Result<(), CheckError> {
     if path.is_empty() || path.contains('\0') {
-        return Err(CheckError::Value("path must be a nonempty string without NUL".into()));
+        return Err(CheckError::Value(
+            "path must be a nonempty string without NUL".into(),
+        ));
     }
     Ok(())
 }
 
 /// `protect_path`: root confinement, directory targets and protected files.
-pub fn protect_path(path: &str, root: &Path, config: &Config) -> Result<Option<String>, CheckError> {
+pub fn protect_path(
+    path: &str,
+    root: &Path,
+    config: &Config,
+) -> Result<Option<String>, CheckError> {
     protect_path_with(path, root, config, true)
 }
 
@@ -257,24 +268,39 @@ pub fn protect_path_with(
     let root = resolve(root);
     let lexical = lexical_path(&root, path);
     let resolved = resolve(&lexical);
-    let (Some(first), Some(second)) = (relative_posix(&lexical, &root), relative_posix(&resolved, &root)) else {
+    let (Some(first), Some(second)) = (
+        relative_posix(&lexical, &root),
+        relative_posix(&resolved, &root),
+    ) else {
         evidence::finding("root-confinement", Some(path));
         return Ok(Some(format!("loki: outside project root: {path}")));
     };
     let relatives = [
         if first.is_empty() { ".".into() } else { first },
-        if second.is_empty() { ".".into() } else { second },
+        if second.is_empty() {
+            ".".into()
+        } else {
+            second
+        },
     ];
     if resolved.is_dir() {
         evidence::finding("directory-target", Some(path));
-        return Ok(Some(format!("loki: directory target is not a file: {path}")));
+        return Ok(Some(format!(
+            "loki: directory target is not a file: {path}"
+        )));
     }
     if allow_override && std::env::var("LOKI_ALLOW_PROTECTED").as_deref() == Ok("1") {
         return Ok(None);
     }
-    if relatives.iter().any(|r| patterns.iter().any(|p| path_matches(r, p))) {
+    if relatives
+        .iter()
+        .any(|r| patterns.iter().any(|p| path_matches(r, p)))
+    {
         evidence::finding("protected-path", Some(&relatives[0]));
-        return Ok(Some(format!("{PROTECTED_FILE}{}{PROTECTED_FILE_HINT}", relatives[0])));
+        return Ok(Some(format!(
+            "{PROTECTED_FILE}{}{PROTECTED_FILE_HINT}",
+            relatives[0]
+        )));
     }
     Ok(None)
 }
@@ -321,8 +347,16 @@ fn is_known_preview_tool(harness: &str, name: &str) -> bool {
     )
 }
 
-fn extract_write_content(old: &str, data: &Map<String, Value>, harness: &str) -> Result<Option<String>, CheckError> {
-    let key = if harness == "agy" { "Content" } else { "content" };
+fn extract_write_content(
+    old: &str,
+    data: &Map<String, Value>,
+    harness: &str,
+) -> Result<Option<String>, CheckError> {
+    let key = if harness == "agy" {
+        "Content"
+    } else {
+        "content"
+    };
     let text = match data.get(key) {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(s)) => s.clone(),
@@ -353,7 +387,8 @@ fn apply_preview_edit(
     let Some(edit) = edit.as_object() else {
         return Err(CheckError::Value("invalid edit preview".into()));
     };
-    let (Some(Value::String(source)), Some(Value::String(replacement))) = (edit.get(fields.0), edit.get(fields.1))
+    let (Some(Value::String(source)), Some(Value::String(replacement))) =
+        (edit.get(fields.0), edit.get(fields.1))
     else {
         return Ok(None);
     };
@@ -365,7 +400,8 @@ fn apply_preview_edit(
     if matches == 0 || (matches != 1 && !replace_all) {
         return Ok(None);
     }
-    let size = content.len() as i64 + matches as i64 * (replacement.len() as i64 - source.len() as i64);
+    let size =
+        content.len() as i64 + matches as i64 * (replacement.len() as i64 - source.len() as i64);
     if size > PREVIEW_LIMIT as i64 {
         return Err(CheckError::Value("preview exceeds 4 MiB".into()));
     }
@@ -387,7 +423,11 @@ fn apply_preview_edits(
     let edits: &[Value] = if name == "MultiEdit" {
         match data.get("edits") {
             Some(Value::Array(items)) if (1..=256).contains(&items.len()) => items,
-            _ => return Err(CheckError::Value("edit preview requires 1 to 256 edits".into())),
+            _ => {
+                return Err(CheckError::Value(
+                    "edit preview requires 1 to 256 edits".into(),
+                ));
+            }
         }
     } else {
         &single
@@ -409,13 +449,19 @@ fn apply_preview_edits(
     Ok(Some(content))
 }
 
-fn load_preview_base(root: &Path, paths: &[String]) -> Result<(String, Option<Vec<u8>>, String), CheckError> {
+fn load_preview_base(
+    root: &Path,
+    paths: &[String],
+) -> Result<(String, Option<Vec<u8>>, String), CheckError> {
     if paths.len() != 1 {
-        return Err(CheckError::Value("single-file preview requires one target".into()));
+        return Err(CheckError::Value(
+            "single-file preview requires one target".into(),
+        ));
     }
     let root = resolve(root);
     let path = lexical_path(&root, &paths[0]);
-    let relative = relative_posix(&path, &root).ok_or_else(|| CheckError::Value("invalid preview envelope".into()))?;
+    let relative = relative_posix(&path, &root)
+        .ok_or_else(|| CheckError::Value("invalid preview envelope".into()))?;
     if resolve(&path) != path {
         return Err(CheckError::Value(
             "preview through symlinked paths is unsupported".into(),
@@ -444,7 +490,9 @@ fn compute_preview_content(
         return extract_write_content(old, data, harness);
     }
     if before.is_none() {
-        return Err(CheckError::Value("edit preview requires an existing file".into()));
+        return Err(CheckError::Value(
+            "edit preview requires an existing file".into(),
+        ));
     }
     apply_preview_edits(old, data, name, harness, deadline)
 }
@@ -463,12 +511,18 @@ fn extract_tool_call<'a>(payload: &'a Value, harness: &str) -> Option<ToolCall<'
     if harness == "agy" {
         return extract_agy_tool_call(object);
     }
-    let name = object.get("tool_name")?.as_str().filter(|n| !n.is_empty())?;
+    let name = object
+        .get("tool_name")?
+        .as_str()
+        .filter(|n| !n.is_empty())?;
     let input = object.get("tool_input")?.as_object()?;
     Some((name, input))
 }
 
-fn extract_preview_call<'a>(payload: &'a Value, harness: &str) -> Result<Option<ToolCall<'a>>, CheckError> {
+fn extract_preview_call<'a>(
+    payload: &'a Value,
+    harness: &str,
+) -> Result<Option<ToolCall<'a>>, CheckError> {
     if harness == "agy" {
         return extract_tool_call(payload, harness)
             .map(Some)
@@ -479,7 +533,10 @@ fn extract_preview_call<'a>(payload: &'a Value, harness: &str) -> Result<Option<
         .and_then(|p| p.get("tool_input"))
         .and_then(Value::as_object)
         .ok_or_else(|| CheckError::Value("invalid preview envelope".into()))?;
-    let name = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let name = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if payload.get("tool_name").is_some_and(|n| !n.is_string()) {
         return Ok(None);
     }
@@ -501,7 +558,8 @@ fn preview_changes(
         return Ok(None);
     }
     let (relative, before, old) = load_preview_base(root, paths)?;
-    let Some(content) = compute_preview_content(&old, &before, data, name, harness, deadline)? else {
+    let Some(content) = compute_preview_content(&old, &before, data, name, harness, deadline)?
+    else {
         return Ok(None);
     };
     if content.len() > PREVIEW_LIMIT {
@@ -553,7 +611,9 @@ fn write_oxlint_workspace(
     let mut files: Vec<OxlintFile> = Vec::new();
     for (index, (relative, old, new)) in changes.iter().enumerate() {
         for (side, content) in [("before", old), ("after", new)] {
-            let content = content.replace("eslint", "xslint").replace("oxlint", "xxlint");
+            let content = content
+                .replace("eslint", "xslint")
+                .replace("oxlint", "xxlint");
             let filename = relative.rsplit('/').next().unwrap_or(relative);
             let name = format!("{side}/{index}/{filename}");
             let path = work.join(&name);
@@ -575,11 +635,21 @@ fn extract_oxlint_span(span: &Value, content: &str) -> Result<(i64, String, Stri
     ) else {
         return Err(invalid("invalid Oxlint preview diagnostic span"));
     };
-    if offset < 0 || length < 0 || offset + length > encoded.len() as i64 || line < 1 || line > lines.len() as i64 {
+    if offset < 0
+        || length < 0
+        || offset + length > encoded.len() as i64
+        || line < 1
+        || line > lines.len() as i64
+    {
         return Err(invalid("invalid Oxlint preview diagnostic span"));
     }
-    let snippet = proc::decode(&encoded[offset as usize..(offset + length) as usize]).map_err(CheckError::Value)?;
-    Ok((line, py::strip(lines[line as usize - 1]).to_string(), snippet))
+    let snippet = proc::decode(&encoded[offset as usize..(offset + length) as usize])
+        .map_err(CheckError::Value)?;
+    Ok((
+        line,
+        py::strip(lines[line as usize - 1]).to_string(),
+        snippet,
+    ))
 }
 
 fn parse_oxlint_diagnostic<'a>(
@@ -593,8 +663,14 @@ fn parse_oxlint_diagnostic<'a>(
     else {
         return Err(invalid("invalid Oxlint preview diagnostic"));
     };
-    let code = item.get("code").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let message = item.get("message").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let code = item
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let message = item
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let span = item
         .get("labels")
         .and_then(Value::as_array)
@@ -605,7 +681,13 @@ fn parse_oxlint_diagnostic<'a>(
         return Err(invalid("unpositioned Oxlint preview diagnostic"));
     };
     let (line, line_text, snippet) = extract_oxlint_span(span, content)?;
-    let key = (relative.clone(), code.to_string(), message.to_string(), line_text, snippet);
+    let key = (
+        relative.clone(),
+        code.to_string(),
+        message.to_string(),
+        line_text,
+        snippet,
+    );
     Ok((*side, key, line))
 }
 
@@ -615,7 +697,8 @@ fn collect_oxlint_violations(
 ) -> Result<Vec<String>, CheckError> {
     let mut before: py::Counter<OxlintPrint> = py::Counter::new();
     let mut after: py::Counter<OxlintPrint> = py::Counter::new();
-    let mut locations: std::collections::HashMap<OxlintPrint, i64> = std::collections::HashMap::new();
+    let mut locations: std::collections::HashMap<OxlintPrint, i64> =
+        std::collections::HashMap::new();
     for item in diagnostics {
         let (side, key, line) = parse_oxlint_diagnostic(item, files)?;
         if side == "before" {
@@ -629,7 +712,10 @@ fn collect_oxlint_violations(
     for (key, count) in after.minus(&before) {
         evidence::finding(&format!("preview-{}", key.1), Some(&key.0));
         for _ in 0..count {
-            violations.push(format!("{}:{}: {}: {}", key.0, locations[&key], key.1, key.2));
+            violations.push(format!(
+                "{}:{}: {}: {}",
+                key.0, locations[&key], key.1, key.2
+            ));
         }
     }
     violations.truncate(MAX_VIOLATIONS);
@@ -641,12 +727,15 @@ fn parse_oxlint_report(
     expected_files: usize,
     expected_rules: usize,
 ) -> Result<Vec<Value>, CheckError> {
-    if !(result.code == 0 || result.code == 1) || !py::strip(&proc::text(&result.stderr)).is_empty() {
-        return Err(invalid("Oxlint preview failed or reported incomplete coverage"));
+    if !(result.code == 0 || result.code == 1) || !py::strip(&proc::text(&result.stderr)).is_empty()
+    {
+        return Err(invalid(
+            "Oxlint preview failed or reported incomplete coverage",
+        ));
     }
     let stdout = proc::text(&result.stdout);
-    let report: Value =
-        serde_json::from_str(&stdout).map_err(|e| CheckError::Value(pyjson::error_text(&stdout, &e)))?;
+    let report: Value = serde_json::from_str(&stdout)
+        .map_err(|e| CheckError::Value(pyjson::error_text(&stdout, &e)))?;
     let complete = report.is_object()
         && exact_int(&report["number_of_files"]) == Some(expected_files as i64)
         && exact_int(&report["number_of_rules"]) == Some(expected_rules as i64)
@@ -654,7 +743,10 @@ fn parse_oxlint_report(
     if !complete {
         return Err(invalid("invalid or incomplete Oxlint preview report"));
     }
-    let diagnostics = report["diagnostics"].as_array().cloned().unwrap_or_default();
+    let diagnostics = report["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if diagnostics.is_empty() != (result.code == 0) {
         return Err(invalid("Oxlint preview status disagrees with diagnostics"));
     }
@@ -746,7 +838,11 @@ fn preview_oxlint(
         "--format".into(),
         "json".into(),
     ];
-    command.extend(files.iter().map(|(name, _)| work.join(name).to_string_lossy().into_owned()));
+    command.extend(
+        files
+            .iter()
+            .map(|(name, _)| work.join(name).to_string_lossy().into_owned()),
+    );
     let result = proc::run(&command, work, None, &[], deadline.timeout()?)?;
     let rules = JS_PREVIEW_RULES.len() + landmines.map_or(0, |_| LANDMINE_RULES.len());
     let diagnostics = parse_oxlint_report(&result, files.len(), rules)?;
@@ -765,7 +861,9 @@ fn run_javascript_preview(
     violations: &mut Vec<String>,
 ) -> Result<(), CheckError> {
     if violations.is_empty() {
-        violations.extend(typescript::preview_typescript(root, config, changes, deadline)?);
+        violations.extend(typescript::preview_typescript(
+            root, config, changes, deadline,
+        )?);
     }
     match preview_oxlint(root, changes, deadline) {
         Ok(found) => {
@@ -826,13 +924,19 @@ pub fn preview_violations(
     warnings: &mut Vec<String>,
     config: &config::Config,
 ) -> Result<Vec<String>, CheckError> {
-    let Some(payload) = payload else { return Ok(vec![]) };
-    let javascript = paths.iter().any(|p| rules::language(p) == Some("typescript"));
+    let Some(payload) = payload else {
+        return Ok(vec![]);
+    };
+    let javascript = paths
+        .iter()
+        .any(|p| rules::language(p) == Some("typescript"));
     let mut violations: Vec<String> = Vec::new();
     let mut previewed = false;
     let attempt = (|| -> Result<(), CheckError> {
         let Some(changes) = preview_changes(root, paths, payload, harness, deadline)? else {
-            return Err(CheckError::Value("host operation has no exact content preview".into()));
+            return Err(CheckError::Value(
+                "host operation has no exact content preview".into(),
+            ));
         };
         previewed = true;
         violations.extend(rules::content_rule_violations(&changes, false)?);
@@ -858,7 +962,12 @@ fn patch_header_op(line: &str) -> Option<&'static str> {
         .find(|op| line.starts_with(&format!("*** {op} File: ")))
 }
 
-fn consume_update_line(line: &str, content: &mut usize, pending: &mut bool, ended: &mut bool) -> Result<(), CheckError> {
+fn consume_update_line(
+    line: &str,
+    content: &mut usize,
+    pending: &mut bool,
+    ended: &mut bool,
+) -> Result<(), CheckError> {
     if line == "@@" || line.starts_with("@@ ") {
         if *pending {
             return Err(invalid("empty change hunk"));
@@ -895,7 +1004,12 @@ fn consume_patch_line(
     consume_update_line(line, content, pending, ended)
 }
 
-fn consume_patch_body(lines: &[&str], index: &mut usize, operation: &str, moved: bool) -> Result<(), CheckError> {
+fn consume_patch_body(
+    lines: &[&str],
+    index: &mut usize,
+    operation: &str,
+    moved: bool,
+) -> Result<(), CheckError> {
     let (mut content, mut pending, mut ended) = (0, false, false);
     while *index < lines.len() - 1 {
         let line = lines[*index];
@@ -905,13 +1019,20 @@ fn consume_patch_body(lines: &[&str], index: &mut usize, operation: &str, moved:
         consume_patch_line(line, operation, &mut content, &mut pending, &mut ended)?;
         *index += 1;
     }
-    if pending || (operation == "Add" && content == 0) || (operation == "Update" && content == 0 && !moved) {
+    if pending
+        || (operation == "Add" && content == 0)
+        || (operation == "Update" && content == 0 && !moved)
+    {
         return Err(invalid("empty patch operation"));
     }
     Ok(())
 }
 
-fn parse_patch_operation(lines: &[&str], index: &mut usize, paths: &mut Vec<String>) -> Result<(), CheckError> {
+fn parse_patch_operation(
+    lines: &[&str],
+    index: &mut usize,
+    paths: &mut Vec<String>,
+) -> Result<(), CheckError> {
     let header = lines[*index];
     let Some(operation) = patch_header_op(header) else {
         return Err(invalid("unknown patch operation"));
@@ -940,7 +1061,8 @@ pub fn patch_paths(patch: &Value) -> Result<Vec<String>, CheckError> {
     if lines.last() == Some(&"") {
         lines.pop();
     }
-    if lines.len() < 3 || lines[0] != "*** Begin Patch" || lines[lines.len() - 1] != "*** End Patch" {
+    if lines.len() < 3 || lines[0] != "*** Begin Patch" || lines[lines.len() - 1] != "*** End Patch"
+    {
         return Err(invalid("invalid patch boundaries"));
     }
     let mut paths: Vec<String> = Vec::new();
@@ -967,10 +1089,16 @@ fn supported_harness_tools(harness: &str) -> &'static [&'static str] {
     }
 }
 
-fn raw_target_path<'a>(harness: &str, tool_name: &str, input: &'a Map<String, Value>) -> Option<&'a Value> {
+fn raw_target_path<'a>(
+    harness: &str,
+    tool_name: &str,
+    input: &'a Map<String, Value>,
+) -> Option<&'a Value> {
     match (harness, tool_name) {
         ("agy", _) => input.get("Path").or_else(|| input.get("path")),
-        (_, "NotebookEdit") => input.get("notebook_path").or_else(|| input.get("file_path")),
+        (_, "NotebookEdit") => input
+            .get("notebook_path")
+            .or_else(|| input.get("file_path")),
         _ => input.get("file_path"),
     }
 }
@@ -1046,7 +1174,9 @@ pub fn harness_paths(payload: &Value, harness: &str) -> Result<Vec<String>, Chec
     let paths = extract_harness_target_paths(harness, tool_name, input)?;
     let mut unique = Vec::new();
     for path in paths {
-        let absolute = abspath(Path::new(&cwd), &path).to_string_lossy().into_owned();
+        let absolute = abspath(Path::new(&cwd), &path)
+            .to_string_lossy()
+            .into_owned();
         if !unique.contains(&absolute) {
             unique.push(absolute);
         }
@@ -1055,17 +1185,26 @@ pub fn harness_paths(payload: &Value, harness: &str) -> Result<Vec<String>, Chec
 }
 
 static FINDING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?P<path>[^:\s][^:\n]*?)(?::(?P<line>\d+))?: (?P<rule>[^:\s][^:\n]*?): ").expect("static pattern")
+    Regex::new(r"^(?P<path>[^:\s][^:\n]*?)(?::(?P<line>\d+))?: (?P<rule>[^:\s][^:\n]*?): ")
+        .expect("static pattern")
 });
 
 /// `hook_report`: the `--format json` document.
-pub fn hook_report(command: &str, messages: &[String], warnings: &[String], error: Option<&str>) -> Value {
+pub fn hook_report(
+    command: &str,
+    messages: &[String],
+    warnings: &[String],
+    error: Option<&str>,
+) -> Value {
     let entry = |text: &String| {
         let mut item = Map::new();
         item.insert("text".into(), json!(text));
         if let Some(caps) = FINDING_RE.captures(text) {
             item.insert("path".into(), json!(&caps["path"]));
-            if let Some(line) = caps.name("line").and_then(|m| m.as_str().parse::<u64>().ok()) {
+            if let Some(line) = caps
+                .name("line")
+                .and_then(|m| m.as_str().parse::<u64>().ok())
+            {
                 item.insert("line".into(), json!(line));
             }
             item.insert("rule".into(), json!(&caps["rule"]));
@@ -1153,9 +1292,18 @@ pub fn injected_context(config: &Config, host: Option<&str>) -> Result<String, S
         "Use verified file tools. Do not route writes through shell commands to bypass checks.".into(),
     ];
     for (pack, line) in [
-        ("core", "Protected policy, hook, workflow and quality files require independent review."),
-        ("python", "Python edits must introduce no new Ruff findings and preserve meaningful tests."),
-        ("typescript", "TypeScript edits must pass Oxlint and enabled project-wide type checks, including consumers."),
+        (
+            "core",
+            "Protected policy, hook, workflow and quality files require independent review.",
+        ),
+        (
+            "python",
+            "Python edits must introduce no new Ruff findings and preserve meaningful tests.",
+        ),
+        (
+            "typescript",
+            "TypeScript edits must pass Oxlint and enabled project-wide type checks, including consumers.",
+        ),
     ] {
         if has(pack) {
             lines.push(line.into());

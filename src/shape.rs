@@ -489,6 +489,108 @@ pub fn check_shape_anomalies(relative: &str, before: &str, after: &str) -> Vec<S
     notes
 }
 
+/// File-level structural distribution (two-sided counterpart to per-function shape scoring).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileShapeDistribution {
+    pub fn_count: usize,
+    pub tiny_fn_count: usize,
+    pub tiny_fn_ratio: f64,
+    pub median_sloc: f64,
+    pub mean_params: f64,
+    pub type_defs: usize,
+}
+
+fn is_type_def_line(trimmed: &str) -> bool {
+    const PREFIXES: [&str; 10] = [
+        "class ",
+        "struct ",
+        "pub struct ",
+        "pub(crate) struct ",
+        "enum ",
+        "pub enum ",
+        "interface ",
+        "export interface ",
+        "export type ",
+        "type ",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+/// Computes file-level function-size and type-density distribution for `text`.
+pub fn file_distribution(text: &str) -> FileShapeDistribution {
+    let shapes = extract_shapes(text);
+    let type_defs = py::splitlines(text, false)
+        .into_iter()
+        .take_while(|raw| raw.trim() != "#[cfg(test)]")
+        .filter(|raw| is_type_def_line(raw.trim()))
+        .count();
+    let fn_count = shapes.len();
+    if fn_count == 0 {
+        return FileShapeDistribution {
+            type_defs,
+            ..Default::default()
+        };
+    }
+    let tiny_fn_count = shapes.iter().filter(|s| s.sloc <= 5).count();
+    let mut slocs: Vec<f64> = shapes.iter().map(|s| s.sloc as f64).collect();
+    let median_sloc = median(&mut slocs);
+    let mean_params = shapes.iter().map(|s| s.param_count as f64).sum::<f64>() / fn_count as f64;
+    FileShapeDistribution {
+        fn_count,
+        tiny_fn_count,
+        tiny_fn_ratio: tiny_fn_count as f64 / fn_count as f64,
+        median_sloc,
+        mean_params,
+        type_defs,
+    }
+}
+
+/// Canonical 6-D file-level feature vector for file-level JEPA training and inference.
+pub fn file_shape_vector(d: &FileShapeDistribution) -> [f32; 6] {
+    let fn_denom = d.fn_count.max(1) as f32;
+    [
+        (1.0 + d.fn_count as f32).ln(),
+        d.tiny_fn_ratio as f32,
+        (1.0 + d.median_sloc as f32).ln(),
+        d.mean_params as f32,
+        d.type_defs as f32 / fn_denom,
+        (1.0 + d.type_defs as f32).ln(),
+    ]
+}
+
+fn is_fragmented(d: &FileShapeDistribution) -> bool {
+    d.fn_count >= 12 && d.tiny_fn_ratio >= 0.65 && d.median_sloc <= 5.0 && d.type_defs <= 2
+}
+
+fn is_shape_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/test")
+        || lower.starts_with("test_")
+        || lower.contains("_test.")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+}
+
+/// Detects newly micro-fragmented files (many tiny `<=5` SLOC shims with almost no domain types).
+pub fn check_file_fragmentation(relative: &str, before: &str, after: &str) -> Option<String> {
+    if is_shape_test_path(relative) {
+        return None;
+    }
+    let old = file_distribution(before);
+    let new = file_distribution(after);
+    if !is_fragmented(&new) || is_fragmented(&old) {
+        return None;
+    }
+    let ratio = (new.tiny_fn_ratio * 100.0).round() as usize;
+    let tiny = new.tiny_fn_count;
+    let total = new.fn_count;
+    let med = new.median_sloc;
+    let msg = format!(
+        "{relative}:1: loki/file-fragmentation: {tiny}/{total} fns ({ratio}%) <=5 SLOC (med {med:.0})"
+    );
+    Some(msg)
+}
+
 /// Formats `loki shape` output for one or more `(file, judgments)` pairs.
 pub fn format_judgments(items: &[(String, Vec<ShapeJudgment>)], as_json: bool) -> String {
     if as_json {
@@ -658,5 +760,34 @@ fn sub(a: i32, b: i32) -> i32 {
             (energy_with - energy_without).abs() < 1e-9,
             "lifetimes should not alter score: with={energy_with}, without={energy_without}"
         );
+    }
+
+    #[test]
+    fn flags_micro_fragmented_file() {
+        let mut shims = String::new();
+        for i in 0..14 {
+            shims.push_str(&format!("def step_{i}(x):\n    return x + {i}\n\n"));
+        }
+        let hit = check_file_fragmentation("shattered.py", "", &shims);
+        assert!(
+            hit.as_deref()
+                .is_some_and(|m| m.contains("loki/file-fragmentation")),
+            "{hit:?}"
+        );
+        assert!(check_file_fragmentation("shattered.py", &shims, &shims).is_none());
+
+        let cohesive = "\
+class Node:
+    pass
+
+def evaluate(node):
+    if node is None:
+        return None
+    left = node.left
+    right = node.right
+    total = left + right
+    return total
+";
+        assert!(check_file_fragmentation("clean.py", "", cohesive).is_none());
     }
 }

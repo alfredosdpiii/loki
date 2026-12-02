@@ -65,9 +65,24 @@ fn parse_internal_header(trimmed: &str, prev_trimmed: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+fn leading_spaces(raw: &str) -> usize {
+    raw.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn is_indented_py_private_def(raw: &str, trimmed: &str) -> bool {
+    (raw.starts_with(' ') || raw.starts_with('\t'))
+        && trimmed
+            .strip_prefix("async def ")
+            .or_else(|| trimmed.strip_prefix("def "))
+            .is_some_and(|rest| rest.starts_with('_') && !rest.starts_with("__"))
+}
+
 fn extract_internal_fns(text: &str) -> Vec<InternalFn> {
     let lines = py::splitlines(text, false);
-    let mut headers: Vec<(usize, String)> = Vec::new();
+    let mut headers: Vec<(usize, usize, String)> = Vec::new();
     let mut stop = lines.len();
     for (i, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim();
@@ -75,20 +90,20 @@ fn extract_internal_fns(text: &str) -> Vec<InternalFn> {
             stop = i;
             break;
         }
-        // Only top-level / unindented functions so class methods aren't misflagged as unwired.
-        if raw.starts_with(' ') || raw.starts_with('\t') {
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
+        if indented && !is_indented_py_private_def(raw, trimmed) {
             continue;
         }
         let prev = i.checked_sub(1).map_or("", |p| lines[p].trim());
         if let Some(name) = parse_internal_header(trimmed, prev) {
-            headers.push((i, name));
+            headers.push((i, leading_spaces(raw), name));
         }
     }
     let mut out = Vec::new();
-    for (idx, (start, name)) in headers.iter().enumerate() {
+    for (idx, (start, fn_indent, name)) in headers.iter().enumerate() {
         let limit = headers
             .get(idx + 1)
-            .map_or(stop, |(next, _)| *next)
+            .map_or(stop, |(next, _, _)| *next)
             .min(stop);
         let mut body_lines = Vec::new();
         let mut end_idx = limit;
@@ -97,7 +112,7 @@ fn extract_internal_fns(text: &str) -> Vec<InternalFn> {
             if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
                 continue;
             }
-            if !raw.starts_with(' ') && !raw.starts_with('\t') {
+            if leading_spaces(raw) <= *fn_indent {
                 end_idx = *start + 1 + offset + usize::from(t == "}");
                 break;
             }
@@ -258,9 +273,170 @@ fn classify_new_fn(
     }
 }
 
+fn is_dispatch_target_path(path: &str) -> bool {
+    if is_test_path(path) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    [".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn any_fn_name(trimmed: &str) -> Option<&str> {
+    const PREFIXES: [&str; 6] = [
+        "async def ",
+        "def ",
+        "export async function ",
+        "export function ",
+        "async function ",
+        "function ",
+    ];
+    let rest = PREFIXES.iter().find_map(|p| trimmed.strip_prefix(p))?;
+    let name = rest.split(['(', '<', ' ']).next()?.trim();
+    let valid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    valid.then_some(name)
+}
+
+fn collect_defined_fns(lines: &[&str]) -> HashSet<String> {
+    lines
+        .iter()
+        .filter_map(|raw| any_fn_name(raw.trim()).map(String::from))
+        .collect()
+}
+
+fn is_callable_entry_value(val: &str, defined_fns: &HashSet<String>) -> bool {
+    let v = val.trim().trim_end_matches(',').trim();
+    if v.is_empty() {
+        return false;
+    }
+    if v.starts_with("lambda ") || v.starts_with("lambda:") || v.contains("=>") {
+        return true;
+    }
+    if v.contains('(') || v.contains(' ') {
+        return false;
+    }
+    let target = v
+        .strip_prefix("self.")
+        .or_else(|| v.strip_prefix("cls."))
+        .or_else(|| v.strip_prefix("this."))
+        .unwrap_or(v);
+    defined_fns.contains(target)
+}
+
+fn entry_value_after_colon(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        if b == b':' {
+            return Some(&trimmed[i + 1..]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_dispatch_literal(
+    lines: &[&str],
+    open_idx: usize,
+    defined_fns: &HashSet<String>,
+) -> Option<usize> {
+    let mut entries = 0usize;
+    let mut idx = open_idx + 1;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            idx += 1;
+            continue;
+        }
+        if trimmed.starts_with('}') {
+            return (entries >= 4).then_some(entries);
+        }
+        let Some(val) = entry_value_after_colon(trimmed) else {
+            return None;
+        };
+        if !is_callable_entry_value(val, defined_fns) {
+            return None;
+        }
+        entries += 1;
+        idx += 1;
+    }
+    None
+}
+
+fn find_rebuilt_dispatch_tables(text: &str) -> Vec<(String, usize, usize)> {
+    let lines = py::splitlines(text, false);
+    let defined_fns = collect_defined_fns(&lines);
+    let mut cur_fn: Option<(String, usize)> = None;
+    let mut found = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let indent = leading_spaces(raw);
+        if let Some((_, fn_indent)) = &cur_fn
+            && indent <= *fn_indent
+        {
+            cur_fn = None;
+        }
+        if let Some(name) = any_fn_name(trimmed) {
+            cur_fn = (!matches!(name, "__init__" | "constructor")).then(|| (name.into(), indent));
+            continue;
+        }
+        let Some((ref fn_name, _)) = cur_fn else {
+            continue;
+        };
+        let opens_table =
+            trimmed.ends_with('{') && trimmed.contains('=') && !trimmed.starts_with("if ");
+        if opens_table && let Some(entries) = scan_dispatch_literal(&lines, idx, &defined_fns) {
+            found.push((fn_name.clone(), idx + 1, entries));
+        }
+    }
+    found
+}
+
+/// Detects newly added callable dispatch tables rebuilt inside a function body on every call.
+pub fn check_rebuilt_dispatch_tables(
+    relative: &str,
+    before: &str,
+    after: &str,
+) -> Vec<DeadCodeFinding> {
+    if !is_dispatch_target_path(relative) {
+        return Vec::new();
+    }
+    let old_fns: HashSet<String> = find_rebuilt_dispatch_tables(before)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    find_rebuilt_dispatch_tables(after)
+        .into_iter()
+        .filter(|(name, _, _)| !old_fns.contains(name))
+        .map(|(fn_name, line, entries)| {
+            let msg = format!(
+                "dispatch table ({entries} handlers) rebuilt in `{fn_name}`; hoist to module/class"
+            );
+            DeadCodeFinding {
+                line,
+                rule: "loki/rebuilt-dispatch-table",
+                message: msg,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::check_dead_and_wrappers;
+    use super::*;
 
     #[test]
     fn catches_unwired_helper_and_trivial_wrapper_but_allows_real_helpers() {
@@ -343,6 +519,100 @@ HANDLERS = {\"a\": _h1, \"b\": _h2, \"c\": _h3}
                 .iter()
                 .any(|f| f.rule == "loki/micro-helper-sprawl"),
             "{dispatch_findings:?}"
+        );
+    }
+
+    #[test]
+    fn flags_private_method_sprawl() {
+        let cls = "\
+class Runner:
+    def _step_a(self, x):
+        y = x + 1
+        return y * 2
+
+    def _step_b(self, x):
+        y = x - 1
+        return y * 3
+
+    def _step_c(self, x):
+        y = x + 5
+        return y // 2
+
+    def run(self, x):
+        return self._step_a(x) + self._step_b(x) + self._step_c(x)
+";
+        let findings = check_dead_and_wrappers("runner.py", "", cls);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "loki/micro-helper-sprawl"),
+            "{findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.message.contains("`run`")),
+            "public methods must not be flagged as unwired: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn flags_rebuilt_dispatch_table() {
+        let rebuilt = "\
+class Evaluator:
+    def evaluate(self, node):
+        handlers = {
+            \"lit\": lambda n: n.value,
+            \"var\": self.variable,
+            \"list\": self.list_value,
+            \"index\": self.index_value,
+        }
+        return handlers[node.kind](node)
+
+    def variable(self, node):
+        return node.name
+
+    def list_value(self, node):
+        return []
+
+    def index_value(self, node):
+        return 0
+";
+        let findings = check_rebuilt_dispatch_tables("pipe_eval.py", "", rebuilt);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "loki/rebuilt-dispatch-table");
+        assert!(findings[0].message.contains("`evaluate`"), "{findings:?}");
+        assert!(check_rebuilt_dispatch_tables("pipe_eval.py", rebuilt, rebuilt).is_empty());
+
+        let safe = "\
+class Evaluator:
+    def __init__(self):
+        self.handlers = {
+            \"lit\": lambda n: n.value,
+            \"var\": self.variable,
+            \"list\": self.list_value,
+            \"index\": self.index_value,
+        }
+
+    def to_dict(self):
+        data = {
+            \"id\": self.id,
+            \"name\": self.name,
+            \"email\": self.email,
+            \"role\": self.role,
+        }
+        return data
+
+    def variable(self, node):
+        return node.name
+
+    def list_value(self, node):
+        return []
+
+    def index_value(self, node):
+        return 0
+";
+        assert!(
+            check_rebuilt_dispatch_tables("pipe_eval.py", "", safe).is_empty(),
+            "__init__ tables and data dicts must not be flagged"
         );
     }
 }

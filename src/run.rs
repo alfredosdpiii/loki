@@ -180,14 +180,31 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 8] = [
+    ": loki/positional-record:",
+    ": loki/rebuilt-dispatch-table:",
+    ": loki/data-clump:",
+    ": loki/stringly-typed-record:",
+    ": loki/file-fragmentation:",
+    ": loki/unwired-function:",
+    ": loki/trivial-wrapper:",
+    ": loki/micro-helper-sprawl:",
+];
+
+fn hygiene_rule_blocks(note: &str) -> bool {
+    SLOP_BLOCK_HYGIENE_RULES
+        .iter()
+        .any(|rule| note.contains(rule))
+}
+
 fn partition_hygiene_notes(
     notes: Vec<String>,
-    block_shape: bool,
+    block_slop: bool,
     messages: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) {
     for note in notes {
-        if block_shape && shape_anomaly_blocks(&note) {
+        if block_slop && (shape_anomaly_blocks(&note) || hygiene_rule_blocks(&note)) {
             messages.push(note);
         } else {
             warnings.push(note);
@@ -453,17 +470,29 @@ mod tests {
     use super::partition_hygiene_notes;
 
     #[test]
-    fn shape_anomaly_blocks_only_when_slop_block_enabled() {
-        let notes = vec![
-            "app.py:12: loki/shape-anomaly: System-1 code-shape energy 4.25 (jepa 0.80σ, file delta +3.50)".to_string(),
-            "app.py:20: loki/shape-anomaly: System-1 code-shape energy 3.60 (jepa 0.30σ, file delta +2.80)".to_string(),
-            "app.py:4: loki/edit-thrash: edited 4 times".to_string(),
-        ];
+    fn blocks_shape_and_positional_records() {
+        let high_shape =
+            "app.py:12: loki/shape-anomaly: System-1 code-shape energy 4.25 (jepa 0.80σ)";
+        let low_shape =
+            "app.py:20: loki/shape-anomaly: System-1 code-shape energy 3.60 (jepa 0.30σ)";
+        let positional = "pipe.py:10: loki/positional-record: positional tuple indexing on `node`";
+        let dispatch = "pipe.py:72: loki/rebuilt-dispatch-table: dispatch table rebuilt";
+        let sprawl = "pipe.py:14: loki/micro-helper-sprawl: added 3 single-use helpers";
+        let thrash = "app.py:4: loki/edit-thrash: edited 4 times";
+        let notes = [high_shape, low_shape, positional, dispatch, sprawl, thrash]
+            .map(String::from)
+            .to_vec();
 
         let (mut msgs, mut warns) = (Vec::new(), Vec::new());
         partition_hygiene_notes(notes.clone(), true, &mut msgs, &mut warns);
-        assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].contains("energy 4.25"));
+        assert_eq!(msgs.len(), 4);
+        assert!(msgs.iter().any(|m| m.contains("energy 4.25")));
+        assert!(msgs.iter().any(|m| m.contains("loki/positional-record:")));
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("loki/rebuilt-dispatch-table:"))
+        );
+        assert!(msgs.iter().any(|m| m.contains("loki/micro-helper-sprawl:")));
         assert_eq!(warns.len(), 2);
         assert!(warns.iter().any(|w| w.contains("energy 3.60")));
         assert!(warns.iter().any(|w| w.contains("loki/edit-thrash:")));
@@ -471,6 +500,6 @@ mod tests {
         let (mut msgs, mut warns) = (Vec::new(), Vec::new());
         partition_hygiene_notes(notes, false, &mut msgs, &mut warns);
         assert!(msgs.is_empty());
-        assert_eq!(warns.len(), 3);
+        assert_eq!(warns.len(), 6);
     }
 }

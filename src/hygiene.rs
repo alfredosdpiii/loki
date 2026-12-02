@@ -1001,10 +1001,22 @@ fn extra_diff_notes(
         for f in crate::deadcode::check_dead_and_wrappers(name, before, after) {
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
+        for f in crate::deadcode::check_rebuilt_dispatch_tables(name, before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
         for f in crate::color::check_positional_records(name, before, after) {
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
+        for f in crate::datamodel::check_data_clumps(name, before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+        for f in crate::datamodel::check_stringly_typed_records(name, before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
         out.extend(crate::shape::check_shape_anomalies(name, before, after));
+        if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {
+            out.push(frag);
+        }
         for f in crate::imports::check_phantom_imports(root, name, after, added) {
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
