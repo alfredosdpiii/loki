@@ -159,6 +159,13 @@ fn strip_string_literals(trimmed: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\''
+            && let Some(end) = crate::color::rust_lifetime_end(bytes, i)
+        {
+            out.push_str(&trimmed[i..end]);
+            i = end;
+            continue;
+        }
         if b == b'"' || b == b'\'' {
             out.push(b as char);
             i += 1;
@@ -191,13 +198,43 @@ fn is_comment(trimmed: &str) -> bool {
     trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("/*")
 }
 
-fn indent_level(raw: &str) -> usize {
-    let spaces: usize = raw
-        .chars()
+const DEFAULT_INDENT_UNIT: usize = 4;
+const MIN_INDENT_UNIT: usize = 2;
+const MAX_INDENT_UNIT: usize = 8;
+
+fn indent_spaces(raw: &str) -> usize {
+    raw.chars()
         .take_while(|c| *c == ' ' || *c == '\t')
-        .map(|c| if c == '\t' { 4 } else { 1 })
-        .sum();
-    spaces / 4
+        .map(|c| if c == '\t' { DEFAULT_INDENT_UNIT } else { 1 })
+        .sum()
+}
+
+fn detect_indent_unit(body: &[&str]) -> usize {
+    let mut delta_counts = [0usize; MAX_INDENT_UNIT + 1];
+    let mut prev_spaces: Option<usize> = None;
+    for &raw in body {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_comment(trimmed) {
+            continue;
+        }
+        let spaces = indent_spaces(raw);
+        if let Some(prev) = prev_spaces {
+            let delta = spaces.saturating_sub(prev);
+            if (MIN_INDENT_UNIT..=MAX_INDENT_UNIT).contains(&delta) {
+                delta_counts[delta] += 1;
+            }
+        }
+        prev_spaces = Some(spaces);
+    }
+    let mut best_unit = DEFAULT_INDENT_UNIT;
+    let mut best_count = 0usize;
+    for (unit, &count) in delta_counts.iter().enumerate().skip(MIN_INDENT_UNIT) {
+        if count > best_count {
+            best_count = count;
+            best_unit = unit;
+        }
+    }
+    best_unit
 }
 
 #[derive(Default)]
@@ -230,7 +267,8 @@ fn tally_flow(trimmed: &str, depth: usize, prev_depth: usize, f: &mut FlowCounts
 }
 
 fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) -> FunctionShape {
-    let base_indent = body.first().map_or(0, |l| indent_level(l));
+    let base_spaces = body.first().map_or(0, |l| indent_spaces(l));
+    let indent_unit = detect_indent_unit(body);
     let (mut sloc, mut cc, mut max_nest, mut nest_sum) = (0usize, 1usize, 0usize, 0usize);
     let (mut early_ret, mut comments, mut long_lines, mut prev_depth) =
         (0usize, 0usize, 0usize, 0usize);
@@ -249,7 +287,7 @@ fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) 
         if raw.len() > 100 {
             long_lines += 1;
         }
-        let depth = indent_level(raw).saturating_sub(base_indent);
+        let depth = indent_spaces(raw).saturating_sub(base_spaces) / indent_unit;
         max_nest = max_nest.max(depth);
         nest_sum += depth;
         let masked = strip_string_literals(trimmed);
@@ -542,5 +580,83 @@ fn sub(a: i32, b: i32) -> i32 {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("loki/shape-anomaly"), "{notes:?}");
         assert!(notes[0].contains("monster"), "{notes:?}");
+    }
+
+    #[test]
+    fn two_space_matches_four_space_nesting() {
+        let build = |unit: &str| {
+            let mut out =
+                String::from("fn nested(a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 {\n");
+            for (depth, var) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+                out.push_str(&unit.repeat(depth + 1));
+                out.push_str(&format!("if {var} > 0 {{\n"));
+            }
+            out.push_str(&unit.repeat(6));
+            out.push_str("return a + b + c + d + e;\n");
+            for depth in (1..=5).rev() {
+                out.push_str(&unit.repeat(depth));
+                out.push_str("}\n");
+            }
+            out.push_str(unit);
+            out.push_str("0\n}\n");
+            out
+        };
+        let four_shapes = extract_shapes(&build("    "));
+        let two_shapes = extract_shapes(&build("  "));
+        assert_eq!(four_shapes.len(), 1);
+        assert_eq!(two_shapes.len(), 1);
+        assert_eq!(
+            two_shapes[0].max_nesting, four_shapes[0].max_nesting,
+            "2-space max_nesting should equal 4-space"
+        );
+        let (four_energy, four_axes) = score_shape(&four_shapes[0]);
+        let (two_energy, two_axes) = score_shape(&two_shapes[0]);
+        assert!(
+            (two_energy - four_energy).abs() < 1e-9,
+            "2-space energy {two_energy} should match 4-space energy {four_energy}"
+        );
+        assert_eq!(two_axes, four_axes);
+        assert!(
+            two_axes.iter().any(|axis| axis.starts_with("nesting=")),
+            "nesting should be reported in axes: {two_axes:?}"
+        );
+    }
+
+    #[test]
+    fn lifetimes_preserve_shape_score() {
+        let with_lifetimes = r#"fn parse<'a>(input: &'a str, fallback: &'a str) -> &'a str {
+    let head: &'a str = input.trim();
+    let alt: &'a str = fallback.trim();
+    if head.is_empty() {
+        return alt;
+    }
+    'outer: for part in head.split(',') {
+        let item: &'a str = part.trim();
+        if item.is_empty() {
+            continue 'outer;
+        }
+        let found: &'a str = item;
+        return found;
+    }
+    alt
+}
+"#;
+        let without_lifetimes = with_lifetimes
+            .replace("<'a>", "")
+            .replace("&'a ", "&")
+            .replace("'outer: ", "")
+            .replace(" 'outer", "");
+        let shapes_with = extract_shapes(with_lifetimes);
+        let shapes_without = extract_shapes(&without_lifetimes);
+        assert_eq!(shapes_with.len(), 1);
+        assert_eq!(shapes_without.len(), 1);
+        assert_eq!(shapes_with[0].color.magic_in_logic, 0);
+        assert_eq!(shapes_with[0].cc, shapes_without[0].cc);
+        let (energy_with, _) = score_shape(&shapes_with[0]);
+        let (energy_without, _) = score_shape(&shapes_without[0]);
+        assert!(
+            (energy_with - energy_without).abs() < 1e-9,
+            "lifetimes should not alter score: with={energy_with}, without={energy_without}"
+        );
     }
 }

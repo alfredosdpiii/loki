@@ -24,15 +24,82 @@ fn is_table_entry(trimmed: &str) -> bool {
         && !trimmed.starts_with("if ")
 }
 
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_rust_loop_label(bytes: &[u8], end: usize) -> bool {
+    if bytes.get(end) != Some(&b':') {
+        return false;
+    }
+    let rest = &bytes[end + 1..];
+    let trimmed = rest
+        .iter()
+        .position(|&byte| !byte.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &rest[idx..]);
+    trimmed.starts_with(b"for ")
+        || trimmed.starts_with(b"while ")
+        || trimmed.starts_with(b"loop")
+        || trimmed.starts_with(b"{")
+}
+
+fn preceded_by_jump_kw(bytes: &[u8], start: usize) -> bool {
+    let prefix = &bytes[..start];
+    prefix.ends_with(b"break ") || prefix.ends_with(b"continue ")
+}
+
+/// Returns the byte index past a Rust lifetime or loop label (`'a`, `'static`, `'_`, `'outer`)
+/// starting at `bytes[start] == b'\''`, or `None` when `start` opens a quoted literal.
+pub(crate) fn rust_lifetime_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'\'')
+        || !bytes
+            .get(start + 1)
+            .is_some_and(|&byte| is_ident_start(byte))
+    {
+        return None;
+    }
+    let mut end = start + 2;
+    while end < bytes.len() && is_ident_continue(bytes[end]) {
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'\'') {
+        return None;
+    }
+    if (start > 0 && matches!(bytes[start - 1], b'&' | b'<'))
+        || is_rust_loop_label(bytes, end)
+        || preceded_by_jump_kw(bytes, start)
+    {
+        return Some(end);
+    }
+    let mut scan = end;
+    while scan < bytes.len() && bytes[scan] != b'\'' {
+        scan += if bytes[scan] == b'\\' { 2 } else { 1 };
+    }
+    if scan >= bytes.len()
+        || bytes
+            .get(scan + 1)
+            .is_some_and(|&byte| is_ident_continue(byte))
+    {
+        return Some(end);
+    }
+    None
+}
+
 fn skip_quoted(bytes: &[u8], start: usize) -> (usize, usize) {
     let quote = bytes[start];
     let mut i = start + 1;
     while i < bytes.len() && bytes[i] != quote {
         i += if bytes[i] == b'\\' { 2 } else { 1 };
     }
+    if i >= bytes.len() {
+        return (bytes.len(), 0);
+    }
     let inner_len = i.saturating_sub(start + 1);
-    let next = (i + 1).min(bytes.len());
-    (next, usize::from(inner_len >= 2))
+    (i + 1, usize::from(inner_len >= 2))
 }
 
 fn skip_number(text: &str, bytes: &[u8], start: usize) -> (usize, usize) {
@@ -53,6 +120,12 @@ fn count_magic_literals(trimmed: &str) -> usize {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\''
+            && let Some(end) = rust_lifetime_end(bytes, i)
+        {
+            i = end;
+            continue;
+        }
         if b == b'"' || b == b'\'' {
             let (next, add) = skip_quoted(bytes, i);
             count += add;
@@ -456,5 +529,44 @@ mod tests {
         let benign = "def parse(lines, match, argv):\n    first = lines[0]\n    second = lines[1]\n    name = match[1] or match[2]\n    path = argv[1]\n    p = (1, 2)\n    return first, second, name, path, p[0] + p[1], items[0]\n";
         assert!(check_positional_records("app.py", "", benign).is_empty());
         assert!(check_positional_records("pipe_eval.py", ast_tuples, ast_tuples).is_empty());
+    }
+
+    #[test]
+    fn lifetimes_ignored_as_magic_literals() {
+        let with_lifetimes = [
+            "fn parse<'a, 'b: 'a>(input: &'a str, fallback: &'b str) -> &'a str {",
+            "    let head: &'a str = input.trim();",
+            "    let tag: &'static str = fallback;",
+            "    'outer: for part in head.split(',') {",
+            "        let item: &'a str = part.trim();",
+            "        if item.is_empty() {",
+            "            continue 'outer;",
+            "        }",
+            "        let rest: Option<&'a str> = item.strip_prefix('/');",
+            "        if let Some(found) = rest {",
+            "            return found;",
+            "        }",
+            "    }",
+            "    tag",
+            "}",
+        ];
+        let metrics = measure_color(&with_lifetimes);
+        assert_eq!(
+            metrics.magic_in_logic, 0,
+            "Rust lifetimes and loop labels must not inflate magic_in_logic: {metrics:?}"
+        );
+        assert!(color_energy(with_lifetimes.len(), &metrics).is_none());
+
+        let single_quoted_py = [
+            "    if raw == 'tenant_prod_legacy_v2':",
+            "        msg = 'hello world'",
+            "        headers = {'X-Retry-After': '3750', 'X-Fallback-Mode': 'compat-v2'}",
+            "        note = 'don\\'t stop'",
+        ];
+        assert_eq!(
+            measure_color(&single_quoted_py).magic_in_logic,
+            7,
+            "single-quoted Python/JS strings must still count as magic literals"
+        );
     }
 }
