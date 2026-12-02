@@ -1035,6 +1035,29 @@ fn extra_diff_notes(
     out
 }
 
+fn preview_structural_notes(name: &str, before: &str, after: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in crate::deadcode::check_dead_and_wrappers(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::deadcode::check_rebuilt_dispatch_tables(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::color::check_positional_records(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::datamodel::check_data_clumps(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::datamodel::check_stringly_typed_records(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {
+        out.push(frag);
+    }
+    out
+}
+
 /// Notes on the lines each previewed change `(name, before, after)` adds, then a `NOT CHECKED` line for each checker
 /// that could not run. Moved blocks are not told apart from new code here.
 pub fn previewed(
@@ -1045,18 +1068,25 @@ pub fn previewed(
     if level == Level::Off {
         return vec![];
     }
-    let active: Vec<Active> = changes
-        .iter()
-        .filter(|(name, ..)| checked(name))
-        .filter_map(|(name, before, after)| {
-            let added = added_lines(before, after);
-            (!added.is_empty()).then(|| (name.as_str(), after.clone(), added, HashSet::new()))
-        })
-        .collect();
+    let mut active: Vec<Active> = Vec::new();
+    let mut structural = Vec::new();
+    for (name, before, after) in changes {
+        if !checked(name) {
+            continue;
+        }
+        let added = added_lines(before, after);
+        if added.is_empty() {
+            continue;
+        }
+        structural.extend(preview_structural_notes(name, before, after));
+        active.push((name.as_str(), after.clone(), added, HashSet::new()));
+    }
     if active.is_empty() {
         return vec![];
     }
-    score_active(&active, level, &nits::launchers(), deadline)
+    let mut notes = score_active(&active, level, &nits::launchers(), deadline);
+    notes.extend(structural);
+    notes
 }
 
 /// A note without its line number, so the same finding still matches after the lines above it move.
@@ -1331,6 +1361,43 @@ fn b() {
                 .iter()
                 .any(|n| n.starts_with("a.rs:7: loki/hygiene-duplicate-block")),
             "duplicated second copy must still flag duplicate-block: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn preview_catches_structural_rules() {
+        let bad = "\
+class Eval:
+    def evaluate(self, node):
+        handlers = {
+            \"lit\": lambda n: n[1],
+            \"var\": self.var,
+            \"list\": self.list_val,
+            \"index\": self.idx,
+        }
+        return handlers[node[0]](node)
+
+    def var(self, node):
+        return node[1]
+
+    def list_val(self, node):
+        return node[1]
+
+    def idx(self, node):
+        return node[2]
+";
+        let notes = preview_structural_notes("eval.py", "", bad);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(": loki/rebuilt-dispatch-table:")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(": loki/positional-record:")),
+            "{notes:?}"
         );
     }
 }
