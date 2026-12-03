@@ -73,7 +73,10 @@ fn resolve_elixir_files(project: &Path, files: &[String]) -> Result<Vec<String>,
     Ok(selected)
 }
 
-fn tier_checks(tier: &str, selected: &[String]) -> Vec<(&'static str, Vec<String>, Option<&'static str>)> {
+fn tier_checks(
+    tier: &str,
+    selected: &[String],
+) -> Vec<(&'static str, Vec<String>, Option<&'static str>)> {
     let with = |base: &[&str]| -> Vec<String> {
         base.iter()
             .map(|s| s.to_string())
@@ -82,7 +85,11 @@ fn tier_checks(tier: &str, selected: &[String]) -> Vec<(&'static str, Vec<String
     };
     let words = |base: &[&str]| -> Vec<String> { base.iter().map(|s| s.to_string()).collect() };
     let mut checks: Vec<(&str, Vec<String>, Option<&str>)> = vec![
-        ("format", with(&["mix", "format", "--check-formatted"]), None),
+        (
+            "format",
+            with(&["mix", "format", "--check-formatted"]),
+            None,
+        ),
         (
             "credo",
             with(&["mix", "credo", "--strict", "--format", "json"]),
@@ -90,10 +97,22 @@ fn tier_checks(tier: &str, selected: &[String]) -> Vec<(&'static str, Vec<String
         ),
     ];
     if tier != "fast" {
-        checks.push(("compile", words(&["mix", "compile", "--warnings-as-errors"]), None));
+        checks.push((
+            "compile",
+            words(&["mix", "compile", "--warnings-as-errors"]),
+            None,
+        ));
         checks.push((
             "sobelow",
-            words(&["mix", "sobelow", "--private", "--format", "json", "--exit", "high"]),
+            words(&[
+                "mix",
+                "sobelow",
+                "--private",
+                "--format",
+                "json",
+                "--exit",
+                "high",
+            ]),
             Some("sobelow"),
         ));
     }
@@ -107,11 +126,18 @@ fn tier_checks(tier: &str, selected: &[String]) -> Vec<(&'static str, Vec<String
     checks
 }
 
-fn execute_elixir_check(project: &Path, tool: &str, command: &[String], dependency: Option<&str>) -> Check {
+fn execute_elixir_check(
+    project: &Path,
+    tool: &str,
+    command: &[String],
+    dependency: Option<&str>,
+) -> Check {
     let start = Instant::now();
     let (status, output) = if proc::which("mix").is_none() {
         ("NOT CHECKED".to_string(), "mix is missing".to_string())
-    } else if let Some(dependency) = dependency.filter(|d| !project.join("deps").join(d).join("mix.exs").is_file()) {
+    } else if let Some(dependency) =
+        dependency.filter(|d| !project.join("deps").join(d).join("mix.exs").is_file())
+    {
         (
             "NOT CHECKED".to_string(),
             format!("required analyzer dependency missing: {dependency}"),
@@ -136,28 +162,36 @@ fn execute_elixir_check(project: &Path, tool: &str, command: &[String], dependen
 
 /// `elixir_analysis`: the checks of `tier` (`fast`: format and Credo; `project`: also compile and Sobelow;
 /// `deep`: also Dialyzer) on the Mix project, limited to `files` where a check takes files.
-pub fn elixir_analysis(project: &Path, tier: &str, files: &[String]) -> Result<Vec<Check>, CheckError> {
+pub fn elixir_analysis(
+    project: &Path,
+    tier: &str,
+    files: &[String],
+) -> Result<Vec<Check>, CheckError> {
     let project = resolve(project);
     if !["fast", "project", "deep"].contains(&tier) {
         return Err(invalid("unknown Elixir analysis tier"));
     }
     if !project.join("mix.exs").is_file() {
-        return Err(invalid("Mix project required; use --project api for nested projects"));
+        return Err(invalid(
+            "Mix project required; use --project api for nested projects",
+        ));
     }
     let selected = resolve_elixir_files(&project, files)?;
     let checks = tier_checks(tier, &selected);
     let report = checks
         .into_iter()
-        .map(|(tool, command, dependency)| execute_elixir_check(&project, tool, &command, dependency))
+        .map(|(tool, command, dependency)| {
+            execute_elixir_check(&project, tool, &command, dependency)
+        })
         .collect();
     Ok(report)
 }
 
 /// One Mix check: PASS or FAIL by its exit status; Credo and Sobelow must answer with a JSON object.
 fn run_check(tool: &str, command: &[String], project: &Path) -> (String, String) {
-    let result = Deadline::none()
-        .timeout()
-        .and_then(|t| proc::run(command, project, None, &[("MIX_ENV", "dev")], t).map_err(CheckError::from));
+    let result = Deadline::none().timeout().and_then(|t| {
+        proc::run(command, project, None, &[("MIX_ENV", "dev")], t).map_err(CheckError::from)
+    });
     let result = match result {
         Ok(result) => result,
         Err(error) => return ("NOT CHECKED".into(), error.message().to_string()),
@@ -181,19 +215,35 @@ fn run_check(tool: &str, command: &[String], project: &Path) -> (String, String)
         );
     };
     let Some(payload) = payload.as_object() else {
-        return ("NOT CHECKED".into(), "analyzer JSON must be an object".into());
+        return (
+            "NOT CHECKED".into(),
+            "analyzer JSON must be an object".into(),
+        );
     };
     // The issues' rules and files are evidence (`--record`).
     let missing = |key: &str| ("NOT CHECKED".to_string(), format!("'{key}'"));
     if tool == "credo" {
-        for issue in payload.get("issues").and_then(Value::as_array).into_iter().flatten() {
+        for issue in payload
+            .get("issues")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let Some(check) = issue.get("check") else {
                 return missing("check");
             };
-            evidence::finding(&py_str(check), issue.get("filename").and_then(Value::as_str));
+            evidence::finding(
+                &py_str(check),
+                issue.get("filename").and_then(Value::as_str),
+            );
         }
     } else {
-        for (confidence, issues) in payload.get("findings").and_then(Value::as_object).into_iter().flatten() {
+        for (confidence, issues) in payload
+            .get("findings")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
             for issue in issues.as_array().into_iter().flatten() {
                 let Some(kind) = issue.get("type") else {
                     return missing("type");
@@ -261,15 +311,23 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), CheckError> {
             copy_tree(&source, &target)?;
         } else {
             std::fs::copy(&source, &target).map_err(|e| os(&e))?;
-            let mode = std::fs::metadata(&source).map_err(|e| os(&e))?.permissions().mode();
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).map_err(|e| os(&e))?;
+            let mode = std::fs::metadata(&source)
+                .map_err(|e| os(&e))?
+                .permissions()
+                .mode();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| os(&e))?;
         }
     }
     Ok(())
 }
 
 /// The trimmed line `number` (1-based) of a file in a workspace, and the file's workspace-relative name.
-fn source_line(workspace: &Path, filename: &str, number: i64) -> Result<(String, String, usize), CheckError> {
+fn source_line(
+    workspace: &Path,
+    filename: &str,
+    number: i64,
+) -> Result<(String, String, usize), CheckError> {
     let path = resolve(&workspace.join(filename));
     let name = path
         .strip_prefix(resolve(workspace))
@@ -316,11 +374,14 @@ fn credo_ebin_paths(project: &Path) -> Result<Vec<PathBuf>, CheckError> {
         })
         .unwrap_or_default();
     ebin.sort();
-    if !ebin
-        .iter()
-        .any(|path| path.parent().and_then(Path::file_name).is_some_and(|n| n == "credo"))
-    {
-        return Err(invalid("compiled dev Credo required; prepare dependencies first"));
+    if !ebin.iter().any(|path| {
+        path.parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "credo")
+    }) {
+        return Err(invalid(
+            "compiled dev Credo required; prepare dependencies first",
+        ));
     }
     Ok(ebin)
 }
@@ -350,9 +411,21 @@ fn run_credo_workspace(
     for path in ebin {
         command.extend(["-pa".to_string(), path.to_string_lossy().into_owned()]);
     }
-    command.extend(["-e", runner, "--", "--strict", "--format", "json", "--config-file"].map(String::from));
+    command.extend(
+        [
+            "-e",
+            runner,
+            "--",
+            "--strict",
+            "--format",
+            "json",
+            "--config-file",
+        ]
+        .map(String::from),
+    );
     command.push(config_file.to_string_lossy().into_owned());
-    let result = proc::run(&command, workspace, None, &[], deadline.timeout()?).map_err(CheckError::from)?;
+    let result =
+        proc::run(&command, workspace, None, &[], deadline.timeout()?).map_err(CheckError::from)?;
     let (stdout, stderr) = (proc::text(&result.stdout), proc::text(&result.stderr));
     let issues = serde_json::from_str::<Value>(&stdout)
         .ok()
@@ -369,7 +442,10 @@ fn run_credo_workspace(
     Ok(counter)
 }
 
-fn format_credo_findings(after_counts: &Counter<CredoKey>, before_counts: &Counter<CredoKey>) -> Vec<String> {
+fn format_credo_findings(
+    after_counts: &Counter<CredoKey>,
+    before_counts: &Counter<CredoKey>,
+) -> Vec<String> {
     let mut findings = Vec::new();
     for ((path, check, message, _), count) in after_counts.minus(before_counts) {
         evidence::finding(&check, Some(&path));
@@ -389,7 +465,12 @@ fn credo_diff_workspaces(
     deadline: Deadline,
 ) -> Result<Vec<String>, CheckError> {
     let config_path = join_posix(relative, ".credo.exs");
-    let raw = git_output(root, &["show", &format!("{base}:{config_path}")], deadline, None)?;
+    let raw = git_output(
+        root,
+        &["show", &format!("{base}:{config_path}")],
+        deadline,
+        None,
+    )?;
     evidence::policy("base", &config_path, Some(&raw), Some(base));
     let directory = tempfile::Builder::new()
         .prefix("loki-credo-")
@@ -413,9 +494,14 @@ fn committed_elixir_changes(
     let root = repository_root(&project, deadline)?;
     let (base, changes) = git::git_changes(&root, None, deadline)?;
     let Some(base) = base else {
-        return Err(invalid(format!("{tool} comparison requires committed base")));
+        return Err(invalid(format!(
+            "{tool} comparison requires committed base"
+        )));
     };
-    let relative = project.strip_prefix(&root).unwrap_or(Path::new("")).to_path_buf();
+    let relative = project
+        .strip_prefix(&root)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
     Ok((project, root, base, changes, relative))
 }
 
@@ -432,7 +518,8 @@ fn protected_elixir_violations(
 /// `credo_new_violations`: the Credo issues the work tree's changes add, from the compiled dev Credo with the
 /// committed `.credo.exs`.
 pub fn credo_new_violations(project: &Path, deadline: Deadline) -> Result<Vec<String>, CheckError> {
-    let (project, root, base, changes, relative) = committed_elixir_changes(project, "Credo", deadline)?;
+    let (project, root, base, changes, relative) =
+        committed_elixir_changes(project, "Credo", deadline)?;
     reject_credo_config_changes(&changes)?;
     let protected = protected_elixir_violations(&root, &base, &changes, deadline)?;
     if !protected.is_empty() {
@@ -443,7 +530,12 @@ pub fn credo_new_violations(project: &Path, deadline: Deadline) -> Result<Vec<St
 
 /// `severity_matches`: `confidence` at or above `threshold` (never for `none`).
 pub fn severity_matches(confidence: &str, threshold: &str) -> bool {
-    let index = |level: &str| SECURITY_LEVELS.iter().position(|l| *l == level).unwrap_or(0);
+    let index = |level: &str| {
+        SECURITY_LEVELS
+            .iter()
+            .position(|l| *l == level)
+            .unwrap_or(0)
+    };
     threshold != "none" && index(confidence) >= index(threshold)
 }
 
@@ -471,12 +563,17 @@ fn validate_sobelow_fields(item: &Map<String, Value>) -> Result<(&str, &str, i64
     Ok((filename, rule, line))
 }
 
-fn parse_sobelow_item(item: &Value, confidence: &str, workspace: &Path) -> Result<(SobelowKey, i64), CheckError> {
+fn parse_sobelow_item(
+    item: &Value,
+    confidence: &str,
+    workspace: &Path,
+) -> Result<(SobelowKey, i64), CheckError> {
     let item = item
         .as_object()
         .ok_or_else(|| sobelow_unavailable("finding must be an object"))?;
     let (filename, rule, line) = validate_sobelow_fields(item)?;
-    let (name, text, count) = source_line(workspace, filename, line).map_err(|e| sobelow_unavailable(e.message()))?;
+    let (name, text, count) =
+        source_line(workspace, filename, line).map_err(|e| sobelow_unavailable(e.message()))?;
     if line as usize > count {
         return Err(sobelow_unavailable("finding line outside source"));
     }
@@ -487,12 +584,21 @@ fn parse_sobelow_item(item: &Value, confidence: &str, workspace: &Path) -> Resul
         .collect();
     let details = py::dumps_sorted(&Value::Object(details));
     let text = if line == 0 { String::new() } else { text };
-    Ok(((confidence.to_string(), name, rule.to_string(), text, details), line))
+    Ok((
+        (
+            confidence.to_string(),
+            name,
+            rule.to_string(),
+            text,
+            details,
+        ),
+        line,
+    ))
 }
 
 fn sobelow_confidence_groups(output: &str) -> Result<Map<String, Value>, CheckError> {
-    let payload: Value =
-        serde_json::from_str(output).map_err(|e| sobelow_unavailable(crate::pyjson::error_text(output, &e)))?;
+    let payload: Value = serde_json::from_str(output)
+        .map_err(|e| sobelow_unavailable(crate::pyjson::error_text(output, &e)))?;
     let groups = payload
         .get("findings")
         .ok_or_else(|| sobelow_unavailable("'findings'"))?;
@@ -506,7 +612,10 @@ fn sobelow_confidence_groups(output: &str) -> Result<Map<String, Value>, CheckEr
 
 /// `sobelow_findings`: a Sobelow JSON report's findings, each keyed by its confidence, file, rule, line text and
 /// other details (never the line number, which moves as the file is edited).
-pub fn sobelow_findings(output: &str, workspace: &Path) -> Result<Vec<(SobelowKey, i64)>, CheckError> {
+pub fn sobelow_findings(
+    output: &str,
+    workspace: &Path,
+) -> Result<Vec<(SobelowKey, i64)>, CheckError> {
     let groups = sobelow_confidence_groups(output)?;
     let mut findings = Vec::new();
     for confidence in ["high", "medium", "low"] {
@@ -520,7 +629,10 @@ pub fn sobelow_findings(output: &str, workspace: &Path) -> Result<Vec<(SobelowKe
     Ok(findings)
 }
 
-fn reject_sobelow_config_changes(changes: &[FileChange], relative: &Path) -> Result<(), CheckError> {
+fn reject_sobelow_config_changes(
+    changes: &[FileChange],
+    relative: &Path,
+) -> Result<(), CheckError> {
     let config_dir = relative.join("config");
     for change in changes {
         let path = Path::new(&change.path);
@@ -543,7 +655,9 @@ fn reject_sobelow_config_changes(changes: &[FileChange], relative: &Path) -> Res
 fn sobelow_command(project: &Path) -> Result<Vec<String>, CheckError> {
     let ebin = project.join("_build/dev/lib/sobelow/ebin");
     if !ebin.is_dir() {
-        return Err(invalid("compiled dev Sobelow required; prepare dependencies first"));
+        return Err(invalid(
+            "compiled dev Sobelow required; prepare dependencies first",
+        ));
     }
     // Execute only the prepared analyzer, never candidate Mix aliases or configs.
     Ok([
@@ -551,7 +665,10 @@ fn sobelow_command(project: &Path) -> Result<Vec<String>, CheckError> {
         "-pa".into(),
         ebin.to_string_lossy().into_owned(),
         "-pa".into(),
-        project.join("_build/dev/lib/jason/ebin").to_string_lossy().into_owned(),
+        project
+            .join("_build/dev/lib/jason/ebin")
+            .to_string_lossy()
+            .into_owned(),
         "-e".into(),
         "Mix.start(); Mix.Tasks.Sobelow.run(System.argv())".into(),
         "--".into(),
@@ -580,7 +697,8 @@ fn run_sobelow_workspace(
     deadline: Deadline,
     notices: &mut Vec<String>,
 ) -> Result<Vec<(SobelowKey, i64)>, CheckError> {
-    let result = proc::run(command, workspace, None, &[], deadline.timeout()?).map_err(CheckError::from)?;
+    let result =
+        proc::run(command, workspace, None, &[], deadline.timeout()?).map_err(CheckError::from)?;
     if result.code != 0 {
         return Err(invalid(format!("Sobelow failed (exit {})", result.code)));
     }
@@ -651,8 +769,10 @@ fn sobelow_diff_workspaces(
         .map_err(|e| os(&e))?;
     let (before, after) = isolated(root, base, changes, directory.path(), deadline)?;
     let mut notices: Vec<String> = Vec::new();
-    let before_report = run_sobelow_workspace(&command, &before.join(relative), deadline, &mut notices)?;
-    let after_report = run_sobelow_workspace(&command, &after.join(relative), deadline, &mut notices)?;
+    let before_report =
+        run_sobelow_workspace(&command, &before.join(relative), deadline, &mut notices)?;
+    let after_report =
+        run_sobelow_workspace(&command, &after.join(relative), deadline, &mut notices)?;
     notices.sort();
     warnings.extend(notices);
     Ok(collect_new_sobelow_findings(
@@ -674,7 +794,8 @@ pub fn sobelow_new_violations(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, CheckError> {
     let (block, warn) = config::security_policy(config).map_err(invalid)?;
-    let (project, root, base, changes, relative) = committed_elixir_changes(project, "Sobelow", deadline)?;
+    let (project, root, base, changes, relative) =
+        committed_elixir_changes(project, "Sobelow", deadline)?;
     let protected = protected_elixir_violations(&root, &base, &changes, deadline)?;
     if !protected.is_empty() {
         return Ok(protected);
@@ -684,11 +805,141 @@ pub fn sobelow_new_violations(
     )
 }
 
+fn reject_compile_config_changes(
+    changes: &[FileChange],
+    relative: &Path,
+) -> Result<(), CheckError> {
+    let config_dir = relative.join("config");
+    for change in changes {
+        let path = Path::new(&change.path);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if ["mix.exs", "mix.lock"].contains(&name.as_str()) || path.starts_with(&config_dir) {
+            return Err(invalid(format!(
+                "{}: analyzer configuration change requires review",
+                change.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_elixir_location(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("└─ ")
+        .or_else(|| trimmed.strip_prefix("│ "))
+        .unwrap_or(trimmed);
+    let candidate = rest.split_whitespace().next()?;
+    let (file, tail) = candidate.split_once(':')?;
+    let line_num = tail.split(':').next()?;
+    if (file.ends_with(".ex") || file.ends_with(".exs"))
+        && !line_num.is_empty()
+        && line_num.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(candidate.trim_end_matches(':'))
+    } else {
+        None
+    }
+}
+
+fn find_diagnostic_location<'a>(lines: &[&'a str], start: usize) -> Option<(usize, &'a str)> {
+    let limit = lines.len().min(start + 7);
+    for (idx, line) in lines.iter().enumerate().take(limit).skip(start + 1) {
+        let next = line.trim();
+        if next.starts_with("warning: ") || next.starts_with("error: ") {
+            return None;
+        }
+        if let Some(loc) = parse_elixir_location(next) {
+            return Some((idx, loc));
+        }
+    }
+    None
+}
+
+fn fallback_compile_lines(lines: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|trimmed| !trimmed.is_empty() && !trimmed.starts_with("Compiling "))
+        .take(5)
+        .map(|trimmed| format!("elixir-compile: {trimmed}"))
+        .collect()
+}
+
+/// Parses `mix compile --warnings-as-errors` output (including Elixir 1.17+ type warnings) into
+/// concise `path:line: elixir-compile: <message>` diagnostics.
+pub fn parse_elixir_compile_diagnostics(output: &str) -> Vec<String> {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut findings = Vec::new();
+    let mut idx = 0;
+
+    while idx < lines.len() && findings.len() < crate::MAX_VIOLATIONS {
+        let trimmed = lines[idx].trim();
+        if let Some(msg) = trimmed
+            .strip_prefix("warning: ")
+            .or_else(|| trimmed.strip_prefix("error: "))
+        {
+            let formatted = match find_diagnostic_location(&lines, idx) {
+                Some((loc_idx, loc)) => {
+                    idx = loc_idx;
+                    format!("{loc}: elixir-compile: {msg}")
+                }
+                None => format!("elixir-compile: {msg}"),
+            };
+            findings.push(formatted);
+        } else if let Some(rest) = trimmed.strip_prefix("** (CompileError) ") {
+            findings.push(format!("elixir-compile: {rest}"));
+        }
+        idx += 1;
+    }
+
+    if findings.is_empty() {
+        return fallback_compile_lines(&lines);
+    }
+    findings
+}
+
+/// `compile_new_violations`: incremental `mix compile --warnings-as-errors --no-deps-check` in
+/// `project`, catching compile errors and Elixir's built-in gradual typechecker warnings.
+pub fn compile_new_violations(
+    project: &Path,
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
+    let (project, root, base, changes, relative) =
+        committed_elixir_changes(project, "Elixir compile", deadline)?;
+    reject_compile_config_changes(&changes, &relative)?;
+    let protected = protected_elixir_violations(&root, &base, &changes, deadline)?;
+    if !protected.is_empty() {
+        return Ok(protected);
+    }
+    if !project.join("_build/dev").is_dir() {
+        return Err(invalid(
+            "compiled dev build required; run `mix deps.compile` first",
+        ));
+    }
+    let command = vec![
+        "mix".to_string(),
+        "compile".into(),
+        "--warnings-as-errors".into(),
+        "--no-deps-check".into(),
+    ];
+    let env = [("MIX_ENV", "dev")];
+    let out = proc::run(&command, &project, None, &env, deadline.timeout()?)?;
+    if out.code == 0 {
+        return Ok(Vec::new());
+    }
+    let combined = format!("{}\n{}", proc::text(&out.stderr), proc::text(&out.stdout));
+    Ok(parse_elixir_compile_diagnostics(&combined))
+}
+
 fn elixir_analyzers(config: &Config, reused: bool) -> Result<Vec<&'static str>, CheckError> {
     if reused {
         return Ok(Vec::new());
     }
-    let mut analyzers = vec!["Credo"];
+    let mut analyzers = vec!["Elixir compile", "Credo"];
     if config::rule_packs(config)
         .map_err(invalid)?
         .iter()
@@ -718,7 +969,9 @@ fn record_elixir_job(
                 }
             }
         }
-        Err(error) if matches!(error, CheckError::Value(_)) || error.is_os() || error.is_timeout() => {
+        Err(error)
+            if matches!(error, CheckError::Value(_)) || error.is_os() || error.is_timeout() =>
+        {
             let message = format!("NOT CHECKED {analyzer}: {}", error.message());
             if strict {
                 violations.push(message);
@@ -731,9 +984,24 @@ fn record_elixir_job(
     Ok(())
 }
 
+fn run_elixir_analyzer(
+    name: &'static str,
+    project: &Path,
+    config: &Config,
+    deadline: Deadline,
+) -> (&'static str, Result<Vec<String>, CheckError>, Vec<String>) {
+    let mut notes = Vec::new();
+    let result = match name {
+        "Elixir compile" => compile_new_violations(project, deadline),
+        "Credo" => credo_new_violations(project, deadline),
+        _ => sobelow_new_violations(project, config, deadline, &mut notes),
+    };
+    (name, result, notes)
+}
+
 /// The post-write check of a changed Elixir file in `project` (`check_file`'s Elixir branch): `mix format` on it,
-/// then (once per project) Credo and, with the `phoenix` rule pack, Sobelow, all side by side; an analyzer that
-/// cannot run is a `NOT CHECKED` note (a violation with `strict`).
+/// then (once per project) `mix compile`, Credo and, with the `phoenix` rule pack, Sobelow, all side by side; an
+/// analyzer that cannot run is a `NOT CHECKED` note (a violation with `strict`).
 pub fn check_elixir_file(
     path: &Path,
     project: &Path,
@@ -744,34 +1012,29 @@ pub fn check_elixir_file(
     reused: bool,
 ) -> Result<Vec<String>, CheckError> {
     let analyzers = elixir_analyzers(config, reused)?;
-    // Format, Credo and Sobelow each start a BEAM; run them side by side (on threads of their own, so what they
-    // find is not recorded as evidence, as in loki.py's thread pool).
+    // Format, compile, Credo and Sobelow each start a BEAM; run them side by side (on threads of their own, so what
+    // they find is not recorded as evidence, as in loki.py's thread pool).
     let format_command = vec![
         "mix".to_string(),
         "format".into(),
         "--check-formatted".into(),
         path.to_string_lossy().into_owned(),
     ];
+
     let (formatting, jobs) = std::thread::scope(|scope| {
-        let formatting = scope.spawn(|| crate::hook::run_command(&format_command, project, "mix format", deadline));
-        let jobs: Vec<_> = analyzers
+        let formatting = scope
+            .spawn(|| crate::hook::run_command(&format_command, project, "mix format", deadline));
+
+        let handles: Vec<_> = analyzers
             .iter()
-            .map(|&name| {
-                scope.spawn(move || {
-                    let mut notes = Vec::new();
-                    let result = if name == "Credo" {
-                        credo_new_violations(project, deadline)
-                    } else {
-                        sobelow_new_violations(project, config, deadline, &mut notes)
-                    };
-                    (name, result, notes)
-                })
-            })
+            .map(|&name| scope.spawn(move || run_elixir_analyzer(name, project, config, deadline)))
             .collect();
-        (
-            formatting.join().unwrap_or_default(),
-            jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>(),
-        )
+
+        let finished = handles
+            .into_iter()
+            .filter_map(|job| job.join().ok())
+            .collect::<Vec<_>>();
+        (formatting.join().unwrap_or_default(), finished)
     });
     let mut violations = formatting;
     if reused {
@@ -782,4 +1045,30 @@ pub fn check_elixir_file(
         record_elixir_job(analyzer, result, notes, strict, &mut violations, warnings)?;
     }
     Ok(violations)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_elixir_compile_warnings() {
+        let output = [
+            "Compiling 1 file (.ex)",
+            "    warning: incompatible types given to Orders.total/1:",
+            "        expected integer() but got binary()",
+            "    │",
+            " 14 │   Orders.total(\"bad\")",
+            "    │   ~",
+            "    │",
+            "    └─ lib/orders.ex:14:5: Orders.run/0",
+            "",
+            "** (CompileError) lib/orders.ex:22: undefined function missing/1",
+        ]
+        .join("\n");
+        let hits = parse_elixir_compile_diagnostics(&output);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits[0].contains("lib/orders.ex:14:5: elixir-compile: incompatible types"));
+        assert!(hits[1].contains("elixir-compile: lib/orders.ex:22: undefined function missing/1"));
+    }
 }

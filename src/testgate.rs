@@ -17,6 +17,7 @@ const FAILURE_TAIL_LINES: usize = 20;
 fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("/test")
+        || lower.starts_with("test/")
         || lower.starts_with("tests/")
         || lower.starts_with("test_")
         || lower.contains("_test.")
@@ -26,9 +27,11 @@ fn is_test_path(path: &str) -> bool {
 
 fn is_source_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    [
+        ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".ex", ".exs",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 fn changed_files(root: &Path, deadline: Deadline) -> Vec<String> {
@@ -110,6 +113,99 @@ fn pytest_supports_cov(root: &Path, cmd: &[String], deadline: Deadline) -> bool 
         .is_ok_and(|out| proc::text(&out.stdout).contains("--cov-branch"))
 }
 
+fn has_real_npm_test_script(root: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(root.join("package.json")) else {
+        return false;
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(script) = pkg
+        .get("scripts")
+        .and_then(|s| s.get("test"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    !script.trim().is_empty() && !script.contains("no test specified")
+}
+
+fn js_test_cmd(root: &Path) -> Option<Vec<String>> {
+    let vitest = root.join("node_modules/.bin/vitest");
+    if vitest.is_file() {
+        return Some(vec![vitest.to_string_lossy().into_owned(), "run".into()]);
+    }
+    let jest = root.join("node_modules/.bin/jest");
+    if jest.is_file() {
+        return Some(vec![jest.to_string_lossy().into_owned()]);
+    }
+    if !has_real_npm_test_script(root) {
+        return None;
+    }
+    if (root.join("bun.lockb").is_file() || root.join("bun.lock").is_file())
+        && proc::which("bun").is_some()
+    {
+        return Some(vec!["bun".into(), "test".into()]);
+    }
+    if root.join("pnpm-lock.yaml").is_file() && proc::which("pnpm").is_some() {
+        return Some(vec!["pnpm".into(), "test".into()]);
+    }
+    if proc::which("npm").is_some() {
+        return Some(vec!["npm".into(), "test".into()]);
+    }
+    None
+}
+
+fn is_js_or_ts_path(path: &str) -> bool {
+    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
+fn elixir_has_ready_dialyzer_plt(root: &Path) -> bool {
+    if !root.join("_build/dev/lib/dialyxir/ebin").is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root.join("_build/dev")) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("plt"))
+}
+
+fn run_optional_elixir_dialyzer(
+    root: &Path,
+    changed: &[String],
+    deadline: Deadline,
+    blocking: &mut Vec<String>,
+) {
+    let has_elixir = changed
+        .iter()
+        .any(|p| p.ends_with(".ex") || p.ends_with(".exs"));
+    if !has_elixir || !root.join("mix.exs").is_file() || !elixir_has_ready_dialyzer_plt(root) {
+        return;
+    }
+    let Ok(timeout) = deadline.timeout() else {
+        return;
+    };
+    let cmd = vec![
+        "mix".to_string(),
+        "dialyzer".into(),
+        "--format".into(),
+        "short".into(),
+    ];
+    if let Ok(out) = proc::run(&cmd, root, None, &[], timeout)
+        && out.code != 0
+    {
+        let tail = failure_tail(&proc::text(&out.stdout), &proc::text(&out.stderr));
+        blocking.push(format!(
+            "loki/dialyzer-error: `mix dialyzer` exited {}\n{tail}",
+            out.code
+        ));
+    }
+}
+
 fn detect_test_command(
     root: &Path,
     changed: &[String],
@@ -133,6 +229,17 @@ fn detect_test_command(
     }
     if changed.iter().any(|p| p.ends_with(".go")) && root.join("go.mod").is_file() {
         return Some((vec!["go".into(), "test".into(), "./...".into()], false));
+    }
+    if changed
+        .iter()
+        .any(|p| p.ends_with(".ex") || p.ends_with(".exs"))
+        && root.join("mix.exs").is_file()
+        && proc::which("mix").is_some()
+    {
+        return Some((vec!["mix".into(), "test".into()], false));
+    }
+    if changed.iter().any(|p| is_js_or_ts_path(p)) && root.join("package.json").is_file() {
+        return js_test_cmd(root).map(|cmd| (cmd, false));
     }
     None
 }
@@ -286,6 +393,9 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
             &mut blocking,
             &mut warnings,
         )?;
+        if blocking.is_empty() {
+            run_optional_elixir_dialyzer(root, &changed, deadline, &mut blocking);
+        }
     }
 
     if blocking.is_empty() {
@@ -324,5 +434,28 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].contains("evaluator.py:1: loki/low-test-coverage: 62%"));
         assert!(hits[0].contains("12-18, 44"));
+    }
+
+    #[test]
+    fn detects_js_and_elixir_tests() {
+        assert!(is_test_path("test/orders_test.exs"));
+        assert!(is_test_path("test/support/factory.ex"));
+        assert!(is_source_path("lib/orders.ex"));
+        assert!(is_source_path("src/app.tsx"));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        )
+        .unwrap();
+        assert!(!has_real_npm_test_script(dir.path()));
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        assert!(has_real_npm_test_script(dir.path()));
     }
 }

@@ -19,11 +19,11 @@ pub const ANALYZERS: [Analyzer; 8] = [
         install_hint: "uv tool install ruff (or pipx install ruff)",
     },
     Analyzer {
-        name: "mypy",
+        name: "ty",
         language: "Python types",
-        command: "mypy",
+        command: "ty",
         args: &["--version"],
-        install_hint: "uv tool install mypy (or pipx install mypy)",
+        install_hint: "uv tool install ty (or mypy / pyright)",
     },
     Analyzer {
         name: "tsc",

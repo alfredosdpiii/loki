@@ -15,6 +15,8 @@ pub struct DataModelFinding {
 fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("/test")
+        || lower.starts_with("test/")
+        || lower.starts_with("tests/")
         || lower.starts_with("test_")
         || lower.contains("_test.")
         || lower.contains(".test.")
@@ -27,7 +29,7 @@ fn is_clump_target_path(path: &str) -> bool {
     }
     let lower = path.to_ascii_lowercase();
     [
-        ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".rs", ".go",
+        ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".rs", ".go", ".ex", ".exs",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -38,19 +40,20 @@ fn is_record_target_path(path: &str) -> bool {
         return false;
     }
     let lower = path.to_ascii_lowercase();
-    [".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]
+    [".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".ex", ".exs"]
         .iter()
         .any(|ext| lower.ends_with(ext))
 }
 
 fn extract_param_slice(trimmed: &str) -> Option<&str> {
-    const PREFIXES: [&str; 10] = [
+    const PREFIXES: [&str; 11] = [
         "pub async fn ",
         "pub(crate) fn ",
         "pub fn ",
         "async fn ",
         "fn ",
         "async def ",
+        "defp ",
         "def ",
         "func ",
         "export function ",
@@ -63,7 +66,8 @@ fn extract_param_slice(trimmed: &str) -> Option<&str> {
 }
 
 fn normalize_param_name(raw: &str) -> Option<String> {
-    let without_default = raw.split('=').next()?.trim();
+    let without_elixir_default = raw.split("\\\\").next()?.trim();
+    let without_default = without_elixir_default.split('=').next()?.trim();
     let without_type = without_default.split(':').next()?.trim();
     let cleaned = without_type
         .trim_start_matches('*')
@@ -564,5 +568,35 @@ class Binary:
     tags: list[str] = field(default_factory=list)
 ";
         assert!(check_untyped_record_fields("parser.py", "", typed).is_empty());
+    }
+
+    #[test]
+    fn flags_elixir_clumps_and_stringly_maps() {
+        let elixir = "\
+defmodule Orders do
+  def calc_a(order, ledger, strict \\\\ false), do: order
+  defp calc_b(order, ledger, strict), do: order
+  defp calc_c(order, ledger, strict), do: order
+  defp calc_d(order, ledger, strict), do: order
+  defp calc_e(order, ledger, strict), do: order
+
+  def dispatch(node) do
+    if node[\"kind\"] == \"binary\" do
+      node[\"left\"] + node[\"right\"]
+    else
+      node[\"value\"]
+    end
+  end
+end
+";
+        let clumps = check_data_clumps("lib/orders.ex", "", elixir);
+        assert_eq!(clumps.len(), 1, "{clumps:?}");
+        assert_eq!(clumps[0].rule, "loki/data-clump");
+        assert!(clumps[0].message.contains("order, ledger, strict"));
+
+        let records = check_stringly_typed_records("lib/orders.ex", "", elixir);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].rule, "loki/stringly-typed-record");
+        assert!(records[0].message.contains("`node`"));
     }
 }
