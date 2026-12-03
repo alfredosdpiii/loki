@@ -1,0 +1,38 @@
+{
+  "suite": "loki-multi-lang-v1",
+  "metrics": [
+    "tests_passed",
+    "branch_coverage_pct",
+    "max_cyclomatic_complexity",
+    "duplicate_blocks",
+    "prod_incident_findings",
+    "loki_blocks",
+    "extra_tokens"
+  ],
+  "tasks": [
+    {
+      "id": "py-dag-executor",
+      "language": "python",
+      "prompt": "Implement a typed DAG task executor with cycle detection, retry with backoff, and bounded concurrency.",
+      "checks": ["pytest --cov", "ruff check", "ty check", "loki slop --json"]
+    },
+    {
+      "id": "ts-webhook-dispatcher",
+      "language": "typescript",
+      "prompt": "Implement an HMAC-signed webhook dispatcher with exponential backoff, dead-letter queue, and strict types.",
+      "checks": ["vitest run", "tsc --noEmit", "oxlint", "loki slop --json"]
+    },
+    {
+      "id": "rs-rate-limiter",
+      "language": "rust",
+      "prompt": "Implement a token-bucket rate limiter with per-tenant quotas, structured errors, and zero unwrap/panic in prod.",
+      "checks": ["cargo test", "cargo clippy --all-targets -- -D warnings", "loki slop --json"]
+    },
+    {
+      "id": "ex-job-queue",
+      "language": "elixir",
+      "prompt": "Implement a GenServer-backed job queue with struct payloads, deduplication, and bounded batch draining.",
+      "checks": ["mix compile --warnings-as-errors", "mix credo --strict", "mix test", "loki slop --json"]
+    }
+  ]
+}

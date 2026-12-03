@@ -37,10 +37,21 @@ fn run_stats(root: &Path, args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let as_json = args.iter().any(|a| a == "--json");
-    let stats = git_dir_of(root)
-        .map(|gd| loki::telemetry::load_stats(&gd))
+    let config = loki::config::load_config(root).unwrap_or_default();
+    let budget_ms = loki::config::latency_budget_ms(&config);
+    let git_dir = git_dir_of(root);
+    let stats = git_dir
+        .as_deref()
+        .map(loki::telemetry::load_stats)
         .unwrap_or_default();
-    println!("{}", loki::telemetry::format_stats(&stats, as_json));
+    let latency = git_dir
+        .as_deref()
+        .map(loki::telemetry::load_latency)
+        .unwrap_or_default();
+    println!(
+        "{}",
+        loki::telemetry::format_stats_with_latency(&stats, &latency, budget_ms, as_json)
+    );
     ExitCode::SUCCESS
 }
 

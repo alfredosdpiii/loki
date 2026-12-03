@@ -6,10 +6,12 @@ use std::path::Path;
 
 pub type Config = Map<String, Value>;
 
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 12] = [
     "approved_dependencies",
+    "architecture",
     "commands",
     "languages",
+    "latency_budget_ms",
     "private_packages",
     "protected_extra",
     "typescript_check",
@@ -22,12 +24,15 @@ pub const RULE_PACKS: [&str; 5] = ["core", "python", "typescript", "phoenix", "s
 const SECURITY_LEVELS: [&str; 4] = ["none", "low", "medium", "high"];
 const COMMAND_GROUPS: [&str; 4] = ["contract", "property", "differential", "mutation"];
 const LANGUAGES: [&str; 5] = ["python", "typescript", "go", "rust", "elixir"];
-pub const PROTECTED_PATHS: [&str; 18] = [
+pub const PROTECTED_PATHS: [&str; 21] = [
     ".loki/**",
     ".agents/hooks.json",
     ".claude/settings.json",
     ".codex/hooks.json",
     ".codex/config.toml",
+    ".cursor/hooks.json",
+    ".windsurf/hooks.json",
+    ".opencode/hooks.json",
     ".factory/hooks.json",
     ".pi/extensions/loki.ts",
     ".omp/extensions/loki.ts",
@@ -43,6 +48,31 @@ pub const PROTECTED_PATHS: [&str; 18] = [
     "atlas.hcl",
 ];
 
+/// Resolves the main git worktree's `.loki/loki.json` when `root` is a linked git worktree
+/// whose `.git` file points to `<main>/.git/worktrees/<name>`.
+pub fn worktree_fallback_config(root: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = root.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = content.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir = if Path::new(gitdir_raw).is_absolute() {
+        std::path::PathBuf::from(gitdir_raw)
+    } else {
+        root.join(gitdir_raw)
+    };
+    let mut cursor = gitdir.as_path();
+    while let Some(parent) = cursor.parent() {
+        if cursor.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            let candidate = parent.join(".loki").join("loki.json");
+            return candidate.is_file().then_some(candidate);
+        }
+        cursor = parent;
+    }
+    None
+}
+
 /// How loading failed: loki.py reports `ValueError` and other errors differently.
 #[derive(Debug, PartialEq)]
 pub enum ConfigError {
@@ -51,11 +81,15 @@ pub enum ConfigError {
 }
 
 pub fn load_config(root: &Path) -> Result<Config, ConfigError> {
-    let path = root.join(".loki").join("loki.json");
-    if !path.is_file() {
+    let local = root.join(".loki").join("loki.json");
+    let path = if local.is_file() {
+        local
+    } else if let Some(inherited) = worktree_fallback_config(root) {
+        inherited
+    } else {
         crate::evidence::policy("candidate", ".loki/loki.json", None, None);
         return Ok(Map::new());
-    }
+    };
     let raw = std::fs::read(&path).map_err(|e| {
         let error = crate::py::os_error(&e, path.to_str());
         ConfigError::Invalid(format!("{}: invalid loki config: {error}", path.display()))
@@ -74,7 +108,8 @@ pub fn load_config(root: &Path) -> Result<Config, ConfigError> {
 }
 
 fn is_nonempty_string(item: &Value) -> bool {
-    item.as_str().is_some_and(|s| !s.is_empty() && !s.contains('\0'))
+    item.as_str()
+        .is_some_and(|s| !s.is_empty() && !s.contains('\0'))
 }
 
 fn string_list(value: &Value) -> bool {
@@ -84,7 +119,10 @@ fn string_list(value: &Value) -> bool {
 }
 
 pub fn protected_patterns(config: &Config) -> Result<Vec<String>, String> {
-    let extra = config.get("protected_extra").cloned().unwrap_or(Value::Array(vec![]));
+    let extra = config
+        .get("protected_extra")
+        .cloned()
+        .unwrap_or(Value::Array(vec![]));
     if !string_list(&extra) {
         return Err("protected_extra must be a list of nonempty strings".into());
     }
@@ -107,7 +145,10 @@ pub fn rule_packs(config: &Config) -> Result<Vec<String>, String> {
     let items = value.as_array().ok_or_else(error)?;
     let mut packs: Vec<String> = Vec::new();
     for item in items {
-        let name = item.as_str().filter(|s| RULE_PACKS.contains(s)).ok_or_else(error)?;
+        let name = item
+            .as_str()
+            .filter(|s| RULE_PACKS.contains(s))
+            .ok_or_else(error)?;
         if !packs.iter().any(|p| p == name) {
             packs.push(name.to_string());
         }
@@ -118,7 +159,9 @@ pub fn rule_packs(config: &Config) -> Result<Vec<String>, String> {
 pub fn security_policy(config: &Config) -> Result<(String, String), String> {
     let empty = Value::Object(Map::new());
     let value = config.get("elixir_security").unwrap_or(&empty);
-    let value = value.as_object().ok_or("loki: elixir_security must be an object")?;
+    let value = value
+        .as_object()
+        .ok_or("loki: elixir_security must be an object")?;
     if value.keys().any(|k| k != "sobelow") {
         return Err("loki: unknown elixir_security option".into());
     }
@@ -132,7 +175,9 @@ pub fn security_policy(config: &Config) -> Result<(String, String), String> {
     let level = |key: &str, default: &str| -> Option<usize> {
         match sobelow.get(key) {
             None => SECURITY_LEVELS.iter().position(|l| *l == default),
-            Some(v) => v.as_str().and_then(|s| SECURITY_LEVELS.iter().position(|l| *l == s)),
+            Some(v) => v
+                .as_str()
+                .and_then(|s| SECURITY_LEVELS.iter().position(|l| *l == s)),
         }
     };
     let (Some(block), Some(warn)) = (level("block", "high"), level("warn", "medium")) else {
@@ -145,7 +190,8 @@ pub fn security_policy(config: &Config) -> Result<(String, String), String> {
 }
 
 fn validate_shell_text(command: &str) -> Result<(), String> {
-    if command.chars().count() > 4096 || command.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
+    if command.chars().count() > 4096 || command.chars().any(|c| (c as u32) < 32 || c as u32 == 127)
+    {
         return Err("shell command is too long or contains control characters".into());
     }
     if command.chars().any(|c| "><`$;|&()*?[]{}~#!".contains(c)) {
@@ -169,11 +215,16 @@ pub fn simple_shell_words(command: &Value) -> Result<Vec<String>, String> {
 }
 
 fn canonical_relative(name: &Value) -> bool {
-    let Some(name) = name.as_str() else { return false };
+    let Some(name) = name.as_str() else {
+        return false;
+    };
     if name.is_empty() || name.contains('\0') || name.contains('\\') || name.starts_with('/') {
         return false;
     }
-    let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let parts: Vec<&str> = name
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
     let posix = if parts.is_empty() {
         ".".to_string()
     } else {
@@ -198,7 +249,14 @@ fn validate_grant_inputs(cwd: &Value, inputs: &Value) -> Result<(), String> {
 
 fn validate_shell_grant(grant: &Value) -> Result<(&Value, &Value), String> {
     let grant = match grant.as_object() {
-        Some(g) if g.len() == 3 && ["command", "cwd", "inputs"].iter().all(|k| g.contains_key(*k)) => g,
+        Some(g)
+            if g.len() == 3
+                && ["command", "cwd", "inputs"]
+                    .iter()
+                    .all(|k| g.contains_key(*k)) =>
+        {
+            g
+        }
         _ => return Err("shell permissions require command, cwd and inputs".into()),
     };
     let words = simple_shell_words(&grant["command"])?;
@@ -232,12 +290,17 @@ pub fn slop_block(config: &Config) -> Result<bool, String> {
     let policy = config.get("slop").unwrap_or(&empty);
     let policy = match policy.as_object() {
         Some(p)
-            if p.keys()
-                .all(|k| ["block", "max_index", "max_index_increase", "exclude"].contains(&k.as_str())) =>
+            if p.keys().all(|k| {
+                ["block", "max_index", "max_index_increase", "exclude"].contains(&k.as_str())
+            }) =>
         {
             p
         }
-        _ => return Err("slop must be an object with block, max_index, max_index_increase, exclude".into()),
+        _ => {
+            return Err(
+                "slop must be an object with block, max_index, max_index_increase, exclude".into(),
+            );
+        }
     };
     let block = match policy.get("block") {
         None => false,
@@ -272,19 +335,30 @@ pub fn slop_excludes(config: &Config) -> Result<Vec<String>, String> {
 }
 
 fn is_nonempty_string_array(v: &Value) -> bool {
-    v.as_array()
-        .is_some_and(|parts| !parts.is_empty() && parts.iter().all(|p| p.as_str().is_some_and(|s| !s.is_empty())))
+    v.as_array().is_some_and(|parts| {
+        !parts.is_empty()
+            && parts
+                .iter()
+                .all(|p| p.as_str().is_some_and(|s| !s.is_empty()))
+    })
 }
 
 fn validate_commands(commands: &Value) -> Result<(), String> {
-    let commands = commands.as_object().ok_or("loki: commands must be a JSON object")?;
-    if let Some(group) = commands.keys().find(|g| !COMMAND_GROUPS.contains(&g.as_str())) {
+    let commands = commands
+        .as_object()
+        .ok_or("loki: commands must be a JSON object")?;
+    if let Some(group) = commands
+        .keys()
+        .find(|g| !COMMAND_GROUPS.contains(&g.as_str()))
+    {
         return Err(format!("loki: unknown command group: {group}"));
     }
     for group in COMMAND_GROUPS {
-        let valid = commands
-            .get(group)
-            .is_none_or(|values| values.as_array().is_some_and(|items| items.iter().all(is_nonempty_string_array)));
+        let valid = commands.get(group).is_none_or(|values| {
+            values
+                .as_array()
+                .is_some_and(|items| items.iter().all(is_nonempty_string_array))
+        });
         if !valid {
             return Err(format!(
                 "loki: commands.{group} must be a list of non-empty string arrays"
@@ -295,25 +369,52 @@ fn validate_commands(commands: &Value) -> Result<(), String> {
 }
 
 fn validate_optional_fields(config: &Config) -> Result<(), String> {
-    if config.get("typescript_check").is_some_and(|v| !v.is_boolean()) {
+    if config
+        .get("typescript_check")
+        .is_some_and(|v| !v.is_boolean())
+    {
         return Err("typescript_check must be a boolean".into());
     }
     match config.get("approved_dependencies") {
         None | Some(Value::Null) => {}
         Some(items) if string_list(items) => {}
-        Some(_) => return Err("loki: approved_dependencies must be a list of nonempty strings".into()),
+        Some(_) => {
+            return Err("loki: approved_dependencies must be a list of nonempty strings".into());
+        }
     }
-    if config.get("private_packages").is_some_and(|v| !string_list(v)) {
+    if config
+        .get("private_packages")
+        .is_some_and(|v| !string_list(v))
+    {
         return Err("loki: private_packages must be a list of nonempty strings".into());
     }
     if let Some(languages) = config.get("languages")
-        && !languages
-            .as_object()
-            .is_some_and(|m| m.iter().all(|(k, v)| LANGUAGES.contains(&k.as_str()) && v.is_boolean()))
+        && !languages.as_object().is_some_and(|m| {
+            m.iter()
+                .all(|(k, v)| LANGUAGES.contains(&k.as_str()) && v.is_boolean())
+        })
     {
         return Err("loki: languages must map known language names to booleans".into());
     }
+    if let Some(budget) = config.get("latency_budget_ms")
+        && !budget.as_u64().is_some_and(|ms| ms > 0)
+    {
+        return Err("loki: latency_budget_ms must be a positive integer".into());
+    }
+    if let Some(arch) = config.get("architecture")
+        && !arch.is_object()
+    {
+        return Err("loki: architecture must be a JSON object".into());
+    }
     Ok(())
+}
+
+pub fn latency_budget_ms(config: &Config) -> u64 {
+    config
+        .get("latency_budget_ms")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .unwrap_or(3000)
 }
 
 fn validate_policies(config: &Config) -> Result<(), String> {
@@ -326,8 +427,13 @@ fn validate_policies(config: &Config) -> Result<(), String> {
 }
 
 pub fn validate_config(value: &Value) -> Result<Config, String> {
-    let config = value.as_object().ok_or("loki config must be a JSON object")?;
-    let mut unknown: Vec<&String> = config.keys().filter(|k| !KEYS.contains(&k.as_str())).collect();
+    let config = value
+        .as_object()
+        .ok_or("loki config must be a JSON object")?;
+    let mut unknown: Vec<&String> = config
+        .keys()
+        .filter(|k| !KEYS.contains(&k.as_str()))
+        .collect();
     unknown.sort();
     if let Some(key) = unknown.first() {
         return Err(format!("loki: unknown configuration key: {key}"));
@@ -344,5 +450,37 @@ pub fn language_enabled(config: &Config, language: &str) -> bool {
     match config.get("languages") {
         Some(Value::Object(m)) => m.get(language) != Some(&Value::Bool(false)),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_inherits_main_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_root = dir.path().join("main-repo");
+        let worktree = dir.path().join("wt-feat");
+        std::fs::create_dir_all(main_root.join(".git/worktrees/wt-feat")).unwrap();
+        std::fs::create_dir_all(main_root.join(".loki")).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            main_root.join(".loki/loki.json"),
+            r#"{"slop":{"block":true},"latency_budget_ms":2500}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main_root.join(".git/worktrees/wt-feat").display()
+            ),
+        )
+        .unwrap();
+
+        let cfg = load_config(&worktree).unwrap();
+        assert_eq!(latency_budget_ms(&cfg), 2500);
+        assert!(slop_block(&cfg).unwrap());
     }
 }

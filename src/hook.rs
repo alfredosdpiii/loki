@@ -2062,6 +2062,24 @@ fn check_go_file(
     Ok(())
 }
 
+fn telemetry_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let dir = raw.trim().strip_prefix("gitdir:")?.trim();
+        let path = Path::new(dir);
+        return Some(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        });
+    }
+    None
+}
+
 fn check_rust_file(
     path: &Path,
     root: &Path,
@@ -2083,13 +2101,28 @@ fn check_rust_file(
         krate.unwrap_or_else(|| root.to_path_buf()),
     );
     if !batch.checked.contains(&key) {
-        optional(
-            "clippy",
-            clippy_violations(path, root, deadline),
-            strict,
-            violations,
-            warnings,
-        )?;
+        let cfg = config::load_config(root).unwrap_or_default();
+        let budget = config::latency_budget_ms(&cfg);
+        let git_dir = telemetry_git_dir(root);
+        if let Some(ref gd) = git_dir
+            && crate::telemetry::should_defer_analyzer(gd, "clippy", budget)
+        {
+            warnings.push(format!(
+                "NOT CHECKED clippy: deferred to `loki verify` (exceeded {budget}ms latency budget)"
+            ));
+        } else {
+            let started = std::time::Instant::now();
+            optional(
+                "clippy",
+                clippy_violations(path, root, deadline),
+                strict,
+                violations,
+                warnings,
+            )?;
+            if let Some(ref gd) = git_dir {
+                crate::telemetry::record_latency(gd, "clippy", started.elapsed().as_millis() as u64);
+            }
+        }
         batch.checked.insert(key);
     }
     Ok(())

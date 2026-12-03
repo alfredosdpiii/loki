@@ -143,7 +143,12 @@ impl PunctuatedLexer<'_> {
         Ok(())
     }
 
-    fn step_quote(&mut self, st: &mut TokenState, quote: char, next: Option<char>) -> Result<(), String> {
+    fn step_quote(
+        &mut self,
+        st: &mut TokenState,
+        quote: char,
+        next: Option<char>,
+    ) -> Result<(), String> {
         st.quoted = true;
         match next {
             None => return Err("No closing quotation".into()),
@@ -208,7 +213,9 @@ pub fn shlex_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".into();
     }
-    if s.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c)) {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
         return s.into();
     }
     format!("'{}'", s.replace('\'', "'\"'\"'"))
@@ -259,7 +266,9 @@ fn abspath(cwd: &Path, target: &str) -> PathBuf {
 }
 
 fn relative_of(path: &Path, root: &Path) -> Option<String> {
-    path.strip_prefix(root).ok().map(|p| p.to_string_lossy().into_owned())
+    path.strip_prefix(root)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn hidden(relative: &str) -> bool {
@@ -271,7 +280,9 @@ fn redirect_violation(target: &str, root: &Path, cwd: &Path) -> Result<Option<St
     let path = abspath(cwd, target);
     if !path.starts_with(root) || resolve(&path) != path {
         crate::evidence::finding("shell-redirect-outside", None);
-        return Ok(Some("loki: shell redirect target escapes the repository root".into()));
+        return Ok(Some(
+            "loki: shell redirect target escapes the repository root".into(),
+        ));
     }
     if let Some(message) = protect_path(&path.to_string_lossy(), root, &crate::run::load(root)?)? {
         return Ok(Some(message));
@@ -282,7 +293,10 @@ fn redirect_violation(target: &str, root: &Path, cwd: &Path) -> Result<Option<St
     } else {
         relative.clone()
     };
-    if !TEXT_REDIRECT_SUFFIXES.contains(&suffix(&path).as_str()) || hidden(&relative) || path.is_dir() {
+    if !TEXT_REDIRECT_SUFFIXES.contains(&suffix(&path).as_str())
+        || hidden(&relative)
+        || path.is_dir()
+    {
         crate::evidence::finding("shell-redirect-write", Some(&shown));
         return Ok(Some(format!(
             "loki: shell redirect into {shown} bypasses write checks; use file edit tools for source and configuration files"
@@ -299,9 +313,17 @@ fn is_destructive_clean(options: &[&str]) -> bool {
 }
 
 fn is_destructive_push(options: &[&str]) -> bool {
-    options
-        .iter()
-        .any(|o| ["-f", "--force", "--force-with-lease", "--delete", "--mirror"].contains(o) || o.starts_with([':', '+']))
+    options.iter().any(|o| {
+        [
+            "-f",
+            "--force",
+            "--force-with-lease",
+            "--delete",
+            "--mirror",
+        ]
+        .contains(o)
+            || o.starts_with([':', '+'])
+    })
 }
 
 fn is_destructive_branch(options: &[&str]) -> bool {
@@ -320,11 +342,18 @@ pub fn destructive_git(words: &[String]) -> bool {
         "branch" => is_destructive_branch(&options),
         "stash" => any(&["drop", "clear"]),
         "checkout" => any(&["--", ".", "-f", "--force"]),
-        _ => matches!(command, "restore" | "rebase" | "filter-branch" | "update-ref"),
+        _ => matches!(
+            command,
+            "restore" | "rebase" | "filter-branch" | "update-ref"
+        ),
     }
 }
 
-fn redirect_shell_violation(text: &str, root: &Path, cwd: &Path) -> Option<Result<Option<String>, CheckError>> {
+fn redirect_shell_violation(
+    text: &str,
+    root: &Path,
+    cwd: &Path,
+) -> Option<Result<Option<String>, CheckError>> {
     let (printer, target) = shell_redirect(text)?;
     // loki.py's `try` also covers the redirect check: its `ValueError`s fall through.
     if config::simple_shell_words(&Value::String(printer))
@@ -343,7 +372,12 @@ fn redirect_shell_violation(text: &str, root: &Path, cwd: &Path) -> Option<Resul
 }
 
 fn readonly_git_violation(words: &[String]) -> Option<Option<String>> {
-    if words.len() < 2 || !matches!(words[1].as_str(), "status" | "diff" | "log" | "show" | "rev-parse") {
+    if words.len() < 2
+        || !matches!(
+            words[1].as_str(),
+            "status" | "diff" | "log" | "show" | "rev-parse"
+        )
+    {
         return None;
     }
     let unsafe_opt = words[2..].iter().any(|w| {
@@ -364,7 +398,11 @@ fn is_safe_builtin(words: &[String]) -> bool {
 }
 
 /// `shell_violation`: the default-deny shell guard.
-pub fn shell_violation(command: &Value, root: &Path, cwd: &Path) -> Result<Option<String>, CheckError> {
+pub fn shell_violation(
+    command: &Value,
+    root: &Path,
+    cwd: &Path,
+) -> Result<Option<String>, CheckError> {
     if let Some(text) = command.as_str()
         && let Some(result) = redirect_shell_violation(text, root, cwd)
     {
@@ -424,7 +462,11 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, CheckError> {
 }
 
 /// `ls-tree -z` rows: path to (mode, kind, oid).
-fn tree_entries(root: &Path, base: &str, paths: &[String]) -> Result<Vec<(String, [String; 3])>, CheckError> {
+fn tree_entries(
+    root: &Path,
+    base: &str,
+    paths: &[String],
+) -> Result<Vec<(String, [String; 3])>, CheckError> {
     let mut args = vec!["ls-tree", "-z", base, "--"];
     args.extend(paths.iter().map(String::as_str));
     let raw = git(root, &args)?;
@@ -435,7 +477,8 @@ fn tree_entries(root: &Path, base: &str, paths: &[String]) -> Result<Vec<(String
             .split_once('\t')
             .ok_or_else(|| invalid("git: invalid tree entry"))?;
         let fields: Vec<String> = metadata.split_whitespace().map(str::to_string).collect();
-        let [mode, kind, oid] = <[String; 3]>::try_from(fields).map_err(|_| invalid("git: invalid tree entry"))?;
+        let [mode, kind, oid] =
+            <[String; 3]>::try_from(fields).map_err(|_| invalid("git: invalid tree entry"))?;
         entries.push((path.to_string(), [mode, kind, oid]));
     }
     Ok(entries)
@@ -452,7 +495,9 @@ fn base_policy(root: &Path, base: &str) -> Result<Option<Config>, CheckError> {
     }
     let raw = git(root, &["cat-file", "blob", &oid])?;
     let value: Value = serde_json::from_slice(&raw).map_err(|e| invalid(e.to_string()))?;
-    config::validate_config(&value).map(Some).map_err(CheckError::Value)
+    config::validate_config(&value)
+        .map(Some)
+        .map_err(CheckError::Value)
 }
 
 /// Working-tree content and Git mode of a candidate, without following a final symlink.
@@ -465,10 +510,15 @@ fn worktree_entry(path: &Path, name: &str) -> Result<Option<(Vec<u8>, &'static s
     };
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(path).map_err(|e| invalid(e.to_string()))?;
-        return Ok(Some((target.into_os_string().into_encoded_bytes(), "120000")));
+        return Ok(Some((
+            target.into_os_string().into_encoded_bytes(),
+            "120000",
+        )));
     }
     if !meta.is_file() {
-        return Err(invalid(format!("loki: unsupported changed file type: {name}")));
+        return Err(invalid(format!(
+            "loki: unsupported changed file type: {name}"
+        )));
     }
     let content = std::fs::read(path).map_err(|e| invalid(e.to_string()))?;
     let mode = if meta.permissions().mode() & 0o100 != 0 {
@@ -494,10 +544,16 @@ fn grant_input_paths(grant: &Value) -> Vec<String> {
     paths
 }
 
-fn check_grant_input(root: &Path, name: &str, entry: &[String; 3]) -> Result<Option<String>, CheckError> {
+fn check_grant_input(
+    root: &Path,
+    name: &str,
+    entry: &[String; 3],
+) -> Result<Option<String>, CheckError> {
     let path = root.join(name);
     if resolve(&path) != path {
-        return Err(invalid(format!("shell permission input is symlinked: {name}")));
+        return Err(invalid(format!(
+            "shell permission input is symlinked: {name}"
+        )));
     }
     let [mode, _, oid] = entry;
     let blob = git(root, &["cat-file", "blob", oid])?;
@@ -507,21 +563,32 @@ fn check_grant_input(root: &Path, name: &str, entry: &[String; 3]) -> Result<Opt
         .is_none_or(|(content, m)| *content != blob || m != mode)
     {
         crate::evidence::finding("shell-permission-input-changed", Some(name));
-        return Ok(Some(format!("loki: shell permission input differs from base: {name}")));
+        return Ok(Some(format!(
+            "loki: shell permission input differs from base: {name}"
+        )));
     }
     Ok(None)
 }
 
-fn verify_grant_inputs(root: &Path, base: &str, paths: &[String]) -> Result<Option<String>, CheckError> {
+fn verify_grant_inputs(
+    root: &Path,
+    base: &str,
+    paths: &[String],
+) -> Result<Option<String>, CheckError> {
     let entries = tree_entries(root, base, paths)?;
     let entry = |name: &str| entries.iter().find(|(p, _)| p == name).map(|(_, e)| e);
     if paths.iter().any(|name| {
-        entry(name).is_none_or(|[mode, kind, _]| !matches!(mode.as_str(), "100644" | "100755") || kind != "blob")
+        entry(name).is_none_or(|[mode, kind, _]| {
+            !matches!(mode.as_str(), "100644" | "100755") || kind != "blob"
+        })
     }) {
-        return Err(invalid("shell permission inputs must be committed regular files"));
+        return Err(invalid(
+            "shell permission inputs must be committed regular files",
+        ));
     }
     for name in paths {
-        if let Some(violation) = check_grant_input(root, name, entry(name).expect("checked above"))? {
+        if let Some(violation) = check_grant_input(root, name, entry(name).expect("checked above"))?
+        {
             return Ok(Some(violation));
         }
     }
@@ -529,7 +596,11 @@ fn verify_grant_inputs(root: &Path, base: &str, paths: &[String]) -> Result<Opti
 }
 
 /// `reviewed_shell_violation`: an exact committed grant whose inputs are unchanged.
-fn reviewed_shell_violation(command: &str, root: &Path, cwd: &Path) -> Result<Option<String>, CheckError> {
+fn reviewed_shell_violation(
+    command: &str,
+    root: &Path,
+    cwd: &Path,
+) -> Result<Option<String>, CheckError> {
     let top = String::from_utf8_lossy(&git(root, &["rev-parse", "--show-toplevel"])?)
         .trim_end_matches('\n')
         .to_string();
@@ -550,7 +621,10 @@ fn reviewed_shell_violation(command: &str, root: &Path, cwd: &Path) -> Result<Op
         .cloned()
         .unwrap_or_default();
     let grant = grants.iter().find(|g| {
-        g["command"].as_str() == Some(command) && g["cwd"].as_str().is_some_and(|d| lexical_path(root, d) == cwd)
+        g["command"].as_str() == Some(command)
+            && g["cwd"]
+                .as_str()
+                .is_some_and(|d| lexical_path(root, d) == cwd)
     });
     let Some(grant) = grant else {
         crate::evidence::finding("shell-command-review", None);
@@ -562,7 +636,10 @@ fn reviewed_shell_violation(command: &str, root: &Path, cwd: &Path) -> Result<Op
     verify_grant_inputs(root, &base, &paths)
 }
 
-fn extract_shell_call<'a>(payload: &'a Value, harness: &str) -> Result<(&'a str, &'a serde_json::Map<String, Value>), CheckError> {
+fn extract_shell_call<'a>(
+    payload: &'a Value,
+    harness: &str,
+) -> Result<(&'a str, &'a serde_json::Map<String, Value>), CheckError> {
     if harness == "agy" {
         let call = payload["toolCall"]
             .as_object()
@@ -643,7 +720,12 @@ fn raw_shell_cwd<'a>(payload: &'a Value, harness: &str) -> Option<&'a str> {
         .get("cwd")
         .or_else(|| {
             (harness == "agy")
-                .then(|| payload.get("workspacePaths").and_then(Value::as_array).and_then(|a| a.first()))
+                .then(|| {
+                    payload
+                        .get("workspacePaths")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                })
                 .flatten()
         })
         .or_else(|| {
@@ -651,7 +733,8 @@ fn raw_shell_cwd<'a>(payload: &'a Value, harness: &str) -> Option<&'a str> {
                 .then(|| payload.get("tool_input").and_then(|v| v.get("workdir")))
                 .flatten()
         });
-    raw.and_then(Value::as_str).filter(|d| !d.is_empty() && !d.contains('\0'))
+    raw.and_then(Value::as_str)
+        .filter(|d| !d.is_empty() && !d.contains('\0'))
 }
 
 /// `shell_cwd`: the hook's working directory, which must be a real directory inside the root.
@@ -663,7 +746,9 @@ pub fn shell_cwd(payload: &Value, harness: &str, root: &Path) -> Result<PathBuf,
     // pathlib equality ignores `.` components and trailing slashes, not `..`.
     let cwd: PathBuf = Path::new(directory).components().collect();
     if !cwd.is_absolute() || resolve(&cwd) != cwd || !cwd.starts_with(root) || !cwd.is_dir() {
-        return Err(invalid("shell cwd must be a non-symlinked directory inside the root"));
+        return Err(invalid(
+            "shell cwd must be a non-symlinked directory inside the root",
+        ));
     }
     Ok(cwd)
 }
@@ -685,7 +770,9 @@ pub fn strip_heredocs(command: &str) -> String {
         }
         out.push(line);
         if let Some(caps) = HEREDOC.captures(line) {
-            delimiter = (1..=3).find_map(|g| caps.get(g)).map(|m| m.as_str().to_string());
+            delimiter = (1..=3)
+                .find_map(|g| caps.get(g))
+                .map(|m| m.as_str().to_string());
         }
     }
     out.join("\n")
@@ -724,7 +811,8 @@ fn join_name(directory: &str, source: &str) -> String {
     }
 }
 
-static PERL_INPLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-[a-zA-Z]*i\S*$").expect("static pattern"));
+static PERL_INPLACE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^-[a-zA-Z]*i\S*$").expect("static pattern"));
 
 /// `os.path.join(directory, path)`: an absolute `path` replaces `directory`.
 fn os_path_join(directory: &str, path: &str) -> String {
@@ -771,7 +859,10 @@ fn handle_cd_command(name: &str, args: &[String], moves: &mut Moves) {
 }
 
 fn sed_inplace_targets(args: &[String], targets: &mut Vec<(String, String)>) {
-    if !args.iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place")) {
+    if !args
+        .iter()
+        .any(|a| a.starts_with("-i") || a.starts_with("--in-place"))
+    {
         return;
     }
     let (mut files, mut scripted, mut skip) = (Vec::new(), false, false);
@@ -838,7 +929,12 @@ fn is_command_prefix(word: &str) -> bool {
     (word.contains('=') && !word.starts_with('-')) || COMMAND_PREFIXES.contains(&word)
 }
 
-fn command_targets(words: &mut Vec<String>, targets: &mut Vec<(String, String)>, base: &Path, moves: &mut Moves) {
+fn command_targets(
+    words: &mut Vec<String>,
+    targets: &mut Vec<(String, String)>,
+    base: &Path,
+    moves: &mut Moves,
+) {
     while words.first().is_some_and(|w| is_command_prefix(w)) {
         words.remove(0);
     }
@@ -853,7 +949,9 @@ fn command_targets(words: &mut Vec<String>, targets: &mut Vec<(String, String)>,
     }
     let plain: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     match name.as_str() {
-        "tee" => plain.iter().for_each(|a| targets.push((a.to_string(), "tee".into()))),
+        "tee" => plain
+            .iter()
+            .for_each(|a| targets.push((a.to_string(), "tee".into()))),
         "sed" => sed_inplace_targets(args, targets),
         "perl" => perl_inplace_targets(args, targets),
         "cp" | "mv" | "install" => copy_move_targets(&name, args, &plain, base, targets),
@@ -919,14 +1017,23 @@ pub fn shell_write_targets(command: &str, base: &Path) -> Option<Vec<(String, St
     }
     command_targets(&mut words, &mut targets, base, &mut moves);
     targets.retain(|(t, _)| {
-        !WRITE_SINKS.contains(&t.as_str()) && !t.starts_with("/dev/fd/") && !t.starts_with("/proc/self/fd/")
+        !WRITE_SINKS.contains(&t.as_str())
+            && !t.starts_with("/dev/fd/")
+            && !t.starts_with("/proc/self/fd/")
     });
     Some(targets)
 }
 
 fn git_ignored(root: &Path, relative: &str) -> bool {
     Command::new("git")
-        .args(["-C", &root.to_string_lossy(), "check-ignore", "-q", "--", relative])
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "check-ignore",
+            "-q",
+            "--",
+            relative,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -952,11 +1059,16 @@ fn check_write_target(
         return Ok(Some(message));
     }
     let ext = suffix(&path);
-    let data = TEXT_REDIRECT_SUFFIXES.contains(&ext.as_str()) || WRITE_DATA_EXTRA.contains(&ext.as_str());
+    let data =
+        TEXT_REDIRECT_SUFFIXES.contains(&ext.as_str()) || WRITE_DATA_EXTRA.contains(&ext.as_str());
     if data && !hidden(&relative) {
         return Ok(None);
     }
-    let shown = if relative.is_empty() { ".".to_string() } else { relative };
+    let shown = if relative.is_empty() {
+        ".".to_string()
+    } else {
+        relative
+    };
     if git_ignored(root, &shown) {
         return Ok(None);
     }
@@ -977,14 +1089,17 @@ pub fn shell_writes_violation(
     let Some(command) = command.as_str().filter(|c| !py::strip(c).is_empty()) else {
         return Ok(None);
     };
-    if let Some(hit) = crate::supplychain::check_install_command(command).into_iter().next() {
+    let root = resolve(root);
+    let config = crate::run::load(&root)?;
+    if let Some(hit) = crate::supplychain::check_install_policy(command, &config)
+        .into_iter()
+        .next()
+    {
         return Ok(Some(format!("loki: {hit}")));
     }
     let Some(targets) = shell_write_targets(command, base).filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
-    let root = resolve(root);
-    let config = crate::run::load(&root)?;
     for (target, how) in targets {
         if let Some(message) = check_write_target(&target, &how, &root, cwd, &config)? {
             return Ok(Some(message));
@@ -994,7 +1109,11 @@ pub fn shell_writes_violation(
 }
 
 /// `loki --root ROOT shell-writes` on a parsed envelope `{command, cwd?}`, from the engine's working directory `base`.
-pub fn shell_writes(root: &Path, payload: &Value, base: &Path) -> Result<Option<String>, CheckError> {
+pub fn shell_writes(
+    root: &Path,
+    payload: &Value,
+    base: &Path,
+) -> Result<Option<String>, CheckError> {
     if !payload.is_object() {
         return Err(invalid("invalid shell envelope"));
     }
@@ -1003,7 +1122,12 @@ pub fn shell_writes(root: &Path, payload: &Value, base: &Path) -> Result<Option<
         Some(Value::String(cwd)) if !cwd.is_empty() => resolve(Path::new(cwd)),
         _ => root.clone(),
     };
-    shell_writes_violation(payload.get("command").unwrap_or(&Value::Null), &root, &cwd, base)
+    shell_writes_violation(
+        payload.get("command").unwrap_or(&Value::Null),
+        &root,
+        &cwd,
+        base,
+    )
 }
 
 /// Why a check result refuses: the refusal itself, or (as loki.py reports them) a `ValueError` or `OSError` as
@@ -1011,8 +1135,12 @@ pub fn shell_writes(root: &Path, payload: &Value, base: &Path) -> Result<Option<
 fn refusal(result: Result<Option<String>, CheckError>) -> Option<String> {
     match result {
         Ok(reason) => reason,
-        Err(error @ CheckError::Value(_)) => Some(format!("loki: invalid shell input: {}", error.message())),
-        Err(error) if error.is_os() => Some(format!("loki: invalid shell input: {}", error.message())),
+        Err(error @ CheckError::Value(_)) => {
+            Some(format!("loki: invalid shell input: {}", error.message()))
+        }
+        Err(error) if error.is_os() => {
+            Some(format!("loki: invalid shell input: {}", error.message()))
+        }
         Err(error) => Some(format!("loki: {}", error.describe())),
     }
 }
@@ -1034,14 +1162,23 @@ pub fn command_refusal(root: &Path, command: &str, cwd: &Path) -> Option<String>
     } else {
         resolve(cwd)
     };
-    refusal(shell_writes_violation(&Value::from(command), &root, &cwd, &root))
+    refusal(shell_writes_violation(
+        &Value::from(command),
+        &root,
+        &cwd,
+        &root,
+    ))
 }
 
 /// `event_path`: `~/.local/state/loki/<sha256(root)>/events.jsonl`.
 pub fn event_path(root: &Path) -> PathBuf {
     let identity = crate::compat::sha256_hex(resolve(root).as_os_str().as_encoded_bytes());
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join(".local/state/loki").join(identity).join("events.jsonl")
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join(".local/state/loki")
+        .join(identity)
+        .join("events.jsonl")
 }
 
 fn sort_keys(value: Value) -> Value {
@@ -1049,7 +1186,12 @@ fn sort_keys(value: Value) -> Value {
         Value::Object(map) => {
             let mut entries: Vec<(String, Value)> = map.into_iter().collect();
             entries.sort_by(|a, b| crate::compat::utf16_cmp(&a.0, &b.0));
-            Value::Object(entries.into_iter().map(|(k, v)| (k, sort_keys(v))).collect())
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, sort_keys(v)))
+                    .collect(),
+            )
         }
         Value::Array(items) => Value::Array(items.into_iter().map(sort_keys).collect()),
         other => other,
@@ -1097,9 +1239,18 @@ mod tests {
             shlex_punctuated(r#"echo "x\y\$" 2>&1 # c"#, true).unwrap(),
             words(&["echo", r"x\y\$", "2", ">&", "1"])
         );
-        assert_eq!(shlex_punctuated("a#b c", false).unwrap(), words(&["a#b", "c"]));
-        assert_eq!(shlex_punctuated("x '' y", true).unwrap(), words(&["x", "", "y"]));
-        assert_eq!(shlex_punctuated("echo 'a", true).unwrap_err(), "No closing quotation");
+        assert_eq!(
+            shlex_punctuated("a#b c", false).unwrap(),
+            words(&["a#b", "c"])
+        );
+        assert_eq!(
+            shlex_punctuated("x '' y", true).unwrap(),
+            words(&["x", "", "y"])
+        );
+        assert_eq!(
+            shlex_punctuated("echo 'a", true).unwrap_err(),
+            "No closing quotation"
+        );
     }
 
     #[test]
@@ -1134,7 +1285,10 @@ mod tests {
             ("log.txt", "tee"),
         ];
         assert_eq!(found, expected.map(|(t, h)| (t.to_string(), h.to_string())));
-        assert_eq!(shell_write_targets("echo 'x > a.py", Path::new("/nonexistent")), None);
+        assert_eq!(
+            shell_write_targets("echo 'x > a.py", Path::new("/nonexistent")),
+            None
+        );
     }
 
     /// loki.py test_targets_follow_cd: targets follow a literal `cd`/`pushd`; a `( … )` subshell restores the
@@ -1143,7 +1297,10 @@ mod tests {
     fn loki_shell_write_targets_follow_cd() {
         let cases: [(&str, &[(&str, &str)]); 11] = [
             ("cd src && echo x > a.py", &[("src/a.py", "redirect")]),
-            ("cd /srv/x; printf a > Cargo.toml", &[("/srv/x/Cargo.toml", "redirect")]),
+            (
+                "cd /srv/x; printf a > Cargo.toml",
+                &[("/srv/x/Cargo.toml", "redirect")],
+            ),
             (
                 "(cd /srv && echo 1 > a.rs); echo 2 > b.py",
                 &[("/srv/a.rs", "redirect"), ("b.py", "redirect")],
@@ -1154,12 +1311,17 @@ mod tests {
             ("cd $DIR && echo x > a.py", &[("$DIR/a.py", "redirect")]),
             ("cd; echo x > a.py", &[("$CD/a.py", "redirect")]),
             ("cd - && echo x > a.py", &[("$CD/a.py", "redirect")]),
-            ("pushd a && popd && echo x > b.py", &[("$CD/b.py", "redirect")]),
+            (
+                "pushd a && popd && echo x > b.py",
+                &[("$CD/b.py", "redirect")],
+            ),
             ("cd a && cd /b && cd c; tee t.py", &[("/b/c/t.py", "tee")]),
         ];
         for (command, expected) in cases {
-            let expected: Vec<(String, String)> =
-                expected.iter().map(|(t, h)| (t.to_string(), h.to_string())).collect();
+            let expected: Vec<(String, String)> = expected
+                .iter()
+                .map(|(t, h)| (t.to_string(), h.to_string()))
+                .collect();
             assert_eq!(
                 shell_write_targets(command, Path::new("/nonexistent")).unwrap(),
                 expected,
@@ -1172,7 +1334,9 @@ mod tests {
     fn loki_shell_destructive_git_cases() {
         assert!(destructive_git(&words(&["git", "clean", "-xdf"])));
         assert!(!destructive_git(&words(&["git", "clean", "--dry-run"])));
-        assert!(destructive_git(&words(&["git", "branch", "--force", "--delete", "x"])));
+        assert!(destructive_git(&words(&[
+            "git", "branch", "--force", "--delete", "x"
+        ])));
         assert!(!destructive_git(&words(&["git", "branch", "--force", "x"])));
         assert!(destructive_git(&words(&["git", "update-ref", "-d", "x"])));
     }

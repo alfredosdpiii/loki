@@ -137,7 +137,9 @@ enum Kind {
     Choice(&'static [&'static str]),
 }
 
-const HARNESS_CHOICES: &[&str] = &["agy", "claude", "codex", "factory"];
+const HARNESS_CHOICES: &[&str] = &[
+    "agy", "claude", "codex", "cursor", "factory", "opencode", "windsurf",
+];
 const FORMAT_CHOICES: &[&str] = &["text", "json"];
 const PREVIEW_CHOICES: &[&str] = &["pi", "omp", "ultron"];
 const LEVEL_CHOICES: &[&str] = &["on", "all"];
@@ -166,6 +168,7 @@ const OPTION_SPECS: &[(&str, &[(&str, Kind)])] = &[
             ("--base", Kind::Value),
             ("--ruff-new", Kind::Flag),
             ("--python", Kind::Value),
+            ("--format", Kind::Choice(&["text", "sarif"])),
         ],
     ),
     (
@@ -959,13 +962,15 @@ fn audit(args: &Args) -> ExitCode {
         return run_ruff_new(args, &root);
     }
     let strict = args.has("--strict") || loki::strict();
-    match loki::scan::scan(
+    let format = args.get("--format").unwrap_or("text");
+    match loki::scan::scan_with_format(
         &root,
         &config,
         args.has("--online"),
         strict,
         args.get("--base"),
         args.get("--python"),
+        format,
     ) {
         Ok(code) => exit(code),
         Err(error) => report_audit_error(error),

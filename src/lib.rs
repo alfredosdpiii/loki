@@ -10,6 +10,7 @@
 pub mod agy;
 pub mod analyzers;
 pub mod apply;
+pub mod arch;
 pub mod auto_setup;
 pub mod autofix;
 pub mod child;
@@ -50,6 +51,7 @@ pub mod shape;
 pub mod shell;
 pub mod slop;
 pub mod supplychain;
+pub mod symbols;
 pub mod telemetry;
 pub mod testgate;
 pub mod text;
@@ -764,10 +766,21 @@ fn preview_hygiene(
     violations: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) {
+    let mut symbol_notes = Vec::new();
+    for (name, before, after) in changes {
+        for finding in arch::check_architecture(config, name, before, after) {
+            violations.push(format!("{name}:{}: {}: {}", finding.line, finding.rule, finding.message));
+        }
+        for finding in symbols::check_duplicate_symbols(root, name, before, after) {
+            symbol_notes.push(format!("{name}:{}: {}: {}", finding.line, finding.rule, finding.message));
+        }
+    }
+
     let level = hygiene::level(std::env::var(hygiene::HYGIENE_ENV).ok().as_deref(), config);
-    let (gaps, notes): (Vec<String>, Vec<String>) = hygiene::previewed(changes, level, deadline)
+    let (gaps, mut notes): (Vec<String>, Vec<String>) = hygiene::previewed(changes, level, deadline)
         .into_iter()
         .partition(|note| note.starts_with(run::NOT_CHECKED));
+    notes.extend(symbol_notes);
     let (fresh, repeated) = hygiene::first_refusals(root, notes, deadline);
     if !fresh.is_empty() {
         violations.extend(fresh);

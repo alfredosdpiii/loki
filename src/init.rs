@@ -21,6 +21,9 @@ macro_rules! asset {
 const AGY_HOOKS: &[u8] = include_bytes!("../templates/agy-hooks.json");
 const CLAUDE_SETTINGS: &[u8] = include_bytes!("../templates/claude-settings.fragment.json");
 const CODEX_HOOKS: &[u8] = include_bytes!("../templates/codex-hooks.json");
+const CURSOR_HOOKS: &[u8] = include_bytes!("../templates/cursor-hooks.json");
+const WINDSURF_HOOKS: &[u8] = include_bytes!("../templates/windsurf-hooks.json");
+const OPENCODE_HOOKS: &[u8] = include_bytes!("../templates/opencode-hooks.json");
 const FACTORY_HOOKS: &[u8] = include_bytes!("../templates/factory-hooks.json");
 const OXLINTRC: &[u8] = include_bytes!("../templates/.oxlintrc.json");
 const CREDO: &[u8] = include_bytes!("../templates/.credo.exs");
@@ -472,6 +475,9 @@ fn install_agent_hooks(target: &Path) -> Result<(), InitError> {
     for (destination, fragment) in [
         (".claude/settings.json", CLAUDE_SETTINGS),
         (".codex/hooks.json", CODEX_HOOKS),
+        (".cursor/hooks.json", CURSOR_HOOKS),
+        (".windsurf/hooks.json", WINDSURF_HOOKS),
+        (".opencode/hooks.json", OPENCODE_HOOKS),
     ] {
         let destination = target.join(destination);
         let existing = read_json_object(&destination)?;
@@ -617,7 +623,7 @@ fn shell_guard_groups<'a>(
     harness: &str,
 ) -> Result<&'a mut Map<String, Value>, InitError> {
     let key = match harness {
-        "claude" | "codex" => "hooks",
+        "claude" | "codex" | "cursor" | "windsurf" | "opencode" => "hooks",
         "agy" => "loki",
         _ => return Ok(document),
     };
@@ -661,6 +667,9 @@ fn install_harness_shell_guard(
         "factory" => "Execute",
         "agy" => "run_command",
         "codex" => "Bash|exec_command|shell",
+        "cursor" => "Bash|Shell|run_terminal_cmd",
+        "windsurf" => "Bash|run_command",
+        "opencode" => "Bash|bash",
         _ => "Bash",
     };
     entries.push(json!({
@@ -687,6 +696,9 @@ pub fn install_shell_guard(root: &Path) -> Result<(), InitError> {
         (".agents/hooks.json", "agy"),
         (".claude/settings.json", "claude"),
         (".codex/hooks.json", "codex"),
+        (".cursor/hooks.json", "cursor"),
+        (".windsurf/hooks.json", "windsurf"),
+        (".opencode/hooks.json", "opencode"),
         (".factory/hooks.json", "factory"),
     ] {
         install_harness_shell_guard(root, relative, harness)?;
@@ -846,6 +858,9 @@ pub fn install_managed(root: &Path, destination: &Path) -> Result<(), InitError>
         (".agents/hooks.json", "agy"),
         (".claude/settings.json", "claude"),
         (".codex/hooks.json", "codex"),
+        (".cursor/hooks.json", "cursor"),
+        (".windsurf/hooks.json", "windsurf"),
+        (".opencode/hooks.json", "opencode"),
         (".factory/hooks.json", "factory"),
     ] {
         rewrite_harness_hooks(root, relative, harness, &engine_text, &root_text)?;

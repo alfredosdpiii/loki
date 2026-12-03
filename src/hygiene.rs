@@ -1016,6 +1016,14 @@ fn extra_diff_notes(
         for f in crate::datamodel::check_untyped_record_fields(name, before, after) {
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
+        for f in crate::symbols::check_duplicate_symbols(root, name, before, after) {
+            out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+        if let Ok(cfg) = crate::config::load_config(root) {
+            for f in crate::arch::check_architecture(&cfg, name, before, after) {
+                out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+            }
+        }
         out.extend(crate::shape::check_shape_anomalies(name, before, after));
         if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {
             out.push(frag);

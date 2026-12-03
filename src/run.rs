@@ -180,7 +180,7 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 9] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 12] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -190,7 +190,14 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 9] = [
     ": loki/unwired-function:",
     ": loki/trivial-wrapper:",
     ": loki/micro-helper-sprawl:",
+    ": loki/duplicate-symbol:",
+    ": loki/arch-boundary:",
+    ": loki/banned-package:",
 ];
+
+fn always_blocks_note(note: &str) -> bool {
+    note.contains(": loki/arch-boundary:") || note.contains(": loki/banned-package:")
+}
 
 fn hygiene_rule_blocks(note: &str) -> bool {
     SLOP_BLOCK_HYGIENE_RULES
@@ -205,7 +212,9 @@ fn partition_hygiene_notes(
     warnings: &mut Vec<String>,
 ) {
     for note in notes {
-        if block_slop && (shape_anomaly_blocks(&note) || hygiene_rule_blocks(&note)) {
+        if always_blocks_note(&note)
+            || (block_slop && (shape_anomaly_blocks(&note) || hygiene_rule_blocks(&note)))
+        {
             messages.push(note);
         } else {
             warnings.push(note);

@@ -73,11 +73,18 @@ fn wrap_mutation_command(mut bounded: Vec<String>) -> Result<Vec<String>, String
         }
         bounded.extend(["--max-children".to_string(), "2".into()]);
     }
-    Ok(["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=8G"]
-        .iter()
-        .map(|s| s.to_string())
-        .chain(bounded)
-        .collect())
+    Ok([
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        "MemoryMax=8G",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain(bounded)
+    .collect())
 }
 
 fn run_guardrail_command(
@@ -100,10 +107,20 @@ fn run_guardrail_command(
             Err(message) => return vec![message],
         };
     }
-    run_command(&expanded, root, &format!("{group}: {}", command[0]), Deadline::none())
+    run_command(
+        &expanded,
+        root,
+        &format!("{group}: {}", command[0]),
+        Deadline::none(),
+    )
 }
 
-fn command_guardrail_violations(root: &Path, config: &Config, base: Option<&str>, paths: &[String]) -> Vec<String> {
+fn command_guardrail_violations(
+    root: &Path,
+    config: &Config,
+    base: Option<&str>,
+    paths: &[String],
+) -> Vec<String> {
     let mut violations = Vec::new();
     for group in COMMAND_GROUPS {
         for command in configured_commands(config, group) {
@@ -134,7 +151,9 @@ fn repository_violations(
             .iter()
             .any(|c| hook::MANIFESTS.contains(&c.path.as_str()) && c.before != c.after)
     {
-        println!("NOT CHECKED lock synchronization: configure a frozen-lock command in commands.contract");
+        println!(
+            "NOT CHECKED lock synchronization: configure a frozen-lock command in commands.contract"
+        );
     }
     if violations.is_empty() {
         violations.extend(command_guardrail_violations(root, config, base, &paths));
@@ -155,7 +174,10 @@ fn iter_source_files(root: &Path) -> Vec<PathBuf> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
                 if !crate::slop::SKIP_DIRECTORIES.contains(&name.as_str()) {
-                    directories.push((path.clone(), entry.file_type().is_ok_and(|t| t.is_symlink())));
+                    directories.push((
+                        path.clone(),
+                        entry.file_type().is_ok_and(|t| t.is_symlink()),
+                    ));
                 }
                 continue;
             }
@@ -196,11 +218,18 @@ fn mix_project(path: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 fn relative_files(files: &[PathBuf], root: &Path) -> Vec<String> {
-    files.iter().map(|f| hook::relative_display(f, root)).collect()
+    files
+        .iter()
+        .map(|f| hook::relative_display(f, root))
+        .collect()
 }
 
 /// `scan_command`: the missing tool, or the project-wide commands to run.
-fn scan_command(language: &str, files: &[PathBuf], root: &Path) -> (Option<&'static str>, Vec<Vec<String>>) {
+fn scan_command(
+    language: &str,
+    files: &[PathBuf],
+    root: &Path,
+) -> (Option<&'static str>, Vec<Vec<String>>) {
     let words = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
     match language {
         "python" => {
@@ -216,7 +245,11 @@ fn scan_command(language: &str, files: &[PathBuf], root: &Path) -> (Option<&'sta
             None => (Some("oxlint"), vec![]),
             Some(oxlint) => (
                 None,
-                vec![std::iter::once(oxlint).chain(relative_files(files, root)).collect()],
+                vec![
+                    std::iter::once(oxlint)
+                        .chain(relative_files(files, root))
+                        .collect(),
+                ],
             ),
         },
         "go" => {
@@ -260,7 +293,8 @@ fn check_repository_changes(
 ) -> Result<Option<Vec<String>>, CheckError> {
     let (resolved, changes) = git::git_changes(root, base, Deadline::none())?;
     let policy = git::base_policy(root, resolved.as_deref(), Deadline::none())?;
-    let protected = git::protected_change_violations(&changes, &policy.clone().unwrap_or_default())?;
+    let protected =
+        git::protected_change_violations(&changes, &policy.clone().unwrap_or_default())?;
     if !protected.is_empty() {
         return Ok(Some(protected));
     }
@@ -271,8 +305,18 @@ fn check_repository_changes(
     Ok((!findings.is_empty()).then_some(findings))
 }
 
-fn scan_repository(root: &Path, config: &mut Config, strict: bool, base: Option<&str>) -> Result<bool, CheckError> {
-    match git_output(root, &["rev-parse", "--show-toplevel"], Deadline::none(), None) {
+fn scan_repository(
+    root: &Path,
+    config: &mut Config,
+    strict: bool,
+    base: Option<&str>,
+) -> Result<bool, CheckError> {
+    match git_output(
+        root,
+        &["rev-parse", "--show-toplevel"],
+        Deadline::none(),
+        None,
+    ) {
         Err(CheckError::Value(error)) => {
             if strict || base.is_some() {
                 println!("{error}");
@@ -315,7 +359,10 @@ fn group_source_files(root: &Path, config: &Config) -> Vec<(&'static str, Vec<Pa
     grouped
 }
 
-fn violations_entry<'a>(violations: &'a mut Vec<(String, Vec<String>)>, language: &str) -> &'a mut Vec<String> {
+fn violations_entry<'a>(
+    violations: &'a mut Vec<(String, Vec<String>)>,
+    language: &str,
+) -> &'a mut Vec<String> {
     let index = match violations.iter().position(|(l, _)| l == language) {
         Some(index) => index,
         None => {
@@ -339,7 +386,10 @@ fn scan_elixir_project(
         .unwrap_or_default();
     let prefix = if relative.is_empty() { "." } else { &relative };
     for crate::elixir::Check {
-        tool, status, output, ..
+        tool,
+        status,
+        output,
+        ..
     } in report
     {
         let label = format!("{prefix}:{tool}");
@@ -428,7 +478,13 @@ fn scan_language(
         violations_entry(violations, language).extend(found);
     }
     if language == "python" {
-        scan_python_ast(root, files, python, strict, violations_entry(violations, language))?;
+        scan_python_ast(
+            root,
+            files,
+            python,
+            strict,
+            violations_entry(violations, language),
+        )?;
     }
     Ok(())
 }
@@ -457,7 +513,8 @@ fn scan_typescript_and_online(
 ) -> Result<(), CheckError> {
     if has_typescript {
         let mut notices = Vec::new();
-        let found = crate::typescript::typescript_findings(root, config, Deadline::none(), &mut notices)?;
+        let found =
+            crate::typescript::typescript_findings(root, config, Deadline::none(), &mut notices)?;
         for notice in notices {
             eprintln!("{notice}");
         }
@@ -473,13 +530,75 @@ fn scan_typescript_and_online(
 }
 
 /// `loki scan`: exit status 1 on any finding.
-pub fn scan(
+fn parse_sarif_result(tool: &str, item: &str) -> serde_json::Value {
+    let parts: Vec<&str> = item.splitn(4, ':').collect();
+    let (file, line, rule_id, message) = if parts.len() >= 3
+        && let Ok(line_num) = parts[1].trim().parse::<usize>()
+    {
+        let rest = parts[2..].join(":");
+        let rule = crate::telemetry::extract_rule_id(&rest)
+            .unwrap_or(tool)
+            .to_string();
+        (parts[0].trim().to_string(), line_num.max(1), rule, rest.trim().to_string())
+    } else {
+        (
+            String::new(),
+            1,
+            crate::telemetry::extract_rule_id(item)
+                .unwrap_or(tool)
+                .to_string(),
+            item.to_string(),
+        )
+    };
+    let mut result = serde_json::json!({
+        "ruleId": rule_id,
+        "level": "error",
+        "message": { "text": message },
+    });
+    if !file.is_empty() {
+        result["locations"] = serde_json::json!([{
+            "physicalLocation": {
+                "artifactLocation": { "uri": file },
+                "region": { "startLine": line },
+            }
+        }]);
+    }
+    result
+}
+
+/// Formats scan violations as SARIF 2.1.0 JSON for GitHub Code Scanning and CI PR annotations.
+pub fn format_sarif(violations: &[(String, Vec<String>)]) -> String {
+    let mut results = Vec::new();
+    for (tool, items) in violations {
+        for item in items {
+            results.push(parse_sarif_result(tool, item));
+        }
+    }
+    let doc = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "Loki",
+                    "version": crate::VERSION,
+                    "informationUri": "https://lokiguardrails.com",
+                }
+            },
+            "results": results,
+        }]
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_default()
+}
+
+pub fn scan_with_format(
     root: &Path,
     config: &Config,
     online: bool,
     strict: bool,
     base: Option<&str>,
     python: Option<&str>,
+    format: &str,
 ) -> Result<i32, CheckError> {
     let mut config = config.clone();
     if scan_repository(root, &mut config, strict, base)? {
@@ -507,7 +626,22 @@ pub fn scan(
         online,
         &mut violations,
     )?;
+    if format == "sarif" {
+        println!("{}", format_sarif(&violations));
+        return Ok(i32::from(!violations.is_empty()));
+    }
     Ok(report_scan_violations(&violations))
+}
+
+pub fn scan(
+    root: &Path,
+    config: &Config,
+    online: bool,
+    strict: bool,
+    base: Option<&str>,
+    python: Option<&str>,
+) -> Result<i32, CheckError> {
+    scan_with_format(root, config, online, strict, base, python, "text")
 }
 
 pub(crate) const TEMPLATE: &[u8] = include_bytes!("../templates/loki.json");
@@ -535,7 +669,9 @@ pub fn init_error_line(error: &CheckError) -> String {
 pub fn install_minimal_files(target: &str, force: bool) -> Result<(), CheckError> {
     let os = |e: std::io::Error, name: &Path| CheckError::os(&e, name.to_str());
     let expanded = match (target.strip_prefix('~'), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{home}{rest}")
+        }
         _ => target.to_string(),
     };
     let target = crate::resolve(Path::new(&expanded));

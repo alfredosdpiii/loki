@@ -10,15 +10,15 @@ fn opt_re(pattern: &str) -> Option<Regex> {
     Regex::new(pattern).ok()
 }
 
-static SQL_DESTRUCTIVE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    opt_re(r"(?im)^\s*(?:DROP\s+(?:TABLE|COLUMN|DATABASE)|TRUNCATE\s+TABLE)\b")
-});
+static SQL_DESTRUCTIVE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| opt_re(r"(?im)^\s*(?:DROP\s+(?:TABLE|COLUMN|DATABASE)|TRUNCATE\s+TABLE)\b"));
 static SQL_CREATE_INDEX: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"(?im)^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\b"));
 static SQL_UNBOUNDED_MUT: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"(?im)^\s*(?:DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b[^;]*;"));
-static SQL_NOT_NULL: LazyLock<Option<Regex>> =
-    LazyLock::new(|| opt_re(r"(?im)^\s*ALTER\s+TABLE\b[^;]*\bADD\s+(?:COLUMN\s+)?\w+[^;]*\bNOT\s+NULL\b[^;]*;"));
+static SQL_NOT_NULL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    opt_re(r"(?im)^\s*ALTER\s+TABLE\b[^;]*\bADD\s+(?:COLUMN\s+)?\w+[^;]*\bNOT\s+NULL\b[^;]*;")
+});
 static SQL_SELECT_STAR: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"(?i)\bSELECT\s+\*\s+FROM\b"));
 
@@ -28,6 +28,12 @@ static DOCKER_LATEST: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"(?im)^\s*FROM\s+\S+:latest(?:\s|$)"));
 static DOCKER_CURL_PIPE: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"(?i)\b(?:curl|wget)\b[^|\n]*\|\s*(?:ba)?sh\b"));
+static GH_UNPINNED_ACTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    opt_re(r"(?im)^\s*-?\s*uses:\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@(?:main|master|latest)\b")
+});
+static PY_HTTP_CALL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    opt_re(r"\b(?:requests|httpx)\.(?:get|post|put|delete|patch|head|request)\s*\(|\burllib\.request\.urlopen\s*\(")
+});
 
 static REACT_DIRECT_USE_EFFECT: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"\b(?:React\.)?useEffect\s*\("));
@@ -37,13 +43,14 @@ static REACT_EFFECT_SET: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static REACT_INDEX_KEY: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"\bkey=\{\s*(?:i|idx|index)\s*\}"));
 static REACT_UNCLEANED_EFFECT: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    opt_re(r"\buseEffect\s*\(\s*\(\s*\)\s*=>\s*\{[^}]*(?:addEventListener|setInterval|\.subscribe)\s*\([^}]*\}\s*,")
+    opt_re(
+        r"\buseEffect\s*\(\s*\(\s*\)\s*=>\s*\{[^}]*(?:addEventListener|setInterval|\.subscribe)\s*\([^}]*\}\s*,",
+    )
 });
 
 static KT_GLOBAL_SCOPE: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"\bGlobalScope\s*\.\s*(?:launch|async)\b"));
-static KT_FORCE_UNWRAP: LazyLock<Option<Regex>> =
-    LazyLock::new(|| opt_re(r"[a-zA-Z0-9_\)\]]!!"));
+static KT_FORCE_UNWRAP: LazyLock<Option<Regex>> = LazyLock::new(|| opt_re(r"[a-zA-Z0-9_\)\]]!!"));
 static SWIFT_MAIN_SYNC: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"\bDispatchQueue\s*\.\s*main\s*\.\s*sync\b"));
 static SWIFT_SILENT_TRY: LazyLock<Option<Regex>> =
@@ -62,7 +69,13 @@ fn has_safety_comment_before(text: &Text, byte_start: usize) -> bool {
         .any(|line| line.to_ascii_uppercase().contains("SAFETY:"))
 }
 
-fn push_matches(re: Option<&Regex>, text: &Text, rule: &'static str, msg: &str, out: &mut Vec<Finding>) {
+fn push_matches(
+    re: Option<&Regex>,
+    text: &Text,
+    rule: &'static str,
+    msg: &str,
+    out: &mut Vec<Finding>,
+) {
     let Some(re) = re else { return };
     for m in re.find_iter(&text.s) {
         out.push((rule, msg.into(), text.index(m.start())));
@@ -153,7 +166,9 @@ fn shell_and_docker_rules(relative: &str, text: &Text, out: &mut Vec<Finding>) {
             out,
         );
         let upper = text.s.to_ascii_uppercase();
-        if (upper.contains("\nCMD ") || upper.contains("\nENTRYPOINT ")) && !upper.contains("\nUSER ") {
+        if (upper.contains("\nCMD ") || upper.contains("\nENTRYPOINT "))
+            && !upper.contains("\nUSER ")
+        {
             out.push((
                 "loki/docker-root-user",
                 "Dockerfile runs CMD/ENTRYPOINT as root with no USER instruction; switch to a non-root USER".into(),
@@ -179,7 +194,8 @@ fn shell_and_docker_rules(relative: &str, text: &Text, out: &mut Vec<Finding>) {
 }
 
 fn react_rules(relative: &str, text: &Text, out: &mut Vec<Finding>) {
-    let is_mount_helper = relative.contains("useMountEffect") || text.s.contains("function useMountEffect");
+    let is_mount_helper =
+        relative.contains("useMountEffect") || text.s.contains("function useMountEffect");
     if !is_mount_helper {
         push_matches(
             REACT_DIRECT_USE_EFFECT.as_ref(),
@@ -347,12 +363,10 @@ fn go_context_leak(text: &Text, out: &mut Vec<Finding>) {
     for (i, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim();
         if !trimmed.starts_with("//") && CTX_FNS.iter().any(|c| trimmed.contains(c)) {
-            let has_cancel = lines[i + 1..(i + 11).min(lines.len())]
-                .iter()
-                .any(|l| {
-                    let lt = l.trim();
-                    lt.starts_with("defer ") || lt.contains("cancel()")
-                });
+            let has_cancel = lines[i + 1..(i + 11).min(lines.len())].iter().any(|l| {
+                let lt = l.trim();
+                lt.starts_with("defer ") || lt.contains("cancel()")
+            });
             if !has_cancel {
                 out.push((
                     "loki/go-context-leak",
@@ -363,6 +377,126 @@ fn go_context_leak(text: &Text, out: &mut Vec<Finding>) {
         }
         byte_off += raw.len();
     }
+}
+
+fn py_http_missing_timeout(text: &Text, out: &mut Vec<Finding>) {
+    let Some(re) = PY_HTTP_CALL.as_ref() else {
+        return;
+    };
+    let lines: Vec<&str> = text.s.split_inclusive('\n').collect();
+    let mut byte_off = 0usize;
+    for (i, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('#') && re.is_match(trimmed) {
+            let window = lines[i..(i + 5).min(lines.len())].concat();
+            if !window.contains("timeout=") && !window.contains("timeout =") {
+                out.push((
+                    "loki/http-missing-timeout",
+                    "HTTP request without explicit timeout can hang workers indefinitely; pass `timeout=10.0`".into(),
+                    text.index(byte_off),
+                ));
+            }
+        }
+        byte_off += raw.len();
+    }
+}
+
+fn unbounded_read_rules(suffix: Option<&str>, text: &Text, out: &mut Vec<Finding>) {
+    let lines: Vec<&str> = text.s.split_inclusive('\n').collect();
+    let mut byte_off = 0usize;
+    for (i, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if suffix == Some(".go")
+            && !trimmed.starts_with("//")
+            && trimmed.contains("io.ReadAll(")
+            && !lines[i.saturating_sub(2)..=i]
+                .concat()
+                .contains("LimitReader")
+        {
+            out.push((
+                "loki/unbounded-read",
+                "unbounded `io.ReadAll` can OOM on large payloads; wrap reader in `io.LimitReader(r, maxBytes)`".into(),
+                text.index(byte_off),
+            ));
+        }
+        if suffix == Some(".py")
+            && !trimmed.starts_with('#')
+            && trimmed.contains(".fetchall()")
+            && !lines[i.saturating_sub(5)..=i]
+                .concat()
+                .to_ascii_uppercase()
+                .contains("LIMIT")
+        {
+            out.push((
+                "loki/unbounded-read",
+                "unbounded `.fetchall()` loads the full result set into memory; add `LIMIT` or use `.fetchmany(batch_size)`".into(),
+                text.index(byte_off),
+            ));
+        }
+        byte_off += raw.len();
+    }
+}
+
+fn is_loop_header(trimmed: &str, suffix: Option<&str>) -> bool {
+    match suffix {
+        Some(".py") => trimmed.starts_with("for ") || trimmed.starts_with("while "),
+        Some(".ts" | ".tsx" | ".js" | ".jsx") => {
+            trimmed.starts_with("for ")
+                || trimmed.starts_with("for(")
+                || trimmed.starts_with("while ")
+        }
+        Some(".ex") => trimmed.contains("Enum.each(") || trimmed.contains("Enum.map("),
+        _ => false,
+    }
+}
+
+fn n_plus_one_query_rules(suffix: Option<&str>, text: &Text, out: &mut Vec<Finding>) {
+    const DB_CALLS: [&str; 7] = [
+        ".execute(",
+        ".findUnique(",
+        ".findFirst(",
+        ".find_one(",
+        "Repo.get(",
+        "Repo.one(",
+        ".objects.get(",
+    ];
+    let mut loop_indent: Option<usize> = None;
+    let mut byte_off = 0usize;
+
+    for raw in text.s.split_inclusive('\n') {
+        let trimmed = raw.trim();
+        let indent = raw.len() - raw.trim_start().len();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+            if is_loop_header(trimmed, suffix) {
+                loop_indent = Some(indent);
+            } else if loop_indent.is_some_and(|li| indent <= li) {
+                loop_indent = None;
+            } else if loop_indent.is_some() && DB_CALLS.iter().any(|call| trimmed.contains(call)) {
+                out.push((
+                    "loki/n-plus-one-query",
+                    "DB/ORM query inside a loop causes N+1 latency; batch with `WHERE id IN (...)` or preload outside the loop".into(),
+                    text.index(byte_off),
+                ));
+            }
+        }
+        byte_off += raw.len();
+    }
+}
+
+fn production_incident_rules(
+    relative: &str,
+    suffix: Option<&str>,
+    text: &Text,
+    out: &mut Vec<Finding>,
+) {
+    if crate::jsrules::TEST_PATH.is_match(relative) {
+        return;
+    }
+    if suffix == Some(".py") {
+        py_http_missing_timeout(text, out);
+    }
+    unbounded_read_rules(suffix, text, out);
+    n_plus_one_query_rules(suffix, text, out);
 }
 
 fn async_concurrency_rules(suffix: Option<&str>, text: &Text, out: &mut Vec<Finding>) {
@@ -381,8 +515,19 @@ pub fn extra_language_rules(relative: &str, text: &Text) -> Vec<Finding> {
     let base = relative.rsplit('/').next().unwrap_or(relative);
     if suffix.as_deref() == Some(".sql") {
         sql_rules(text, &mut out);
+    } else if relative.starts_with(".github/workflows/")
+        && matches!(suffix.as_deref(), Some(".yml" | ".yaml"))
+    {
+        push_matches(
+            GH_UNPINNED_ACTION.as_ref(),
+            text,
+            "loki/unpinned-github-action",
+            "GitHub Action pinned to moving branch (`@main`/`@master`); pin to a full commit SHA or immutable tag",
+            &mut out,
+        );
     } else if matches!(suffix.as_deref(), Some(".tsx" | ".jsx")) {
         react_rules(relative, text, &mut out);
+        production_incident_rules(relative, suffix.as_deref(), text, &mut out);
     } else if matches!(suffix.as_deref(), Some(".sh" | ".bash"))
         || base.starts_with("Dockerfile")
         || base.ends_with(".dockerfile")
@@ -391,6 +536,7 @@ pub fn extra_language_rules(relative: &str, text: &Text) -> Vec<Finding> {
     } else {
         mobile_and_cpp_rules(relative, suffix.as_deref(), text, &mut out);
         async_concurrency_rules(suffix.as_deref(), text, &mut out);
+        production_incident_rules(relative, suffix.as_deref(), text, &mut out);
     }
     out
 }
@@ -401,39 +547,88 @@ mod tests {
 
     #[test]
     fn catches_sql_react_docker_shell_and_mobile_slop() {
-        let sql = Text::new("DROP TABLE users;\nCREATE INDEX idx_u ON users(email);\nDELETE FROM sessions;\nSELECT * FROM orders;\n");
-        let sql_rules: Vec<&str> = extra_language_rules("migrations/001.sql", &sql).into_iter().map(|f| f.0).collect();
+        let sql = Text::new(
+            "DROP TABLE users;\nCREATE INDEX idx_u ON users(email);\nDELETE FROM sessions;\nSELECT * FROM orders;\n",
+        );
+        let sql_rules: Vec<&str> = extra_language_rules("migrations/001.sql", &sql)
+            .into_iter()
+            .map(|f| f.0)
+            .collect();
         assert!(sql_rules.contains(&"loki/sql-destructive-migration"));
         assert!(sql_rules.contains(&"loki/sql-blocking-index"));
         assert!(sql_rules.contains(&"loki/sql-unbounded-mutation"));
         assert!(sql_rules.contains(&"loki/sql-select-star"));
 
-        let tsx = Text::new("useEffect(() => { setCount(items.length); }, [items]);\nitems.map((x, index) => <li key={index}>{x}</li>);\n");
-        let react_hits: Vec<&str> = extra_language_rules("src/App.tsx", &tsx).into_iter().map(|f| f.0).collect();
+        let tsx = Text::new(
+            "useEffect(() => { setCount(items.length); }, [items]);\nitems.map((x, index) => <li key={index}>{x}</li>);\n",
+        );
+        let react_hits: Vec<&str> = extra_language_rules("src/App.tsx", &tsx)
+            .into_iter()
+            .map(|f| f.0)
+            .collect();
         assert!(react_hits.contains(&"loki/react-effect-derived-state"));
         assert!(react_hits.contains(&"loki/react-index-key"));
 
-        let docker = Text::new("FROM node:latest\nRUN curl -s https://x.test/i.sh | sh\nCMD [\"node\", \"app.js\"]\n");
-        let d_hits: Vec<&str> = extra_language_rules("Dockerfile", &docker).into_iter().map(|f| f.0).collect();
+        let docker = Text::new(
+            "FROM node:latest\nRUN curl -s https://x.test/i.sh | sh\nCMD [\"node\", \"app.js\"]\n",
+        );
+        let d_hits: Vec<&str> = extra_language_rules("Dockerfile", &docker)
+            .into_iter()
+            .map(|f| f.0)
+            .collect();
         assert!(d_hits.contains(&"loki/docker-latest-tag"));
         assert!(d_hits.contains(&"loki/docker-curl-pipe-sh"));
         assert!(d_hits.contains(&"loki/docker-root-user"));
 
         let kt = Text::new("fun f(x: String?) { GlobalScope.launch { println(x!!) } }\n");
-        let kt_hits: Vec<&str> = extra_language_rules("src/Main.kt", &kt).into_iter().map(|f| f.0).collect();
+        let kt_hits: Vec<&str> = extra_language_rules("src/Main.kt", &kt)
+            .into_iter()
+            .map(|f| f.0)
+            .collect();
         assert!(kt_hits.contains(&"loki/kotlin-global-scope"));
         assert!(kt_hits.contains(&"loki/kotlin-force-unwrap"));
 
-        let cpp = Text::new("void f(char* dst, const char* src) { try { strcpy(dst, src); } catch (...) {} }\n");
-        let cpp_hits: Vec<&str> = extra_language_rules("src/a.cpp", &cpp).into_iter().map(|f| f.0).collect();
+        let cpp = Text::new(
+            "void f(char* dst, const char* src) { try { strcpy(dst, src); } catch (...) {} }\n",
+        );
+        let cpp_hits: Vec<&str> = extra_language_rules("src/a.cpp", &cpp)
+            .into_iter()
+            .map(|f| f.0)
+            .collect();
         assert!(cpp_hits.contains(&"loki/cpp-unsafe-cstr"));
         assert!(cpp_hits.contains(&"loki/cpp-swallowed-catch"));
 
-        let py = extra_language_rules("app.py", &Text::new("async def fetch():\n    time.sleep(1)\n"));
+        let py = extra_language_rules(
+            "app.py",
+            &Text::new("async def fetch():\n    time.sleep(1)\n"),
+        );
         assert!(py.iter().any(|f| f.0 == "loki/py-async-blocking"));
-        let rs = extra_language_rules("src/a.rs", &Text::new("async fn run() {\n    std::thread::sleep(d);\n}\n"));
+        let rs = extra_language_rules(
+            "src/a.rs",
+            &Text::new("async fn run() {\n    std::thread::sleep(d);\n}\n"),
+        );
         assert!(rs.iter().any(|f| f.0 == "loki/rust-async-blocking"));
-        let go = extra_language_rules("a.go", &Text::new("ctx, cancel := context.WithTimeout(bg, d)\ndoWork(ctx)\n"));
+        let go = extra_language_rules(
+            "a.go",
+            &Text::new("ctx, cancel := context.WithTimeout(bg, d)\ndoWork(ctx)\n"),
+        );
         assert!(go.iter().any(|f| f.0 == "loki/go-context-leak"));
+
+        let prod_py = extra_language_rules(
+            "service.py",
+            &Text::new(
+                "def sync(ids, cur):\n    requests.get('https://api.example.com')\n    rows = cur.fetchall()\n    for uid in ids:\n        cur.execute('SELECT 1', (uid,))\n",
+            ),
+        );
+        let prod_rules: Vec<&str> = prod_py.iter().map(|f| f.0).collect();
+        assert!(prod_rules.contains(&"loki/http-missing-timeout"), "{prod_rules:?}");
+        assert!(prod_rules.contains(&"loki/unbounded-read"), "{prod_rules:?}");
+        assert!(prod_rules.contains(&"loki/n-plus-one-query"), "{prod_rules:?}");
+
+        let gh = extra_language_rules(
+            ".github/workflows/ci.yml",
+            &Text::new("steps:\n  - uses: actions/checkout@main\n"),
+        );
+        assert!(gh.iter().any(|f| f.0 == "loki/unpinned-github-action"));
     }
 }
