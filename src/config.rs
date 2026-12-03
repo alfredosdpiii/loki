@@ -48,9 +48,9 @@ pub const PROTECTED_PATHS: [&str; 21] = [
     "atlas.hcl",
 ];
 
-/// Resolves the main git worktree's `.loki/loki.json` when `root` is a linked git worktree
-/// whose `.git` file points to `<main>/.git/worktrees/<name>`.
-pub fn worktree_fallback_config(root: &Path) -> Option<std::path::PathBuf> {
+/// Resolves the main git worktree root when `root` is a linked git worktree whose `.git` file
+/// points to `<main>/.git/worktrees/<name>`.
+pub fn main_worktree_root(root: &Path) -> Option<std::path::PathBuf> {
     let dot_git = root.join(".git");
     if !dot_git.is_file() {
         return None;
@@ -65,12 +65,17 @@ pub fn worktree_fallback_config(root: &Path) -> Option<std::path::PathBuf> {
     let mut cursor = gitdir.as_path();
     while let Some(parent) = cursor.parent() {
         if cursor.file_name().and_then(|n| n.to_str()) == Some(".git") {
-            let candidate = parent.join(".loki").join("loki.json");
-            return candidate.is_file().then_some(candidate);
+            return Some(parent.to_path_buf());
         }
         cursor = parent;
     }
     None
+}
+
+/// Resolves the main git worktree's `.loki/loki.json` when `root` is a linked git worktree.
+pub fn worktree_fallback_config(root: &Path) -> Option<std::path::PathBuf> {
+    let candidate = main_worktree_root(root)?.join(".loki").join("loki.json");
+    candidate.is_file().then_some(candidate)
 }
 
 /// How loading failed: loki.py reports `ValueError` and other errors differently.

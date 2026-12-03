@@ -803,8 +803,12 @@ const LANDMINE_RULES: [&str; 5] = [
 ];
 
 fn landmines_dir(root: &Path) -> Option<PathBuf> {
-    let dir = root.join(".loki/oxlint/landmines");
-    dir.join("plugins").is_dir().then_some(dir)
+    let local = root.join(".loki/oxlint/landmines");
+    if local.join("plugins").is_dir() {
+        return Some(local);
+    }
+    let inherited = config::main_worktree_root(root)?.join(".loki/oxlint/landmines");
+    inherited.join("plugins").is_dir().then_some(inherited)
 }
 
 fn landmine_config(dir: &Path, rules: &mut Map<String, Value>) -> Vec<Value> {

@@ -56,7 +56,9 @@ pub struct SetupContext<'a> {
 
 impl SetupContext<'_> {
     fn trimmed(&self, key: &str) -> Option<String> {
-        (self.var)(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+        (self.var)(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 
     fn git_env(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -213,7 +215,10 @@ fn auto_init_eligibility(context: &SetupContext<'_>) -> Option<PathBuf> {
     if root == home || root.parent().is_none() {
         return None;
     }
-    if root.components().any(|part| part.as_os_str() == "node_modules") {
+    if root
+        .components()
+        .any(|part| part.as_os_str() == "node_modules")
+    {
         return None;
     }
     let ignored = context
@@ -251,7 +256,12 @@ fn auto_commit_skip_reason(context: &SetupContext<'_>, root: &Path) -> Option<St
         });
     }
     for (name, reason) in IN_PROGRESS {
-        let path = context.git(root, &["rev-parse", "--git-path", name], GIT_TIMEOUT_MS, &[]);
+        let path = context.git(
+            root,
+            &["rev-parse", "--git-path", name],
+            GIT_TIMEOUT_MS,
+            &[],
+        );
         if path.status != Some(0) {
             return Some("Git state could not be read".into());
         }
@@ -284,7 +294,11 @@ fn auto_commit_skip_reason(context: &SetupContext<'_>, root: &Path) -> Option<St
 /// `commitLoki`: commit `.loki/` and nothing else (`git add .loki`, then a pathspec-limited commit), hooks and
 /// signing as configured, nothing able to prompt; on failure `.loki/` is unstaged again (back to HEAD). The short
 /// sha, or why not.
-pub fn commit_loki(context: &SetupContext<'_>, root: &Path, timeout_ms: Option<u64>) -> Result<String, String> {
+pub fn commit_loki(
+    context: &SetupContext<'_>,
+    root: &Path,
+    timeout_ms: Option<u64>,
+) -> Result<String, String> {
     let quiet = [
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_EDITOR", "true"),
@@ -311,17 +325,32 @@ pub fn commit_loki(context: &SetupContext<'_>, root: &Path, timeout_ms: Option<u
         // Back to what HEAD has: another session may have committed `.loki/` meanwhile (its commit is why this one
         // had nothing to commit), and removing that from the index would stage its deletion. Without a HEAD (no
         // commit yet) nothing is tracked, so it is only removed from the index.
-        let reset = context.git(root, &["reset", "-q", "--", ".loki"], GIT_TIMEOUT_MS, &quiet);
+        let reset = context.git(
+            root,
+            &["reset", "-q", "--", ".loki"],
+            GIT_TIMEOUT_MS,
+            &quiet,
+        );
         if reset.status != Some(0) {
             context.git(
                 root,
-                &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", ".loki"],
+                &[
+                    "rm",
+                    "--cached",
+                    "-r",
+                    "-q",
+                    "--ignore-unmatch",
+                    "--",
+                    ".loki",
+                ],
                 GIT_TIMEOUT_MS,
                 &quiet,
             );
         }
         let detail = match committed.error {
-            Some(error) if error.starts_with("timed out") => format!("{error} (a hook or a signing prompt?)"),
+            Some(error) if error.starts_with("timed out") => {
+                format!("{error} (a hook or a signing prompt?)")
+            }
             Some(error) => error,
             None => [first_line(&committed.stderr), first_line(&committed.stdout)]
                 .into_iter()
@@ -338,14 +367,20 @@ pub fn commit_loki(context: &SetupContext<'_>, root: &Path, timeout_ms: Option<u
 /// where [`auto_init_eligibility`] allows it; then the note says it could not, that it is not committed and why,
 /// or that the commit follows ([`Setup::Commit`]).
 pub fn setup(context: &SetupContext<'_>) -> Setup {
-    let root = git_root(context, context.cwd).unwrap_or_else(|| crate::abspath(Path::new("/"), context.cwd));
-    if root.join(".loki").join("loki.py").is_file() {
+    let root = git_root(context, context.cwd)
+        .unwrap_or_else(|| crate::abspath(Path::new("/"), context.cwd));
+    if root.join(".loki").join("loki.json").is_file()
+        || root.join(".loki").join("loki.py").is_file()
+    {
         if writable(&root) && matches!(crate::init::upgrade_assets(&root, false), Ok(true)) {
             return Setup::Notice(format!(
                 "Loki upgraded vendored rules in .loki/ to v{}.",
                 crate::VERSION
             ));
         }
+        return Setup::Quiet;
+    }
+    if crate::config::worktree_fallback_config(&root).is_some() {
         return Setup::Quiet;
     }
     let Some(eligible) = auto_init_eligibility(context) else {
@@ -368,7 +403,9 @@ pub fn setup(context: &SetupContext<'_>) -> Setup {
 /// The note once `.loki/` in `root` was committed, or why it was not.
 pub fn commit_notice(context: &SetupContext<'_>, root: &Path) -> String {
     match commit_loki(context, root, None) {
-        Ok(sha) => format!("Loki set up and committed ({sha}): .loki/ holds the guardrail engine and policy."),
+        Ok(sha) => format!(
+            "Loki set up and committed ({sha}): .loki/ holds the guardrail engine and policy."
+        ),
         Err(reason) => format!(
             "Loki set up in .loki/ but not committed ({reason}). Before-write checks run with the default policy; commit .loki/ to enable post-write checks."
         ),
