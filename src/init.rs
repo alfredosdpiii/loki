@@ -390,13 +390,26 @@ fn install_vendored_assets(target: &Path, force: bool) -> Result<(), InitError> 
     if !config_path.exists() {
         write(&config_path, TEMPLATE)?;
     }
-    write(&target.join(".loki/.version"), format!("{}\n", crate::VERSION).as_bytes())?;
+    write(
+        &target.join(".loki/.version"),
+        format!("{}\n", crate::VERSION).as_bytes(),
+    )?;
     Ok(())
 }
 
 fn refresh_oxlint_plugins(root: &Path, loki_dir: &Path) -> Result<(), InitError> {
-    copy_owned_tree(&ANTI_SLOP, "vendor/anti-slop/", &loki_dir.join("oxlint/anti-slop"), true)?;
-    copy_owned_tree(&LANDMINES, "vendor/landmines/", &loki_dir.join("oxlint/landmines"), true)?;
+    copy_owned_tree(
+        &ANTI_SLOP,
+        "vendor/anti-slop/",
+        &loki_dir.join("oxlint/anti-slop"),
+        true,
+    )?;
+    copy_owned_tree(
+        &LANDMINES,
+        "vendor/landmines/",
+        &loki_dir.join("oxlint/landmines"),
+        true,
+    )?;
     if root.join(".oxlintrc.json").is_file() {
         install_oxlint_config(root)?;
     }
@@ -418,7 +431,12 @@ pub fn upgrade_assets(root: &Path, force: bool) -> Result<bool, InitError> {
         refresh_oxlint_plugins(root, &loki_dir)?;
     }
     if loki_dir.join("vendor/codehygiene").is_dir() {
-        copy_owned_tree(&CODEHYGIENE, "vendor/codehygiene/", &loki_dir.join("vendor/codehygiene"), true)?;
+        copy_owned_tree(
+            &CODEHYGIENE,
+            "vendor/codehygiene/",
+            &loki_dir.join("vendor/codehygiene"),
+            true,
+        )?;
     }
     write(&version_file, format!("{}\n", crate::VERSION).as_bytes())?;
     Ok(true)
@@ -724,10 +742,17 @@ fn rewrite_hook_handler(
     if !command.contains(".loki/loki.json") {
         return Ok(());
     }
-    let operations: Vec<&str> = ["context", "protect", "hook", "shell", "shell-writes"]
-        .into_iter()
-        .filter(|name| command.contains(&format!(" {name} --")))
-        .collect();
+    let operations: Vec<&str> = [
+        "context",
+        "protect",
+        "hook",
+        "shell",
+        "shell-writes",
+        "verify",
+    ]
+    .into_iter()
+    .filter(|name| command.contains(&format!(" {name} --")))
+    .collect();
     let [operation] = operations[..] else {
         return Err("unrecognized owned hook command".into());
     };

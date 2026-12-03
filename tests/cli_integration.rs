@@ -106,12 +106,11 @@ fn protect_refuses_hygiene_note_once() {
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "init"]);
     let content = [
-        "function load(path) {",
-        "  try {",
-        "    return read(path)",
-        "  } catch (error) {",
-        "    return null",
+        "function load(node) {",
+        "  if (node[0] === \"file\") {",
+        "    return read(node[1])",
         "  }",
+        "  return node[2]",
         "}",
         "module.exports = { load }",
     ]
@@ -126,12 +125,12 @@ fn protect_refuses_hygiene_note_once() {
     let first = run_with_stdin(&args, &payload);
     let refusal = String::from_utf8_lossy(&first.stderr);
     assert_eq!(first.status.code(), Some(2), "stderr: {refusal}");
-    assert!(refusal.contains("load.js:4: loki/"), "stderr: {refusal}");
+    assert!(refusal.contains("load.js:2: loki/"), "stderr: {refusal}");
 
     let second = run_with_stdin(&args, &payload);
     let report = String::from_utf8_lossy(&second.stdout);
     assert_eq!(second.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&second.stderr));
-    assert!(report.contains("load.js:4: loki/"), "stdout: {report}");
+    assert!(report.contains("load.js:2: loki/"), "stdout: {report}");
 }
 
 #[test]
