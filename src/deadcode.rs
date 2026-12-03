@@ -345,32 +345,142 @@ fn entry_value_after_colon(trimmed: &str) -> Option<&str> {
     None
 }
 
+fn strip_line_comment_text(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn brace_after_assign(trimmed: &str) -> Option<usize> {
+    if trimmed.starts_with("if ") {
+        return None;
+    }
+    let code = strip_line_comment_text(trimmed);
+    let eq = code.find('=')?;
+    if code.as_bytes().get(eq + 1) == Some(&b'=')
+        || (eq > 0 && matches!(code.as_bytes()[eq - 1], b'!' | b'<' | b'>'))
+    {
+        return None;
+    }
+    let rel = code[eq + 1..].find('{')?;
+    Some(eq + 1 + rel)
+}
+
+fn scan_brace_chunk(code: &str, depth: &mut usize, body: &mut String) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(bytes.len());
+            body.push_str(&code[start..i]);
+            continue;
+        }
+        if b == b'{' {
+            *depth += 1;
+        } else if b == b'}' {
+            *depth -= 1;
+            if *depth == 0 {
+                return true;
+            }
+        }
+        body.push(b as char);
+        i += 1;
+    }
+    false
+}
+
+fn collect_brace_body(lines: &[&str], open_idx: usize, open_col: usize) -> Option<String> {
+    let mut body = String::new();
+    let mut depth = 1usize;
+    let limit = (open_idx + 60).min(lines.len());
+    for (offset, raw) in lines[open_idx..limit].iter().enumerate() {
+        let trimmed = raw.trim();
+        let slice = if offset == 0 {
+            &trimmed[open_col + 1..]
+        } else {
+            trimmed
+        };
+        if scan_brace_chunk(strip_line_comment_text(slice), &mut depth, &mut body) {
+            return Some(body);
+        }
+        body.push(' ');
+    }
+    None
+}
+
+fn split_top_level_entries(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => paren += 1,
+            b')' | b']' | b'}' => paren = paren.saturating_sub(1),
+            b',' if paren == 0 => {
+                let part = body[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = body[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 fn scan_dispatch_literal(
     lines: &[&str],
     open_idx: usize,
+    open_col: usize,
     defined_fns: &HashSet<String>,
 ) -> Option<usize> {
-    let mut entries = 0usize;
-    let mut idx = open_idx + 1;
-    while idx < lines.len() {
-        let trimmed = lines[idx].trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
-            idx += 1;
-            continue;
-        }
-        if trimmed.starts_with('}') {
-            return (entries >= 4).then_some(entries);
-        }
-        let Some(val) = entry_value_after_colon(trimmed) else {
-            return None;
-        };
-        if !is_callable_entry_value(val, defined_fns) {
-            return None;
-        }
-        entries += 1;
-        idx += 1;
+    let body = collect_brace_body(lines, open_idx, open_col)?;
+    let entries = split_top_level_entries(&body);
+    if entries.len() < 4 {
+        return None;
     }
-    None
+    let all_callable = entries.iter().all(|entry| {
+        entry_value_after_colon(entry).is_some_and(|val| is_callable_entry_value(val, defined_fns))
+    });
+    all_callable.then_some(entries.len())
 }
 
 fn find_rebuilt_dispatch_tables(text: &str) -> Vec<(String, usize, usize)> {
@@ -396,9 +506,9 @@ fn find_rebuilt_dispatch_tables(text: &str) -> Vec<(String, usize, usize)> {
         let Some((ref fn_name, _)) = cur_fn else {
             continue;
         };
-        let opens_table =
-            trimmed.ends_with('{') && trimmed.contains('=') && !trimmed.starts_with("if ");
-        if opens_table && let Some(entries) = scan_dispatch_literal(&lines, idx, &defined_fns) {
+        if let Some(open_col) = brace_after_assign(trimmed)
+            && let Some(entries) = scan_dispatch_literal(&lines, idx, open_col, &defined_fns)
+        {
             found.push((fn_name.clone(), idx + 1, entries));
         }
     }
@@ -614,5 +724,20 @@ class Evaluator:
             check_rebuilt_dispatch_tables("pipe_eval.py", "", safe).is_empty(),
             "__init__ tables and data dicts must not be flagged"
         );
+
+        let packed = "\
+def eval_var(n): return n
+def eval_attr(n): return n
+def eval_index(n): return n
+def eval_call(n): return n
+
+def evaluate(node):
+    handlers = {\"var\": eval_var, \"attr\": eval_attr,
+                \"index\": eval_index, \"call\": eval_call}
+    return handlers[node.kind](node)
+";
+        let packed_hits = check_rebuilt_dispatch_tables("pipe_eval.py", "", packed);
+        assert_eq!(packed_hits.len(), 1, "{packed_hits:?}");
+        assert_eq!(packed_hits[0].rule, "loki/rebuilt-dispatch-table");
     }
 }
