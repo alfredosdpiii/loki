@@ -32,17 +32,20 @@ const TOP_USAGE: &str = "usage: loki [-h] [--version] [--root ROOT]\n           
 const USAGES: &[(&str, &str)] = &[
     (
         "protect",
-        "usage: loki protect [-h] [--root ROOT] (--file FILE |\n                    --harness {agy,claude,codex,factory}) [--record]\n                    [--format {text,json}] [--python PYTHON]\n                    [--preview {pi,omp,ultron}]",
+        "usage: loki protect [-h] [--root ROOT] (--file FILE |\n                    --harness {agy,claude,codex,cursor,factory,opencode,windsurf}) [--record]\n                    [--format {text,json}] [--python PYTHON]\n                    [--preview {pi,omp,ultron}]",
     ),
     (
         "hook",
-        "usage: loki hook [-h] [--root ROOT] (--file FILE |\n                 --harness {agy,claude,codex,factory}) [--record]\n                 [--format {text,json}] [--python PYTHON]",
+        "usage: loki hook [-h] [--root ROOT] (--file FILE |\n                 --harness {agy,claude,codex,cursor,factory,opencode,windsurf}) [--record]\n                 [--format {text,json}] [--python PYTHON]",
     ),
     (
         "scan",
         "usage: loki scan [-h] [--online] [--strict] [--base BASE] [--ruff-new]\n                 [--python PYTHON]",
     ),
-    ("slop", "usage: loki slop [-h] [--base BASE] [--json] [--top TOP]"),
+    (
+        "slop",
+        "usage: loki slop [-h] [--base BASE] [--json] [--top TOP]",
+    ),
     (
         "hygiene",
         "usage: loki hygiene [-h] [--base BASE] [--file FILE] [--level {on,all}] [--json]",
@@ -59,8 +62,14 @@ const USAGES: &[(&str, &str)] = &[
         "elixir",
         "usage: loki elixir [-h] [--project PROJECT] [--tier {fast,project,deep}]\n                   [--file FILE] [--json] [--credo-new]",
     ),
-    ("apply", "usage: loki apply [-h] --manifest MANIFEST [--check-only]"),
-    ("daemon", "usage: loki daemon [-h] {serve,start,stop,status}"),
+    (
+        "apply",
+        "usage: loki apply [-h] --manifest MANIFEST [--check-only]",
+    ),
+    (
+        "daemon",
+        "usage: loki daemon [-h] {serve,start,stop,status}",
+    ),
 ];
 
 const DEFAULT_USAGE: &str = "usage: loki context [-h] [--root ROOT]\n                    [--event {SessionStart,UserPromptSubmit,PreInvocation,PostInvocation}]\n                    [--host {agy,ultron}]";
@@ -72,7 +81,7 @@ fn usage(command: &str) -> &'static str {
         .map_or(DEFAULT_USAGE, |&(_, text)| text)
 }
 
-const PROTECT_HELP_OPTIONS: &str = "  -h, --help            show this help message and exit\n  --root ROOT\n  --file FILE\n  --harness {agy,claude,codex,factory}\n  --record\n  --format {text,json}\n  --python PYTHON       the project's Python interpreter\n";
+const PROTECT_HELP_OPTIONS: &str = "  -h, --help            show this help message and exit\n  --root ROOT\n  --file FILE\n  --harness {agy,claude,codex,cursor,factory,opencode,windsurf}\n  --record\n  --format {text,json}\n  --python PYTHON       the project's Python interpreter\n";
 
 const HELP_OPTIONS: &[(&str, &str)] = &[
     ("hook", PROTECT_HELP_OPTIONS),
@@ -144,7 +153,12 @@ const FORMAT_CHOICES: &[&str] = &["text", "json"];
 const PREVIEW_CHOICES: &[&str] = &["pi", "omp", "ultron"];
 const LEVEL_CHOICES: &[&str] = &["on", "all"];
 const TIER_CHOICES: &[&str] = &["fast", "project", "deep"];
-const EVENT_CHOICES: &[&str] = &["SessionStart", "UserPromptSubmit", "PreInvocation", "PostInvocation"];
+const EVENT_CHOICES: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreInvocation",
+    "PostInvocation",
+];
 const HOST_CHOICES: &[&str] = &["agy", "ultron"];
 
 const GUARD_OPTIONS: &[(&str, Kind)] = &[
@@ -173,7 +187,11 @@ const OPTION_SPECS: &[(&str, &[(&str, Kind)])] = &[
     ),
     (
         "slop",
-        &[("--base", Kind::Value), ("--json", Kind::Flag), ("--top", Kind::Int)],
+        &[
+            ("--base", Kind::Value),
+            ("--json", Kind::Flag),
+            ("--top", Kind::Int),
+        ],
     ),
     (
         "hygiene",
@@ -212,7 +230,10 @@ const OPTION_SPECS: &[(&str, &[(&str, Kind)])] = &[
             ("--credo-new", Kind::Flag),
         ],
     ),
-    ("apply", &[("--manifest", Kind::Value), ("--check-only", Kind::Flag)]),
+    (
+        "apply",
+        &[("--manifest", Kind::Value), ("--check-only", Kind::Flag)],
+    ),
     ("daemon", &[]),
 ];
 
@@ -274,7 +295,9 @@ fn optional_like(token: &str) -> bool {
     let number = !rest.is_empty()
         && (rest.chars().all(|c| c.is_ascii_digit())
             || rest.split_once('.').is_some_and(|(a, b)| {
-                a.chars().all(|c| c.is_ascii_digit()) && !b.is_empty() && b.chars().all(|c| c.is_ascii_digit())
+                a.chars().all(|c| c.is_ascii_digit())
+                    && !b.is_empty()
+                    && b.chars().all(|c| c.is_ascii_digit())
             }));
     !number
 }
@@ -286,7 +309,11 @@ fn python_int(text: &str) -> Option<i64> {
         Some(rest) => (-1, rest),
         None => (1, trimmed.strip_prefix('+').unwrap_or(trimmed)),
     };
-    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+    {
         return None;
     }
     let clean: String = digits.chars().filter(|c| *c != '_').collect();
@@ -302,7 +329,11 @@ fn resolve_top_flag(flag: &str) -> Option<&'static str> {
         .filter(|o| o.starts_with(flag))
         .collect();
     if matches.contains(&flag) {
-        Some(if flag == "--version" { "--version" } else { "--root" })
+        Some(if flag == "--version" {
+            "--version"
+        } else {
+            "--root"
+        })
     } else if matches.len() == 1 {
         Some(matches[0])
     } else {
@@ -328,7 +359,11 @@ fn parse_top_option<'a>(
                 Some(v) => v,
                 None => match items.peek() {
                     Some(v) if !optional_like(v) => items.next().cloned().unwrap_or_default(),
-                    _ => return Err(ParseError::Top("argument --root: expected one argument".into())),
+                    _ => {
+                        return Err(ParseError::Top(
+                            "argument --root: expected one argument".into(),
+                        ));
+                    }
                 },
             };
             args.root = Some(value);
@@ -356,7 +391,11 @@ fn parse_top(argv: &[String]) -> Result<(Args, Vec<String>, Vec<String>), ParseE
             continue;
         }
         if !COMMANDS.contains(&token.as_str()) {
-            let listed = COMMANDS.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
+            let listed = COMMANDS
+                .iter()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(ParseError::Top(format!(
                 "argument command: invalid choice: '{token}' (choose from {listed})"
             )));
@@ -365,7 +404,9 @@ fn parse_top(argv: &[String]) -> Result<(Args, Vec<String>, Vec<String>), ParseE
         break;
     }
     if args.command.is_empty() {
-        return Err(ParseError::Top("the following arguments are required: command".into()));
+        return Err(ParseError::Top(
+            "the following arguments are required: command".into(),
+        ));
     }
     Ok((args, top_extras, items.cloned().collect()))
 }
@@ -378,12 +419,17 @@ fn resolve_sub_option(
     if let Some(&spec) = specs.iter().find(|(n, _)| *n == flag) {
         return Ok(Some(spec));
     }
-    let candidates: Vec<&(&str, Kind)> = specs.iter().filter(|(n, _)| n.starts_with(flag)).collect();
+    let candidates: Vec<&(&str, Kind)> =
+        specs.iter().filter(|(n, _)| n.starts_with(flag)).collect();
     match candidates.len() {
         0 => Ok(None),
         1 => Ok(Some(*candidates[0])),
         _ => {
-            let names = candidates.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
+            let names = candidates
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ");
             Err(ParseError::Sub(
                 command.to_string(),
                 format!("ambiguous option: {flag} could match {names}"),
@@ -392,10 +438,19 @@ fn resolve_sub_option(
     }
 }
 
-fn validate_option_value(command: &str, name: &str, kind: Kind, value: &str) -> Result<(), ParseError> {
+fn validate_option_value(
+    command: &str,
+    name: &str,
+    kind: Kind,
+    value: &str,
+) -> Result<(), ParseError> {
     match kind {
         Kind::Choice(choices) if !choices.contains(&value) => {
-            let listed = choices.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
+            let listed = choices
+                .iter()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
             Err(ParseError::Sub(
                 command.to_string(),
                 format!("argument {name}: invalid choice: '{value}' (choose from {listed})"),
@@ -409,7 +464,11 @@ fn validate_option_value(command: &str, name: &str, kind: Kind, value: &str) -> 
     }
 }
 
-fn check_exclusive(command: &str, name: &'static str, exclusive: &mut Option<&'static str>) -> Result<(), ParseError> {
+fn check_exclusive(
+    command: &str,
+    name: &'static str,
+    exclusive: &mut Option<&'static str>,
+) -> Result<(), ParseError> {
     if name != "--file" && name != "--harness" {
         return Ok(());
     }
@@ -477,10 +536,15 @@ fn apply_sub_option(
 
 fn is_help_token(token: &str, specs: &[(&str, Kind)]) -> bool {
     token == "-h"
-        || (token.len() > 2 && "--help".starts_with(token) && !specs.iter().any(|(n, _)| n.starts_with(token)))
+        || (token.len() > 2
+            && "--help".starts_with(token)
+            && !specs.iter().any(|(n, _)| n.starts_with(token)))
 }
 
-fn parse_sub_args(args: &mut Args, rest: &[String]) -> Result<(Vec<String>, Option<&'static str>), ParseError> {
+fn parse_sub_args(
+    args: &mut Args,
+    rest: &[String],
+) -> Result<(Vec<String>, Option<&'static str>), ParseError> {
     let specs = options(&args.command);
     let mut extras = Vec::new();
     let mut exclusive = None;
@@ -520,7 +584,11 @@ fn parse_daemon_action(args: &mut Args, extras: &mut Vec<String>) -> Result<(), 
     let action = extras.remove(0);
     const ACTIONS: [&str; 4] = ["serve", "start", "stop", "status"];
     if !ACTIONS.contains(&action.as_str()) {
-        let listed = ACTIONS.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
+        let listed = ACTIONS
+            .iter()
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(ParseError::Sub(
             args.command.clone(),
             format!("argument action: invalid choice: '{action}' (choose from {listed})"),
@@ -546,7 +614,11 @@ fn finalize_sub_args(
         "daemon" => &["action"],
         _ => &[],
     };
-    let missing: Vec<&str> = required.iter().filter(|name| !args.has(name)).copied().collect();
+    let missing: Vec<&str> = required
+        .iter()
+        .filter(|name| !args.has(name))
+        .copied()
+        .collect();
     if !missing.is_empty() {
         return Err(sub(format!(
             "the following arguments are required: {}",
@@ -554,7 +626,9 @@ fn finalize_sub_args(
         )));
     }
     if matches!(args.command.as_str(), "protect" | "hook") && exclusive.is_none() {
-        return Err(sub("one of the arguments --file --harness is required".into()));
+        return Err(sub(
+            "one of the arguments --file --harness is required".into()
+        ));
     }
     top_extras.extend(extras);
     if !top_extras.is_empty() {
@@ -601,7 +675,10 @@ fn root_of(args: &Args) -> PathBuf {
 
 fn read_optional_stdin_json() -> Option<Value> {
     let mut raw = Vec::new();
-    std::io::stdin().take(4 * 1024 * 1024).read_to_end(&mut raw).ok()?;
+    std::io::stdin()
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut raw)
+        .ok()?;
     let text = std::str::from_utf8(&raw).ok()?.trim();
     if text.is_empty() {
         return None;
@@ -719,7 +796,14 @@ fn check(
             &mut warnings,
         )?
     } else {
-        run::hook_violations(root, config, &paths, args.get("--python"), deadline, &mut warnings)?
+        run::hook_violations(
+            root,
+            config,
+            &paths,
+            args.get("--python"),
+            deadline,
+            &mut warnings,
+        )?
     };
     Ok(Report::new(messages, warnings))
 }
@@ -740,7 +824,12 @@ fn guard(args: &Args) -> ExitCode {
                     ),
                     None => None,
                 };
-                run::protect_with(&root, &config, &args.all("--file"), preview.zip(payload.as_ref()))
+                run::protect_with(
+                    &root,
+                    &config,
+                    &args.all("--file"),
+                    preview.zip(payload.as_ref()),
+                )
             } else {
                 check(args, &root, &config, &mut conversation_id)
                     .inspect_err(|error| run::failure_evidence(error, "invalid-input"))
@@ -781,7 +870,10 @@ fn render_agy(command: &str, checked: Result<Report, CheckError>) -> (u8, String
         Err(error) => {
             let reason = format!("loki: {}", error.describe());
             let stdout = if command == "protect" {
-                format!("{}\n", py::dumps(&json!({"decision": "deny", "reason": reason})))
+                format!(
+                    "{}\n",
+                    py::dumps(&json!({"decision": "deny", "reason": reason}))
+                )
             } else {
                 "{}\n".into()
             };
@@ -796,7 +888,10 @@ fn render_agy(command: &str, checked: Result<Report, CheckError>) -> (u8, String
         };
         let detail = format!("{prefix}{}", report.refusal_lines().join("\n"));
         let stdout = if command == "protect" {
-            format!("{}\n", py::dumps(&json!({"decision": "deny", "reason": detail})))
+            format!(
+                "{}\n",
+                py::dumps(&json!({"decision": "deny", "reason": detail}))
+            )
         } else {
             "{}\n".into()
         };
@@ -832,7 +927,10 @@ fn rendered(
         Err(error) => {
             let text = error.describe();
             let stdout = if json {
-                format!("{}\n", py::dumps(&loki::hook_report(command, &[], &[], Some(&text))))
+                format!(
+                    "{}\n",
+                    py::dumps(&loki::hook_report(command, &[], &[], Some(&text)))
+                )
             } else {
                 String::new()
             };
@@ -850,7 +948,11 @@ fn rendered(
         } else {
             ""
         };
-        return (2, stdout, format!("{prefix}{}\n", report.refusal_lines().join("\n")));
+        return (
+            2,
+            stdout,
+            format!("{prefix}{}\n", report.refusal_lines().join("\n")),
+        );
     }
     if report.warnings.is_empty() {
         return (0, stdout, String::new());
@@ -862,7 +964,8 @@ fn rendered(
         } else {
             "PostToolUse"
         };
-        let context = json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}});
+        let context =
+            json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}});
         stdout.push_str(&format!("{}\n", py::dumps(&context)));
     }
     (0, stdout, format!("{text}\n"))
@@ -875,28 +978,36 @@ fn elixir(args: &Args) -> ExitCode {
     let result = if args.has("--credo-new") {
         loki::elixir::credo_new_violations(&project, Deadline::none()).map(|findings| {
             if json {
-                println!("{}", py::dumps(&json!({"tool": "credo", "findings": findings})));
+                println!(
+                    "{}",
+                    py::dumps(&json!({"tool": "credo", "findings": findings}))
+                );
             } else {
                 println!("{}", findings.join("\n"));
             }
             u8::from(!findings.is_empty())
         })
     } else {
-        let files: Vec<String> = args.all("--file").iter().map(|f| loki::apply::as_posix(f)).collect();
-        loki::elixir::elixir_analysis(&project, args.get("--tier").unwrap_or("project"), &files).map(|report| {
-            if json {
-                let items: Vec<Value> = report.iter().map(|check| check.to_json()).collect();
-                println!("{}", py::dumps(&Value::from(items)));
-            } else {
-                for check in &report {
-                    println!("[{}] {}", check.tool, check.status);
-                    if !check.output.is_empty() {
-                        println!("{}", check.output);
+        let files: Vec<String> = args
+            .all("--file")
+            .iter()
+            .map(|f| loki::apply::as_posix(f))
+            .collect();
+        loki::elixir::elixir_analysis(&project, args.get("--tier").unwrap_or("project"), &files)
+            .map(|report| {
+                if json {
+                    let items: Vec<Value> = report.iter().map(|check| check.to_json()).collect();
+                    println!("{}", py::dumps(&Value::from(items)));
+                } else {
+                    for check in &report {
+                        println!("[{}] {}", check.tool, check.status);
+                        if !check.output.is_empty() {
+                            println!("{}", check.output);
+                        }
                     }
                 }
-            }
-            u8::from(report.iter().any(|check| check.status != "PASS"))
-        })
+                u8::from(report.iter().any(|check| check.status != "PASS"))
+            })
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -953,7 +1064,13 @@ fn audit(args: &Args) -> ExitCode {
     };
     if args.command == "slop" {
         let top = args.get("--top").and_then(python_int).unwrap_or(10);
-        return match loki::slop::slop_command(&root, &config, args.get("--base"), args.has("--json"), top) {
+        return match loki::slop::slop_command(
+            &root,
+            &config,
+            args.get("--base"),
+            args.has("--json"),
+            top,
+        ) {
             Ok(code) => exit(code),
             Err(error) => report_audit_error(error),
         };
@@ -981,7 +1098,8 @@ fn init(args: &Args) -> ExitCode {
     let result = if args.has("--minimal") {
         if args.has("--shell-guard") || args.get("--managed-dir").is_some() {
             Err(CheckError::Value(
-                "--minimal installs only .loki/; it takes neither --shell-guard nor --managed-dir".into(),
+                "--minimal installs only .loki/; it takes neither --shell-guard nor --managed-dir"
+                    .into(),
             ))
         } else {
             loki::scan::install_minimal(args.get("--dir").unwrap_or("."), args.has("--force"))
@@ -1013,8 +1131,7 @@ fn main() -> ExitCode {
         loki::evidence::start();
         let code = dispatch(&argv);
         let evidence = loki::evidence::take().unwrap_or_default();
-        let document =
-            json!({"findings": evidence.findings, "policies": evidence.policies, "targets": evidence.targets});
+        let document = json!({"findings": evidence.findings, "policies": evidence.policies, "targets": evidence.targets});
         let _ = std::fs::write(path, document.to_string());
         return code;
     }
@@ -1102,7 +1219,11 @@ fn record(argv: &[String]) -> ExitCode {
     let started = std::time::Instant::now();
     let (status, diagnostic, mut evidence) = match run_record_child(argv) {
         Ok(ran) => ran,
-        Err(error) => (2, format!("loki: {error}\n"), loki::evidence::Evidence::default()),
+        Err(error) => (
+            2,
+            format!("loki: {error}\n"),
+            loki::evidence::Evidence::default(),
+        ),
     };
     eprint!("{diagnostic}");
     let operation = argv
@@ -1119,7 +1240,8 @@ fn record(argv: &[String]) -> ExitCode {
             .push(json!({"rule": "unclassified-failure", "path": null}));
     }
     let outcome = record_outcome(status, &diagnostic);
-    if let Err(error) = loki::evidence::record_event(&root, operation, outcome, started, &evidence) {
+    if let Err(error) = loki::evidence::record_event(&root, operation, outcome, started, &evidence)
+    {
         eprintln!("loki: evidence unavailable: {}", py::os_error(&error, None));
         return ExitCode::from(2);
     }
@@ -1157,7 +1279,10 @@ fn hygiene_cmd(args: &Args) -> ExitCode {
         let (not_checked, findings): (Vec<String>, Vec<String>) = notes
             .into_iter()
             .partition(|note| note.starts_with(loki::run::NOT_CHECKED));
-        println!("{}", json!({ "findings": findings, "not_checked": not_checked }));
+        println!(
+            "{}",
+            json!({ "findings": findings, "not_checked": not_checked })
+        );
     } else if !notes.is_empty() {
         println!("{}", notes.join("\n"));
     }
@@ -1180,7 +1305,8 @@ fn report_parse_error(error: ParseError) -> ExitCode {
 }
 
 fn run_daemon(args: &Args) -> ExitCode {
-    let (status, stdout, stderr) = loki::daemon::command(args.get("action").unwrap_or_default(), &root_of(args));
+    let (status, stdout, stderr) =
+        loki::daemon::command(args.get("action").unwrap_or_default(), &root_of(args));
     print!("{stdout}");
     eprint!("{stderr}");
     exit(status)
@@ -1203,7 +1329,10 @@ fn run_apply(args: &Args) -> ExitCode {
 fn run_verify_installation(args: &Args) -> ExitCode {
     let mut paths = vec![PathBuf::from(args.get("--engine").unwrap_or_default())];
     paths.extend(args.all("--registration").into_iter().map(PathBuf::from));
-    let uid = args.get("--agent-uid").and_then(python_int).unwrap_or_default();
+    let uid = args
+        .get("--agent-uid")
+        .and_then(python_int)
+        .unwrap_or_default();
     let findings = loki::installation::installation_violations(&paths, uid);
     for finding in &findings {
         println!("{finding}");

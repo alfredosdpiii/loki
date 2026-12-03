@@ -20,7 +20,10 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[test]
 fn version_prints_package_version() {
-    let out = Command::new(loki_bin()).arg("--version").output().expect("loki runs");
+    let out = Command::new(loki_bin())
+        .arg("--version")
+        .output()
+        .expect("loki runs");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "got: {stdout}");
@@ -35,11 +38,21 @@ fn init_installs_policy_hooks_and_vendored_plugins() {
         .args(["init", "--dir", root.to_str().unwrap()])
         .output()
         .expect("loki init runs");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(root.join(".loki/loki.json").is_file());
-    assert!(!root.join(".loki/loki.py").exists(), "standalone Rust CLI should not install loki.py");
+    assert!(
+        !root.join(".loki/loki.py").exists(),
+        "standalone Rust CLI should not install loki.py"
+    );
     assert!(root.join(".loki/oxlint/anti-slop/index.ts").is_file());
-    assert!(root.join(".loki/oxlint/landmines/plugins/testing.ts").is_file());
+    assert!(
+        root.join(".loki/oxlint/landmines/plugins/testing.ts")
+            .is_file()
+    );
     assert!(root.join(".loki/vendor/codehygiene/__init__.py").is_file());
     assert!(root.join(".oxlintrc.json").is_file());
     assert!(root.join(".claude/settings.json").is_file());
@@ -48,29 +61,45 @@ fn init_installs_policy_hooks_and_vendored_plugins() {
 
     // Preserve user hooks in .agents/hooks.json and avoid duplicating hooks on re-init.
     let mut agy: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join(".agents/hooks.json")).unwrap()).unwrap();
-    agy["custom"] = serde_json::json!({"SessionStart": [{"type": "command", "command": "echo hi"}]});
-    std::fs::write(root.join(".agents/hooks.json"), serde_json::to_string_pretty(&agy).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(root.join(".agents/hooks.json")).unwrap())
+            .unwrap();
+    agy["custom"] =
+        serde_json::json!({"SessionStart": [{"type": "command", "command": "echo hi"}]});
+    std::fs::write(
+        root.join(".agents/hooks.json"),
+        serde_json::to_string_pretty(&agy).unwrap(),
+    )
+    .unwrap();
 
     let rerun = Command::new(loki_bin())
         .args(["init", "--dir", root.to_str().unwrap(), "--shell-guard"])
         .output()
         .expect("loki init rerun");
-    assert!(rerun.status.success(), "stderr: {}", String::from_utf8_lossy(&rerun.stderr));
+    assert!(
+        rerun.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
 
     let claude: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join(".claude/settings.json")).unwrap()).unwrap();
-    assert_eq!(claude["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        serde_json::from_str(&std::fs::read_to_string(root.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(claude["hooks"]["PostToolUse"].as_array().unwrap().len(), 2);
     assert_eq!(claude["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
 
     let codex: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join(".codex/hooks.json")).unwrap()).unwrap();
-    assert_eq!(codex["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        serde_json::from_str(&std::fs::read_to_string(root.join(".codex/hooks.json")).unwrap())
+            .unwrap();
+    assert_eq!(codex["hooks"]["PostToolUse"].as_array().unwrap().len(), 2);
     assert_eq!(codex["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
 
     let agy_after: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join(".agents/hooks.json")).unwrap()).unwrap();
-    assert!(agy_after.get("custom").is_some(), "custom agy hook must be preserved");
+        serde_json::from_str(&std::fs::read_to_string(root.join(".agents/hooks.json")).unwrap())
+            .unwrap();
+    assert!(
+        agy_after.get("custom").is_some(),
+        "custom agy hook must be preserved"
+    );
     assert_eq!(agy_after["loki"]["PreToolUse"].as_array().unwrap().len(), 2);
 }
 
@@ -120,7 +149,13 @@ fn protect_refuses_hygiene_note_once() {
         "tool_name": "Write",
         "tool_input": {"file_path": "load.js", "content": content}
     });
-    let args = ["--root", root.to_str().unwrap(), "protect", "--harness", "claude"];
+    let args = [
+        "--root",
+        root.to_str().unwrap(),
+        "protect",
+        "--harness",
+        "claude",
+    ];
 
     let first = run_with_stdin(&args, &payload);
     let refusal = String::from_utf8_lossy(&first.stderr);
@@ -129,7 +164,12 @@ fn protect_refuses_hygiene_note_once() {
 
     let second = run_with_stdin(&args, &payload);
     let report = String::from_utf8_lossy(&second.stdout);
-    assert_eq!(second.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&second.stderr));
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
     assert!(report.contains("load.js:2: loki/"), "stdout: {report}");
 }
 
@@ -151,10 +191,22 @@ fn agy_hooks_context_protect_hook_and_shell() {
 
     // SessionStart context
     let ctx = Command::new(loki_bin())
-        .args(["context", "--root", root_s, "--event", "SessionStart", "--host", "agy"])
+        .args([
+            "context",
+            "--root",
+            root_s,
+            "--event",
+            "SessionStart",
+            "--host",
+            "agy",
+        ])
         .output()
         .unwrap();
-    assert!(ctx.status.success(), "stderr: {}", String::from_utf8_lossy(&ctx.stderr));
+    assert!(
+        ctx.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ctx.stderr)
+    );
     let ctx_json: serde_json::Value = serde_json::from_slice(&ctx.stdout).unwrap();
     let msg = ctx_json["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
@@ -178,7 +230,12 @@ fn agy_hooks_context_protect_hook_and_shell() {
     assert!(deny_out.status.success());
     let deny_json: serde_json::Value = serde_json::from_slice(&deny_out.stdout).unwrap();
     assert_eq!(deny_json["decision"], "deny");
-    assert!(deny_json["reason"].as_str().unwrap().contains("loki/secret"));
+    assert!(
+        deny_json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("loki/secret")
+    );
 
     // PreToolUse edit_file secret -> exit 0 + decision deny
     let edit_deny = run_with_stdin(
@@ -216,7 +273,12 @@ fn agy_hooks_context_protect_hook_and_shell() {
     assert!(prot_deny.status.success());
     let prot_json: serde_json::Value = serde_json::from_slice(&prot_deny.stdout).unwrap();
     assert_eq!(prot_json["decision"], "deny");
-    assert!(prot_json["reason"].as_str().unwrap().contains("protected file"));
+    assert!(
+        prot_json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("protected file")
+    );
 
     // PreToolUse clean write_file -> exit 0 + decision allow
     let allow_out = run_with_stdin(
@@ -281,7 +343,12 @@ fn agy_hooks_context_protect_hook_and_shell() {
     assert!(sh_deny.status.success());
     let sh_deny_json: serde_json::Value = serde_json::from_slice(&sh_deny.stdout).unwrap();
     assert_eq!(sh_deny_json["decision"], "deny");
-    assert!(sh_deny_json["reason"].as_str().unwrap().contains("destructive Git"));
+    assert!(
+        sh_deny_json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("destructive Git")
+    );
 }
 
 #[test]
@@ -364,7 +431,13 @@ fn protect_blocks_secret_and_xss_and_allows_clean_code() {
         }
     });
     let mut child = Command::new(loki_bin())
-        .args(["--root", root.to_str().unwrap(), "protect", "--harness", "claude"])
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "protect",
+            "--harness",
+            "claude",
+        ])
         .env("LOKI_DAEMON", "0")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -389,7 +462,11 @@ fn slop_and_hygiene_json_run_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
-    std::fs::write(root.join("app.py"), "def add(a: int, b: int) -> int:\n    return a + b\n").unwrap();
+    std::fs::write(
+        root.join("app.py"),
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    .unwrap();
     let init = Command::new(loki_bin())
         .args(["init", "--minimal", "--dir", root.to_str().unwrap()])
         .output()
@@ -402,7 +479,11 @@ fn slop_and_hygiene_json_run_cleanly() {
         .args(["--root", root.to_str().unwrap(), "slop", "--json"])
         .output()
         .unwrap();
-    assert!(slop.status.success(), "stderr: {}", String::from_utf8_lossy(&slop.stderr));
+    assert!(
+        slop.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&slop.stderr)
+    );
     let parsed: serde_json::Value = serde_json::from_slice(&slop.stdout).unwrap();
     assert_eq!(parsed["current"]["index"], 0);
 
@@ -410,7 +491,11 @@ fn slop_and_hygiene_json_run_cleanly() {
         .args(["--root", root.to_str().unwrap(), "hygiene", "--json"])
         .output()
         .unwrap();
-    assert!(hyg.status.success(), "stderr: {}", String::from_utf8_lossy(&hyg.stderr));
+    assert!(
+        hyg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&hyg.stderr)
+    );
     let parsed: serde_json::Value = serde_json::from_slice(&hyg.stdout).unwrap();
     assert_eq!(parsed["findings"].as_array().unwrap().len(), 0);
 }
@@ -427,11 +512,19 @@ fn init_installs_strict_policy_and_shell_writes_for_every_harness() {
         .args(["init", "--dir", root.to_str().unwrap()])
         .output()
         .expect("loki init runs");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let policy: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join(".loki/loki.json")).unwrap()).unwrap();
-    assert_eq!(policy["slop"]["block"], true, "init must enable strict slop.block by default");
+        serde_json::from_str(&std::fs::read_to_string(root.join(".loki/loki.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        policy["slop"]["block"], true,
+        "init must enable strict slop.block by default"
+    );
 
     for (rel, harness, ptr) in [
         (".claude/settings.json", "claude", "/hooks/PreToolUse"),
@@ -452,7 +545,10 @@ fn init_installs_strict_policy_and_shell_writes_for_every_harness() {
 
     for rel in [".pi/extensions/loki.ts", ".loki/loki-shim.ts"] {
         let shim = std::fs::read_to_string(root.join(rel)).unwrap();
-        assert!(shim.contains("shell-writes"), "{rel} missing shell-writes guard");
+        assert!(
+            shim.contains("shell-writes"),
+            "{rel} missing shell-writes guard"
+        );
     }
 
     // Managed-dir rewrite must also handle the default shell-writes entries cleanly.
@@ -634,7 +730,9 @@ fn hook_runs_hygiene_for_every_harness() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let combined = format!("{stdout}\n{stderr}");
         assert!(
-            combined.contains("hygiene") || combined.contains("swallowed") || combined.contains("loki/"),
+            combined.contains("hygiene")
+                || combined.contains("swallowed")
+                || combined.contains("loki/"),
             "{harness} hook should report hygiene/anti-slop findings, got stdout={stdout} stderr={stderr}"
         );
     }
@@ -657,7 +755,8 @@ fn agy_post_tool_spool_drains_on_pre_and_post_invocation() {
 
     // Verify agy-hooks.json wires PreInvocation and PostInvocation.
     let agy_cfg: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join(".agents/hooks.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(root.join(".agents/hooks.json")).unwrap())
+            .unwrap();
     assert!(agy_cfg["loki"]["PreInvocation"].is_array());
     assert!(agy_cfg["loki"]["PostInvocation"].is_array());
 
@@ -709,7 +808,15 @@ fn agy_post_tool_spool_drains_on_pre_and_post_invocation() {
 
     // 2. PreInvocation drains the spool into injectSteps.systemMessage.
     let pre_inv = run_with_home(
-        &["context", "--root", root_s, "--event", "PreInvocation", "--host", "agy"],
+        &[
+            "context",
+            "--root",
+            root_s,
+            "--event",
+            "PreInvocation",
+            "--host",
+            "agy",
+        ],
         &serde_json::json!({ "conversationId": conv_id }),
     );
     assert!(pre_inv.status.success());
@@ -721,7 +828,15 @@ fn agy_post_tool_spool_drains_on_pre_and_post_invocation() {
 
     // Second PreInvocation without new edits is empty.
     let pre_inv2 = run_with_home(
-        &["context", "--root", root_s, "--event", "PreInvocation", "--host", "agy"],
+        &[
+            "context",
+            "--root",
+            root_s,
+            "--event",
+            "PreInvocation",
+            "--host",
+            "agy",
+        ],
         &serde_json::json!({ "conversationId": conv_id }),
     );
     assert_eq!(
@@ -731,7 +846,15 @@ fn agy_post_tool_spool_drains_on_pre_and_post_invocation() {
 
     // 3. PostInvocation sees unresolved blocking failure and forces continuation once.
     let post_inv = run_with_home(
-        &["context", "--root", root_s, "--event", "PostInvocation", "--host", "agy"],
+        &[
+            "context",
+            "--root",
+            root_s,
+            "--event",
+            "PostInvocation",
+            "--host",
+            "agy",
+        ],
         &serde_json::json!({ "conversationId": conv_id }),
     );
     let post_inv_json: serde_json::Value = serde_json::from_slice(&post_inv.stdout).unwrap();
@@ -745,7 +868,15 @@ fn agy_post_tool_spool_drains_on_pre_and_post_invocation() {
 
     // Second PostInvocation does not infinite-loop.
     let post_inv2 = run_with_home(
-        &["context", "--root", root_s, "--event", "PostInvocation", "--host", "agy"],
+        &[
+            "context",
+            "--root",
+            root_s,
+            "--event",
+            "PostInvocation",
+            "--host",
+            "agy",
+        ],
         &serde_json::json!({ "conversationId": conv_id }),
     );
     assert_eq!(
@@ -765,7 +896,15 @@ fn agy_post_tool_spool_drains_on_pre_and_post_invocation() {
     );
     assert!(clean_post.status.success());
     let post_inv3 = run_with_home(
-        &["context", "--root", root_s, "--event", "PostInvocation", "--host", "agy"],
+        &[
+            "context",
+            "--root",
+            root_s,
+            "--event",
+            "PostInvocation",
+            "--host",
+            "agy",
+        ],
         &serde_json::json!({ "conversationId": conv_id }),
     );
     assert_eq!(

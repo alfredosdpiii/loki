@@ -11,8 +11,12 @@ const COMMANDS: [&str; 3] = ["shell", "shell-writes", "explain"];
 
 fn usage(command: &str) -> &'static str {
     match command {
-        "shell" => "usage: loki shell [-h] --harness {agy,claude,codex,factory,omp,pi} [--record]",
-        "shell-writes" => "usage: loki shell-writes [-h] [--harness {agy,claude,codex,factory,omp,pi,ultron}]",
+        "shell" => {
+            "usage: loki shell [-h] --harness {agy,claude,codex,cursor,factory,omp,opencode,pi,windsurf} [--record]"
+        }
+        "shell-writes" => {
+            "usage: loki shell-writes [-h] [--harness {agy,claude,codex,cursor,factory,omp,opencode,pi,ultron,windsurf}]"
+        }
         _ => "usage: loki explain [-h] [--limit LIMIT]",
     }
 }
@@ -32,7 +36,8 @@ fn read_payload() -> Result<Value, CheckError> {
     if raw.chars().count() > 4 * 1024 * 1024 {
         return Err(CheckError::Value("shell envelope exceeds 4 MiB".into()));
     }
-    let payload: Value = serde_json::from_str(&raw).map_err(|e| CheckError::Value(e.to_string()))?;
+    let payload: Value =
+        serde_json::from_str(&raw).map_err(|e| CheckError::Value(e.to_string()))?;
     if !payload.is_object() {
         return Err(CheckError::Value("invalid shell envelope".into()));
     }
@@ -52,13 +57,25 @@ struct ParsedArgs {
     limit: i64,
 }
 
-fn parse_choice(command: &str, value: Option<String>, choices: &[&str]) -> Result<String, ExitCode> {
+fn parse_choice(
+    command: &str,
+    value: Option<String>,
+    choices: &[&str],
+) -> Result<String, ExitCode> {
     let Some(value) = value else {
-        return Err(arg_error(command, "argument --harness: expected one argument"));
+        return Err(arg_error(
+            command,
+            "argument --harness: expected one argument",
+        ));
     };
     if !choices.contains(&value.as_str()) {
-        let listed = choices.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
-        let message = format!("argument --harness: invalid choice: '{value}' (choose from {listed})");
+        let listed = choices
+            .iter()
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message =
+            format!("argument --harness: invalid choice: '{value}' (choose from {listed})");
         return Err(arg_error(command, &message));
     }
     Ok(value)
@@ -66,11 +83,17 @@ fn parse_choice(command: &str, value: Option<String>, choices: &[&str]) -> Resul
 
 fn parse_limit(command: &str, value: Option<String>) -> Result<i64, ExitCode> {
     let Some(value) = value else {
-        return Err(arg_error(command, "argument --limit: expected one argument"));
+        return Err(arg_error(
+            command,
+            "argument --limit: expected one argument",
+        ));
     };
-    py::strip(&value)
-        .parse::<i64>()
-        .map_err(|_| arg_error(command, &format!("argument --limit: invalid int value: '{value}'")))
+    py::strip(&value).parse::<i64>().map_err(|_| {
+        arg_error(
+            command,
+            &format!("argument --limit: invalid int value: '{value}'"),
+        )
+    })
 }
 
 fn parse_option(
@@ -81,9 +104,14 @@ fn parse_option(
     limit: &mut i64,
 ) -> Result<(), ExitCode> {
     let choices: &[&str] = if command == "shell" {
-        &["agy", "claude", "codex", "factory", "omp", "pi"]
+        &[
+            "agy", "claude", "codex", "cursor", "factory", "omp", "opencode", "pi", "windsurf",
+        ]
     } else {
-        &["agy", "claude", "codex", "factory", "omp", "pi", "ultron"]
+        &[
+            "agy", "claude", "codex", "cursor", "factory", "omp", "opencode", "pi", "ultron",
+            "windsurf",
+        ]
     };
     match (command, item) {
         ("shell" | "shell-writes", "--harness") => {
@@ -153,7 +181,10 @@ fn report_agy_shell(result: Result<Option<String>, CheckError>) -> ExitCode {
         println!("{}", py::dumps(&serde_json::json!({"decision": "allow"})));
     } else {
         let reason = stderr.trim_end_matches('\n');
-        println!("{}", py::dumps(&serde_json::json!({"decision": "deny", "reason": reason})));
+        println!(
+            "{}",
+            py::dumps(&serde_json::json!({"decision": "deny", "reason": reason}))
+        );
         eprint!("{stderr}");
     }
     ExitCode::SUCCESS

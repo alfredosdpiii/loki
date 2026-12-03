@@ -1103,13 +1103,23 @@ pub fn previewed(
     notes
 }
 
-/// A note without its line number, so the same finding still matches after the lines above it move.
-fn refusal_key(note: &str) -> String {
+/// Normalizes a finding to `(path, rule, symbol)` so volatile numbers (line numbers, energy
+/// scores, deltas) do not reset refusal memory on minor edits.
+pub fn refusal_key(note: &str) -> String {
     let Some((head, rest)) = note.split_once(": loki/") else {
         return note.to_string();
     };
-    let name = head.rsplit_once(':').map_or(head, |(name, _)| name);
-    format!("{name}: loki/{rest}")
+    let path = head.rsplit_once(':').map_or(head, |(name, _)| name).trim();
+    let rule_end = rest
+        .find(|c: char| c == ':' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let rule = &rest[..rule_end];
+    let after_rule = &rest[rule_end..];
+    let symbol = after_rule
+        .split_once('`')
+        .and_then(|(_, tail)| tail.split_once('`').map(|(sym, _)| sym.trim()))
+        .unwrap_or("");
+    format!("{path}|loki/{rule}|{symbol}")
 }
 
 /// Splits `notes` into those refused for the first time, recorded in the Git directory's `loki-hygiene-refused`,
@@ -1131,8 +1141,8 @@ pub fn first_refusals(
     let (repeated, fresh): (Vec<String>, Vec<String>) = notes
         .into_iter()
         .partition(|note| known.contains(refusal_key(note).as_str()));
-    crate::telemetry::record_notes(&git_dir_path, &fresh, "fired");
-    crate::telemetry::record_notes(&git_dir_path, &repeated, "bypassed");
+    crate::telemetry::record_notes_with_stage(&git_dir_path, &fresh, "protect", "blocked");
+    crate::telemetry::record_notes_with_stage(&git_dir_path, &repeated, "protect", "bypassed");
     let added: String = fresh.iter().map(|note| refusal_key(note) + "\n").collect();
     let saved = std::fs::OpenOptions::new()
         .create(true)

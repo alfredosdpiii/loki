@@ -6,7 +6,7 @@ use std::path::Path;
 
 pub type Config = Map<String, Value>;
 
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "approved_dependencies",
     "architecture",
     "commands",
@@ -16,10 +16,45 @@ const KEYS: [&str; 12] = [
     "protected_extra",
     "typescript_check",
     "rule_packs",
+    "rules",
     "elixir_security",
     "shell_commands",
     "slop",
 ];
+
+/// Tier-0 immutable rules that must always block and can never be demoted via `rules.warn`.
+pub const IMMUTABLE_RULES: [&str; 12] = [
+    "loki/secret",
+    "loki/conflict-marker",
+    "loki/gh-actions-injection",
+    "loki/protected-path",
+    "loki/arch-boundary",
+    "loki/banned-package",
+    "loki/shell-command",
+    "loki/git-safety",
+    "loki/supply-chain",
+    "loki/sobelow-high",
+    "loki/security",
+    "loki/path-escape",
+];
+
+const IMMUTABLE_PREFIXES: [&str; 9] = [
+    "loki/secret",
+    "loki/security",
+    "loki/protected",
+    "loki/arch-",
+    "loki/shell-",
+    "loki/banned-package",
+    "loki/sobelow-high",
+    "loki/gh-actions-",
+    "loki/conflict-marker",
+];
+
+/// Returns true when `rule` belongs to Tier 0 and cannot be demoted to warning-only mode.
+pub fn is_immutable_rule(rule: &str) -> bool {
+    let r = rule.trim().trim_end_matches(':');
+    IMMUTABLE_RULES.contains(&r) || IMMUTABLE_PREFIXES.iter().any(|p| r.starts_with(p))
+}
 pub const RULE_PACKS: [&str; 5] = ["core", "python", "typescript", "phoenix", "shell"];
 const SECURITY_LEVELS: [&str; 4] = ["none", "low", "medium", "high"];
 const COMMAND_GROUPS: [&str; 4] = ["contract", "property", "differential", "mutation"];
@@ -422,9 +457,39 @@ pub fn latency_budget_ms(config: &Config) -> u64 {
         .unwrap_or(3000)
 }
 
+/// Returns rules explicitly demoted to warning-only mode via `rules.warn`, rejecting Tier-0 rules.
+pub fn rules_warn(config: &Config) -> Result<Vec<String>, String> {
+    let Some(raw) = config.get("rules") else {
+        return Ok(Vec::new());
+    };
+    let obj = raw
+        .as_object()
+        .filter(|m| m.keys().all(|k| k == "warn"))
+        .ok_or_else(|| "loki: rules must be an object with optional `warn` list".to_string())?;
+    let Some(warn) = obj.get("warn") else {
+        return Ok(Vec::new());
+    };
+    if !string_list(warn) {
+        return Err("loki: rules.warn must be a list of nonempty strings".into());
+    }
+    let mut out = Vec::new();
+    for item in warn.as_array().into_iter().flatten() {
+        if let Some(rule) = item.as_str() {
+            if is_immutable_rule(rule) {
+                return Err(format!(
+                    "loki: Tier-0 immutable rule cannot be demoted in rules.warn: {rule}"
+                ));
+            }
+            out.push(rule.to_string());
+        }
+    }
+    Ok(out)
+}
+
 fn validate_policies(config: &Config) -> Result<(), String> {
     protected_patterns(config)?;
     rule_packs(config)?;
+    rules_warn(config)?;
     security_policy(config)?;
     shell_permissions(config)?;
     slop_block(config)?;

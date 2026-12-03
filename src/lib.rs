@@ -25,6 +25,7 @@ pub mod elixir;
 pub mod evidence;
 pub mod extrarules;
 pub mod git;
+pub mod graph_jepa;
 pub mod hook;
 pub mod hygiene;
 pub mod hygiene_model;
@@ -35,7 +36,9 @@ pub mod jepa;
 pub mod jsrules;
 pub mod langrules;
 pub mod learned;
+pub mod mutate;
 pub mod nits;
+pub mod preread;
 pub mod proc;
 pub mod project;
 pub mod py;
@@ -341,8 +344,13 @@ pub fn finding_key(root: &Path, finding: &str) -> (String, String) {
 fn is_known_preview_tool(harness: &str, name: &str) -> bool {
     matches!(
         (harness, name),
-        ("claude" | "codex", "Write" | "Edit")
-            | ("claude", "MultiEdit")
+        ("claude" | "codex" | "cursor", "Write" | "Edit")
+            | ("claude" | "cursor", "MultiEdit")
+            | (
+                "windsurf",
+                "Write" | "Edit" | "write_to_file" | "replace_file_content"
+            )
+            | ("opencode", "Write" | "Edit" | "write" | "edit")
             | ("factory", "Create" | "Edit")
             | ("agy", "write_file" | "edit_file")
             | ("pi", "write" | "edit")
@@ -355,12 +363,12 @@ fn extract_write_content(
     data: &Map<String, Value>,
     harness: &str,
 ) -> Result<Option<String>, CheckError> {
-    let key = if harness == "agy" {
-        "Content"
-    } else {
-        "content"
+    let raw = match harness {
+        "agy" => data.get("Content"),
+        "windsurf" => data.get("content").or_else(|| data.get("CodeContent")),
+        _ => data.get("content"),
     };
-    let text = match data.get(key) {
+    let text = match raw {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(s)) => s.clone(),
         Some(_) => return Err(CheckError::Value("preview content must be text".into())),
@@ -415,6 +423,32 @@ fn apply_preview_edit(
     }))
 }
 
+fn preview_edit_fields(
+    harness: &str,
+    data: &Map<String, Value>,
+) -> (&'static str, &'static str, &'static str) {
+    match harness {
+        "pi" => ("oldText", "newText", "replace_all"),
+        "factory" => ("old_str", "new_str", "change_all"),
+        "agy" => ("Target", "Replacement", "*"),
+        "windsurf" if !data.contains_key("old_string") => {
+            ("TargetContent", "ReplacementContent", "AllowMultiple")
+        }
+        "opencode" if !data.contains_key("old_string") => ("oldString", "newString", "replaceAll"),
+        _ => ("old_string", "new_string", "replace_all"),
+    }
+}
+
+fn preview_multi_key(harness: &str, name: &str, data: &Map<String, Value>) -> Option<&'static str> {
+    if name == "MultiEdit" {
+        Some("edits")
+    } else if harness == "agy" && name == "edit_file" && data.contains_key("Edits") {
+        Some("Edits")
+    } else {
+        None
+    }
+}
+
 fn apply_preview_edits(
     old: &str,
     data: &Map<String, Value>,
@@ -423,24 +457,18 @@ fn apply_preview_edits(
     deadline: proc::Deadline,
 ) -> Result<Option<String>, CheckError> {
     let single = [Value::Object(data.clone())];
-    let edits: &[Value] = if name == "MultiEdit" {
-        match data.get("edits") {
+    let edits: &[Value] = match preview_multi_key(harness, name, data) {
+        Some(key) => match data.get(key) {
             Some(Value::Array(items)) if (1..=256).contains(&items.len()) => items,
             _ => {
                 return Err(CheckError::Value(
                     "edit preview requires 1 to 256 edits".into(),
                 ));
             }
-        }
-    } else {
-        &single
+        },
+        None => &single,
     };
-    let fields = match harness {
-        "pi" => ("oldText", "newText", "replace_all"),
-        "factory" => ("old_str", "new_str", "change_all"),
-        "agy" => ("Target", "Replacement", "*"),
-        _ => ("old_string", "new_string", "replace_all"),
-    };
+    let fields = preview_edit_fields(harness, data);
     let mut content = old.to_string();
     for edit in edits {
         deadline.timeout()?;
@@ -489,7 +517,10 @@ fn compute_preview_content(
     harness: &str,
     deadline: proc::Deadline,
 ) -> Result<Option<String>, CheckError> {
-    if matches!(name, "Write" | "Create" | "write" | "write_file") {
+    if matches!(
+        name,
+        "Write" | "Create" | "write" | "write_file" | "write_to_file"
+    ) {
         return extract_write_content(old, data, harness);
     }
     if before.is_none() {
@@ -769,17 +800,24 @@ fn preview_hygiene(
     let mut symbol_notes = Vec::new();
     for (name, before, after) in changes {
         for finding in arch::check_architecture(config, name, before, after) {
-            violations.push(format!("{name}:{}: {}: {}", finding.line, finding.rule, finding.message));
+            violations.push(format!(
+                "{name}:{}: {}: {}",
+                finding.line, finding.rule, finding.message
+            ));
         }
         for finding in symbols::check_duplicate_symbols(root, name, before, after) {
-            symbol_notes.push(format!("{name}:{}: {}: {}", finding.line, finding.rule, finding.message));
+            symbol_notes.push(format!(
+                "{name}:{}: {}: {}",
+                finding.line, finding.rule, finding.message
+            ));
         }
     }
 
     let level = hygiene::level(std::env::var(hygiene::HYGIENE_ENV).ok().as_deref(), config);
-    let (gaps, mut notes): (Vec<String>, Vec<String>) = hygiene::previewed(changes, level, deadline)
-        .into_iter()
-        .partition(|note| note.starts_with(run::NOT_CHECKED));
+    let (gaps, mut notes): (Vec<String>, Vec<String>) =
+        hygiene::previewed(changes, level, deadline)
+            .into_iter()
+            .partition(|note| note.starts_with(run::NOT_CHECKED));
     notes.extend(symbol_notes);
     let (fresh, repeated) = hygiene::first_refusals(root, notes, deadline);
     if !fresh.is_empty() {
@@ -1101,6 +1139,9 @@ fn supported_harness_tools(harness: &str) -> &'static [&'static str] {
     match harness {
         "claude" => &["Write", "Edit", "MultiEdit", "NotebookEdit"],
         "codex" => &["apply_patch", "Write", "Edit"],
+        "cursor" => &["Write", "Edit", "MultiEdit"],
+        "windsurf" => &["Edit", "Write", "write_to_file", "replace_file_content"],
+        "opencode" => &["Edit", "Write", "edit", "write", "patch"],
         "factory" => &["Create", "Edit", "ApplyPatch"],
         "agy" => &["write_file", "edit_file"],
         _ => &[],
@@ -1114,6 +1155,18 @@ fn raw_target_path<'a>(
 ) -> Option<&'a Value> {
     match (harness, tool_name) {
         ("agy", _) => input.get("Path").or_else(|| input.get("path")),
+        ("windsurf", _) => input
+            .get("file_path")
+            .or_else(|| input.get("TargetFile"))
+            .or_else(|| input.get("path")),
+        ("cursor", _) => input
+            .get("file_path")
+            .or_else(|| input.get("target_file"))
+            .or_else(|| input.get("path")),
+        ("opencode", _) => input
+            .get("file_path")
+            .or_else(|| input.get("filePath"))
+            .or_else(|| input.get("path")),
         (_, "NotebookEdit") => input
             .get("notebook_path")
             .or_else(|| input.get("file_path")),
@@ -1126,13 +1179,21 @@ fn extract_harness_target_paths(
     tool_name: &str,
     input: &Map<String, Value>,
 ) -> Result<Vec<String>, CheckError> {
-    if harness == "codex" && tool_name == "apply_patch" {
+    if (harness == "codex" && tool_name == "apply_patch")
+        || (harness == "opencode" && tool_name == "patch")
+    {
         let patch = input
             .get("command")
             .or_else(|| input.get("input"))
             .or_else(|| input.get("patch"))
             .unwrap_or(&Value::Null);
-        return patch_paths(patch);
+        if harness == "codex"
+            || patch
+                .as_str()
+                .is_some_and(|s| s.contains("*** Begin Patch"))
+        {
+            return patch_paths(patch);
+        }
     }
     match raw_target_path(harness, tool_name, input) {
         Some(Value::String(p)) if !p.is_empty() && !p.contains('\0') => Ok(vec![p.clone()]),

@@ -658,22 +658,31 @@ fn extract_shell_call<'a>(
     Ok((name, input))
 }
 
-fn validate_shell_envelope(payload: &Value, harness: &str) -> Result<(), CheckError> {
-    let names: &[&str] = match harness {
+fn supported_shell_tools(harness: &str) -> &'static [&'static str] {
+    match harness {
         "agy" => &["run_command"],
         "claude" => &["Bash"],
         "codex" => &["Bash", "exec_command", "shell"],
+        "cursor" => &["Bash", "Shell", "run_terminal_cmd"],
+        "windsurf" => &["Bash", "run_command"],
+        "opencode" => &["Bash", "bash"],
         "factory" => &["Execute"],
         _ => &["bash", "Bash"],
-    };
+    }
+}
+
+fn validate_shell_envelope(payload: &Value, harness: &str) -> Result<(), CheckError> {
+    let names = supported_shell_tools(harness);
     let (name, input) = extract_shell_call(payload, harness)?;
     if !names.contains(&name) {
         return Err(invalid("unexpected shell tool name"));
     }
-    const FIELDS: [&str; 24] = [
+    const FIELDS: [&str; 26] = [
         "command",
         "cmd",
         "workdir",
+        "cwd",
+        "Cwd",
         "login",
         "tty",
         "yield_time_ms",
@@ -705,12 +714,11 @@ fn validate_shell_envelope(payload: &Value, harness: &str) -> Result<(), CheckEr
 /// Extract the command JSON value from a shell hook envelope.
 pub fn shell_command<'a>(payload: &'a Value, harness: &str) -> Result<&'a Value, CheckError> {
     let (_, input) = extract_shell_call(payload, harness)?;
-    let value = if harness == "agy" {
-        input.get("CommandLine")
-    } else if harness == "codex" {
-        input.get("command").or_else(|| input.get("cmd"))
-    } else {
-        input.get("command")
+    let value = match harness {
+        "agy" => input.get("CommandLine"),
+        "codex" => input.get("command").or_else(|| input.get("cmd")),
+        "windsurf" => input.get("command").or_else(|| input.get("CommandLine")),
+        _ => input.get("command"),
     };
     Ok(value.unwrap_or(&Value::Null))
 }
@@ -731,6 +739,15 @@ fn raw_shell_cwd<'a>(payload: &'a Value, harness: &str) -> Option<&'a str> {
         .or_else(|| {
             (harness == "codex")
                 .then(|| payload.get("tool_input").and_then(|v| v.get("workdir")))
+                .flatten()
+        })
+        .or_else(|| {
+            (harness == "windsurf")
+                .then(|| {
+                    payload
+                        .get("tool_input")
+                        .and_then(|v| v.get("Cwd").or_else(|| v.get("cwd")))
+                })
                 .flatten()
         });
     raw.and_then(Value::as_str)

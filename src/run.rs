@@ -4,6 +4,7 @@
 use crate::config::{self, Config};
 use crate::{CheckError, MAX_VIOLATIONS, hook_report, protect_path, resolve};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// What a finished check found: findings that block, then warnings (advisories and `NOT CHECKED` notes, in the
@@ -168,7 +169,9 @@ fn has_typescript_target(targets: &[PathBuf]) -> bool {
     })
 }
 
-const SHAPE_BLOCK_ENERGY: f64 = 4.0;
+pub const SHAPE_BLOCK_ENERGY: f64 = 4.5;
+const THRASH_BACKOFF_WINDOW_SECS: u64 = 600;
+const THRASH_BACKOFF_MIN_EDITS: usize = 2;
 
 fn shape_anomaly_blocks(note: &str) -> bool {
     let Some((_, rest)) = note.split_once("loki/shape-anomaly: System-1 code-shape energy ") else {
@@ -195,8 +198,10 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 12] = [
     ": loki/banned-package:",
 ];
 
-fn always_blocks_note(note: &str) -> bool {
-    note.contains(": loki/arch-boundary:") || note.contains(": loki/banned-package:")
+fn is_tier0_note(note: &str) -> bool {
+    note.contains(": loki/arch-boundary:")
+        || note.contains(": loki/banned-package:")
+        || crate::telemetry::extract_rule_id(note).is_some_and(config::is_immutable_rule)
 }
 
 fn hygiene_rule_blocks(note: &str) -> bool {
@@ -205,17 +210,55 @@ fn hygiene_rule_blocks(note: &str) -> bool {
         .any(|rule| note.contains(rule))
 }
 
-fn partition_hygiene_notes(
+fn is_demoted_in_config(note: &str, warn_rules: &[String]) -> bool {
+    !is_tier0_note(note)
+        && crate::telemetry::extract_rule_id(note)
+            .is_some_and(|rule| warn_rules.iter().any(|w| w == rule))
+}
+
+fn is_tier2_thrash_demoted(note: &str, recent_edits: &HashMap<String, usize>) -> bool {
+    !is_tier0_note(note)
+        && crate::telemetry::extract_note_path(note)
+            .and_then(|path| recent_edits.get(path))
+            .is_some_and(|&count| count >= THRASH_BACKOFF_MIN_EDITS)
+}
+
+fn git_dir_for(root: &Path) -> Option<PathBuf> {
+    let raw = crate::git::git_output(
+        root,
+        &["rev-parse", "--absolute-git-dir"],
+        crate::proc::Deadline::after(2.0),
+        None,
+    )
+    .ok()?;
+    let text = String::from_utf8_lossy(&raw).trim().to_string();
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+/// 3-tier adaptive gating for hygiene notes:
+/// - Tier 0 (immutable) always blocks.
+/// - Tier 1/2 rules listed in `rules.warn` demote to warnings.
+/// - Tier 2 structural rules (`shape-anomaly >= 4.5` and sprawl rules) auto-demote to warnings
+///   when the file has `>= 2` recent edits in the last 10 minutes.
+pub fn partition_hygiene_notes_adaptive(
     notes: Vec<String>,
     block_slop: bool,
+    warn_rules: &[String],
+    recent_edits: &HashMap<String, usize>,
     messages: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) {
     for note in notes {
-        if always_blocks_note(&note)
-            || (block_slop && (shape_anomaly_blocks(&note) || hygiene_rule_blocks(&note)))
-        {
+        if is_tier0_note(&note) {
             messages.push(note);
+        } else if is_demoted_in_config(&note, warn_rules) {
+            warnings.push(note);
+        } else if block_slop && (shape_anomaly_blocks(&note) || hygiene_rule_blocks(&note)) {
+            if is_tier2_thrash_demoted(&note, recent_edits) {
+                warnings.push(note);
+            } else {
+                messages.push(note);
+            }
         } else {
             warnings.push(note);
         }
@@ -246,9 +289,30 @@ fn collect_written_hygiene(
         return Ok(());
     }
     let block_shape = config::slop_block(config).map_err(CheckError::Value)?;
-    partition_hygiene_notes(
-        crate::hygiene::written(root, &relatives, level),
+    let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
+    let recent_edits = git_dir_for(root)
+        .as_deref()
+        .map(|gd| crate::telemetry::recent_edit_counts(gd, THRASH_BACKOFF_WINDOW_SECS))
+        .unwrap_or_default();
+    let mut notes = crate::hygiene::written(root, &relatives, level);
+    for rel in &relatives {
+        if let Ok(after) = std::fs::read_to_string(root.join(rel)) {
+            let note = match crate::git::head_text(root, rel, crate::proc::Deadline::hook()) {
+                Ok(before) if !before.is_empty() => {
+                    crate::graph_jepa::check_graph_anomaly_diff(root, rel, &before, &after)
+                }
+                _ => crate::graph_jepa::check_graph_anomaly(root, rel, &after),
+            };
+            if let Some(n) = note {
+                notes.push(n);
+            }
+        }
+    }
+    partition_hygiene_notes_adaptive(
+        notes,
         block_shape,
+        &warn_rules,
+        &recent_edits,
         messages,
         warnings,
     );
@@ -275,8 +339,16 @@ fn collect_written_slop(
         warnings.extend(notes);
         return Ok(());
     }
+    let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
+    let recent_edits = git_dir_for(root)
+        .as_deref()
+        .map(|gd| crate::telemetry::recent_edit_counts(gd, THRASH_BACKOFF_WINDOW_SECS))
+        .unwrap_or_default();
     for note in notes {
-        if note.contains("NOT CHECKED") {
+        if note.contains("NOT CHECKED")
+            || is_demoted_in_config(&note, &warn_rules)
+            || is_tier2_thrash_demoted(&note, &recent_edits)
+        {
             warnings.push(note);
         } else {
             messages.push(note);
@@ -418,6 +490,30 @@ pub fn hook_violations(
             root, config, &targets, python, deadline, warnings,
         )?);
     }
+    let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
+    if !warn_rules.is_empty() {
+        let mut kept = Vec::with_capacity(messages.len());
+        for msg in messages {
+            if is_demoted_in_config(&msg, &warn_rules) {
+                warnings.push(msg);
+            } else {
+                kept.push(msg);
+            }
+        }
+        messages = kept;
+    }
+    if let Some(gd) = git_dir_for(root) {
+        crate::telemetry::record_notes_with_stage(&gd, &messages, "hook", "blocked");
+        let adv: Vec<String> = warnings
+            .iter()
+            .filter(|w| !w.starts_with(NOT_CHECKED))
+            .cloned()
+            .collect();
+        crate::telemetry::record_notes_with_stage(&gd, &adv, "hook", "warned");
+        if messages.is_empty() {
+            crate::telemetry::record_clean(&gd, "hook", paths);
+        }
+    }
     Ok(messages)
 }
 
@@ -477,26 +573,35 @@ pub fn protect_violations(
 
 #[cfg(test)]
 mod tests {
-    use super::partition_hygiene_notes;
+    use super::partition_hygiene_notes_adaptive;
+    use std::collections::HashMap;
 
     #[test]
     fn blocks_shape_and_positional_records() {
         let high_shape =
-            "app.py:12: loki/shape-anomaly: System-1 code-shape energy 4.25 (jepa 0.80σ)";
-        let low_shape =
-            "app.py:20: loki/shape-anomaly: System-1 code-shape energy 3.60 (jepa 0.30σ)";
+            "app.py:12: loki/shape-anomaly: System-1 code-shape energy 4.65 (jepa 0.80σ)";
+        let mid_shape =
+            "app.py:20: loki/shape-anomaly: System-1 code-shape energy 4.25 (jepa 0.30σ)";
         let positional = "pipe.py:10: loki/positional-record: positional tuple indexing on `node`";
         let dispatch = "pipe.py:72: loki/rebuilt-dispatch-table: dispatch table rebuilt";
         let sprawl = "pipe.py:14: loki/micro-helper-sprawl: added 3 single-use helpers";
         let thrash = "app.py:4: loki/edit-thrash: edited 4 times";
-        let notes = [high_shape, low_shape, positional, dispatch, sprawl, thrash]
+        let notes = [high_shape, mid_shape, positional, dispatch, sprawl, thrash]
             .map(String::from)
             .to_vec();
 
+        let empty_edits = HashMap::new();
         let (mut msgs, mut warns) = (Vec::new(), Vec::new());
-        partition_hygiene_notes(notes.clone(), true, &mut msgs, &mut warns);
+        partition_hygiene_notes_adaptive(
+            notes.clone(),
+            true,
+            &[],
+            &empty_edits,
+            &mut msgs,
+            &mut warns,
+        );
         assert_eq!(msgs.len(), 4);
-        assert!(msgs.iter().any(|m| m.contains("energy 4.25")));
+        assert!(msgs.iter().any(|m| m.contains("energy 4.65")));
         assert!(msgs.iter().any(|m| m.contains("loki/positional-record:")));
         assert!(
             msgs.iter()
@@ -504,11 +609,11 @@ mod tests {
         );
         assert!(msgs.iter().any(|m| m.contains("loki/micro-helper-sprawl:")));
         assert_eq!(warns.len(), 2);
-        assert!(warns.iter().any(|w| w.contains("energy 3.60")));
+        assert!(warns.iter().any(|w| w.contains("energy 4.25")));
         assert!(warns.iter().any(|w| w.contains("loki/edit-thrash:")));
 
         let (mut msgs, mut warns) = (Vec::new(), Vec::new());
-        partition_hygiene_notes(notes, false, &mut msgs, &mut warns);
+        partition_hygiene_notes_adaptive(notes, false, &[], &empty_edits, &mut msgs, &mut warns);
         assert!(msgs.is_empty());
         assert_eq!(warns.len(), 6);
     }

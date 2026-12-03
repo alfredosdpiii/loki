@@ -322,9 +322,7 @@ fn finalize_shape(name: String, line: usize, param_count: usize, body: &[&str]) 
     }
 }
 
-/// Extracts identifier-blind structural shape vectors for all production functions in `text`.
-pub fn extract_shapes(text: &str) -> Vec<FunctionShape> {
-    let lines = py::splitlines(text, false);
+fn extract_shape_spans(lines: &[&str]) -> Vec<(FunctionShape, usize, usize)> {
     let mut headers: Vec<(usize, String, usize)> = Vec::new();
     let mut stop = lines.len();
     for (i, raw) in lines.iter().enumerate() {
@@ -347,19 +345,25 @@ pub fn extract_shapes(text: &str) -> Vec<FunctionShape> {
                 break;
             }
         }
-        out.push(finalize_shape(
-            name.clone(),
-            start + 1,
-            *params,
-            &lines[*start..end],
+        out.push((
+            finalize_shape(name.clone(), start + 1, *params, &lines[*start..end]),
+            *start,
+            end,
         ));
     }
     out
 }
 
-/// Computes one-sided clean-manifold energy and top contributing shape axes.
-/// Simpler functions than the clean baseline always have 0 excess energy (zero false positives).
-pub fn score_shape(s: &FunctionShape) -> (f64, Vec<String>) {
+/// Extracts identifier-blind structural shape vectors for all production functions in `text`.
+pub fn extract_shapes(text: &str) -> Vec<FunctionShape> {
+    let lines = py::splitlines(text, false);
+    extract_shape_spans(&lines)
+        .into_iter()
+        .map(|(shape, _, _)| shape)
+        .collect()
+}
+
+fn score_shape_with_color(s: &FunctionShape, include_color: bool) -> (f64, Vec<String>) {
     if s.sloc < 10 {
         return (0.0, Vec::new());
     }
@@ -406,7 +410,7 @@ pub fn score_shape(s: &FunctionShape) -> (f64, Vec<String>) {
         .into_iter()
         .map(|(_, val, mu, sigma, label)| (((val - mu) / sigma).max(0.0), label))
         .collect();
-    if let Some(color_hit) = crate::color::color_energy(s.sloc, &s.color) {
+    if include_color && let Some(color_hit) = crate::color::color_energy(s.sloc, &s.color) {
         z_list.push(color_hit);
     }
     let sum_sq: f64 = z_list.iter().map(|(z, _)| z * z).sum();
@@ -421,6 +425,12 @@ pub fn score_shape(s: &FunctionShape) -> (f64, Vec<String>) {
     (energy, top_axes)
 }
 
+/// Computes one-sided clean-manifold energy and top contributing shape axes.
+/// Simpler functions than the clean baseline always have 0 excess energy (zero false positives).
+pub fn score_shape(s: &FunctionShape) -> (f64, Vec<String>) {
+    score_shape_with_color(s, true)
+}
+
 fn median(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -429,17 +439,14 @@ fn median(values: &mut [f64]) -> f64 {
     values[values.len() / 2]
 }
 
-/// Scores every function in `text` with real Code-JEPA latent energy + one-sided clean-manifold
-/// structural energy against the file's median function shape.
-pub fn judge_file(text: &str) -> Vec<ShapeJudgment> {
-    let shapes = extract_shapes(text);
+fn judge_shapes(shapes: &[FunctionShape], include_color: bool) -> Vec<ShapeJudgment> {
     let scored: Vec<(FunctionShape, f64, f64, Vec<String>)> = shapes
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let (base_e, axes) = score_shape(s);
+            let (base_e, axes) = score_shape_with_color(s, include_color);
             let jepa_z = if shapes.len() >= 2 && s.sloc >= 10 {
-                crate::jepa::score_jepa(&context_vector(&shapes, i), &shape_vector(s))
+                crate::jepa::score_jepa(&context_vector(shapes, i), &shape_vector(s))
             } else {
                 0.0
             };
@@ -465,14 +472,275 @@ pub fn judge_file(text: &str) -> Vec<ShapeJudgment> {
         .collect()
 }
 
+/// Scores every function in `text` with real Code-JEPA latent energy + one-sided clean-manifold
+/// structural energy against the file's median function shape.
+pub fn judge_file(text: &str) -> Vec<ShapeJudgment> {
+    let shapes = extract_shapes(text);
+    judge_shapes(&shapes, true)
+}
+
+/// Scores every function in `text`, exempting test files from the Sandi Metz `color` axis.
+pub fn judge_file_for_path(relative: &str, text: &str) -> Vec<ShapeJudgment> {
+    let shapes = extract_shapes(text);
+    judge_shapes(&shapes, !crate::hook::is_test_path(relative))
+}
+
+fn find_branch_cluster(body: &[&str], start_line: usize) -> Option<(usize, usize, usize)> {
+    let per_line: Vec<usize> = body
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || is_comment(trimmed) {
+                0
+            } else {
+                branch_count(trimmed)
+            }
+        })
+        .collect();
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut i = 0usize;
+    while i < per_line.len() {
+        if per_line[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        let mut run_end = i;
+        let mut total = 0usize;
+        let mut gap = 0usize;
+        while i < per_line.len() && gap <= 4 {
+            if per_line[i] > 0 {
+                total += per_line[i];
+                run_end = i;
+                gap = 0;
+            } else {
+                gap += 1;
+            }
+            i += 1;
+        }
+        let cand = (start_line + run_start, start_line + run_end, total);
+        if best.is_none_or(|b| cand.2 > b.2) {
+            best = Some(cand);
+        }
+    }
+    best.filter(|b| b.2 >= 2)
+}
+
+fn enclosing_control_keyword(
+    body: &[&str],
+    depths: &[usize],
+    idx: usize,
+    target_depth: usize,
+) -> &'static str {
+    const KWS: [(&str, &str); 9] = [
+        ("else if ", "else if"),
+        ("elif ", "elif"),
+        ("if ", "if"),
+        ("for ", "for"),
+        ("while ", "while"),
+        ("match ", "match"),
+        ("switch ", "switch"),
+        ("try", "try"),
+        ("with ", "with"),
+    ];
+    for i in (0..idx).rev() {
+        if depths[i] < target_depth {
+            let trimmed = body[i].trim();
+            for (prefix, label) in KWS {
+                if trimmed.starts_with(prefix) {
+                    return label;
+                }
+            }
+        }
+    }
+    "block"
+}
+
+fn find_deepest_nesting(
+    body: &[&str],
+    start_line: usize,
+) -> Option<(usize, usize, usize, &'static str)> {
+    let base_spaces = body.first().map_or(0, |l| indent_spaces(l));
+    let indent_unit = detect_indent_unit(body);
+    let depths: Vec<usize> = body
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || is_comment(trimmed) {
+                0
+            } else {
+                indent_spaces(raw).saturating_sub(base_spaces) / indent_unit
+            }
+        })
+        .collect();
+    let max_nest = depths.iter().copied().max().unwrap_or(0);
+    if max_nest < 3 {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < depths.len() {
+        if depths[i] < max_nest {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < depths.len() && depths[i] >= max_nest {
+            i += 1;
+        }
+        let run_end = i - 1;
+        if best.is_none_or(|(bs, be)| (run_end - run_start) > (be - bs)) {
+            best = Some((run_start, run_end));
+        }
+    }
+    let (s, e) = best?;
+    let kw = enclosing_control_keyword(body, &depths, s, max_nest);
+    Some((start_line + s, start_line + e, max_nest, kw))
+}
+
+fn normalize_code_line(raw: &str) -> String {
+    let masked = strip_string_literals(raw.trim());
+    masked.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_repeated_subblock(
+    body: &[&str],
+    start_line: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let norm: Vec<(usize, String)> = body
+        .iter()
+        .enumerate()
+        .filter_map(|(i, raw)| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || is_comment(trimmed)
+                || matches!(trimmed, "{" | "}" | ");" | "),")
+            {
+                return None;
+            }
+            Some((start_line + i, normalize_code_line(trimmed)))
+        })
+        .collect();
+    if norm.len() < 6 {
+        return None;
+    }
+    let mut seen: std::collections::HashMap<(String, String, String), (usize, usize, usize)> =
+        std::collections::HashMap::new();
+    for i in 0..=norm.len() - 3 {
+        let key = (
+            norm[i].1.clone(),
+            norm[i + 1].1.clone(),
+            norm[i + 2].1.clone(),
+        );
+        if let Some(&(first_idx, r1, r2)) = seen.get(&key) {
+            if i >= first_idx + 3 {
+                return Some((r1, r2, norm[i].0, norm[i + 2].0));
+            }
+        } else {
+            seen.insert(key, (i, norm[i].0, norm[i + 2].0));
+        }
+    }
+    None
+}
+
+/// Computes a concrete AST/structural refactor hint for a flagged function body.
+pub fn refactor_hotspot_hint(
+    body: &[&str],
+    start_line: usize,
+    dominant_axis: Option<&str>,
+) -> String {
+    let axis = dominant_axis
+        .and_then(|raw| raw.split('=').next())
+        .map(str::trim)
+        .unwrap_or("");
+    let branches = find_branch_cluster(body, start_line);
+    let nesting = find_deepest_nesting(body, start_line);
+    let repeated = find_repeated_subblock(body, start_line);
+    let sloc = body
+        .iter()
+        .filter(|raw| {
+            let t = raw.trim();
+            !t.is_empty() && !is_comment(t)
+        })
+        .count();
+    let span_start = start_line
+        .saturating_add(1)
+        .min(start_line + body.len().saturating_sub(1));
+    let span_end = start_line + body.len().saturating_sub(1);
+
+    match axis {
+        "nesting" => {
+            if let Some((d1, d2, n, kw)) = nesting {
+                return format!("invert guard or extract L{d1}-L{d2} (depth {n} in `{kw}`)");
+            }
+        }
+        "cc" | "branch_density" => {
+            if let Some((b1, b2, k)) = branches {
+                return format!(
+                    "extract branch chain L{b1}-L{b2} ({k} branches) into helper/table"
+                );
+            }
+        }
+        "sloc" => {
+            if let Some((r1, r2, r3, r4)) = repeated {
+                return format!("extract repeated block L{r1}-L{r2} & L{r3}-L{r4} into a helper");
+            }
+            return format!("extract L{span_start}-L{span_end} ({sloc} SLOC) into a helper");
+        }
+        "params" => {
+            let p = body
+                .first()
+                .and_then(|l| fn_header(l.trim()))
+                .map_or(0, |(_, c)| c);
+            if p > 0 {
+                return format!("group {p} params into a struct/options arg");
+            }
+            return "group parameters into a struct/options arg".into();
+        }
+        "long_lines" => {
+            if let Some((idx, _)) = body
+                .iter()
+                .enumerate()
+                .filter(|(_, raw)| !is_comment(raw.trim()))
+                .max_by_key(|(_, raw)| raw.len())
+            {
+                return format!("break chained expression at L{}", start_line + idx);
+            }
+        }
+        "mixed_abstraction" => {
+            return format!(
+                "extract literal config/table from L{span_start}-L{span_end} into constants"
+            );
+        }
+        _ => {}
+    }
+
+    if let Some((b1, b2, k)) = branches.filter(|b| b.2 >= 4) {
+        format!("extract branch chain L{b1}-L{b2} ({k} branches) into helper/table")
+    } else if let Some((d1, d2, n, kw)) = nesting {
+        format!("invert guard or extract L{d1}-L{d2} (depth {n} in `{kw}`)")
+    } else if let Some((r1, r2, r3, r4)) = repeated {
+        format!("extract repeated block L{r1}-L{r2} & L{r3}-L{r4} into a helper")
+    } else if let Some((b1, b2, k)) = branches {
+        format!("extract branch chain L{b1}-L{b2} ({k} branches) into helper/table")
+    } else {
+        "simplify nesting/branching or split helper".into()
+    }
+}
+
 /// Returns net-new System-1 code-shape anomaly notes for a `before -> after` diff.
 pub fn check_shape_anomalies(relative: &str, before: &str, after: &str) -> Vec<String> {
-    let old_energies: std::collections::HashMap<String, f64> = judge_file(before)
-        .into_iter()
-        .map(|j| (j.shape.name, j.energy))
-        .collect();
+    let include_color = !crate::hook::is_test_path(relative);
+    let old_energies: std::collections::HashMap<String, f64> =
+        judge_shapes(&extract_shapes(before), include_color)
+            .into_iter()
+            .map(|j| (j.shape.name, j.energy))
+            .collect();
+    let after_lines = py::splitlines(after, false);
+    let spans = extract_shape_spans(&after_lines);
+    let shapes: Vec<FunctionShape> = spans.iter().map(|(s, _, _)| s.clone()).collect();
     let mut notes = Vec::new();
-    for j in judge_file(after) {
+    for (j, (_, start, end)) in judge_shapes(&shapes, include_color).into_iter().zip(&spans) {
         let prev = old_energies.get(&j.shape.name).copied().unwrap_or(0.0);
         let regressed = j.energy >= ANOMALY_ENERGY_THRESHOLD
             && j.energy >= prev + 1.0
@@ -480,8 +748,13 @@ pub fn check_shape_anomalies(relative: &str, before: &str, after: &str) -> Vec<S
                 || j.energy >= ANOMALY_ENERGY_THRESHOLD + 1.2);
         if regressed {
             let axes = j.top_axes.join(", ");
+            let hint = refactor_hotspot_hint(
+                &after_lines[*start..*end],
+                j.shape.line,
+                j.top_axes.first().map(String::as_str),
+            );
             notes.push(format!(
-                "{relative}:{}: loki/shape-anomaly: System-1 code-shape energy {:.2} (jepa {:.2}σ, file delta +{:.2}) on `{}` [{axes}]; simplify nesting/branching or split helper",
+                "{relative}:{}: loki/shape-anomaly: System-1 code-shape energy {:.2} (jepa {:.2}σ, file delta +{:.2}) on `{}` [{axes}]; {hint}",
                 j.shape.line, j.energy, j.jepa_z, j.context_delta, j.shape.name
             ));
         }

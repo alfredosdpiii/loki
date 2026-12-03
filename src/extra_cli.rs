@@ -152,7 +152,7 @@ fn run_shape(root: &Path, args: &[String]) -> ExitCode {
         .into_iter()
         .filter_map(|rel| {
             let text = std::fs::read_to_string(root.join(&rel)).ok()?;
-            Some((rel, loki::shape::judge_file(&text)))
+            Some((rel.clone(), loki::shape::judge_file_for_path(&rel, &text)))
         })
         .collect();
     print!("{}", loki::shape::format_judgments(&items, as_json));
@@ -190,7 +190,64 @@ fn run_verify(root: &Path, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Dispatches `loki stats`, `loki fix`, `loki upgrade`, `loki shape`, and `loki verify`.
+/// Runs `loki audit-rules [-h] [--json] [--apply]`.
+pub fn cmd_audit_rules(root: &Path, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki audit-rules [-h] [--json] [--apply]\n\nAudit per-rule conversion, retry, thrash, and bypass rates and optionally demote noisy non-immutable rules to rules.warn."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let as_json = args.iter().any(|a| a == "--json");
+    let apply = args.iter().any(|a| a == "--apply");
+    let rows = git_dir_of(root)
+        .as_deref()
+        .map(|gd| loki::telemetry::audit_rules(root, gd))
+        .unwrap_or_default();
+    if apply {
+        match loki::telemetry::apply_audit_recommendations(root, &rows) {
+            Ok(added) if !as_json && !added.is_empty() => {
+                println!(
+                    "Demoted {} rule(s) to rules.warn in .loki/loki.json: {}",
+                    added.len(),
+                    added.join(", ")
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("loki audit-rules: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    print!("{}", loki::telemetry::format_audit_report(&rows, as_json));
+    ExitCode::SUCCESS
+}
+
+/// Runs `loki read-context [--harness H]` on stdin hook JSON.
+pub fn cmd_read_context(root: &Path, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki read-context [-h] [--harness claude|codex|agy]
+
+Emit a <=2-line structural context brief for a file just read."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let harness = args
+        .windows(2)
+        .find_map(|w| (w[0] == "--harness").then(|| w[1].as_str()))
+        .unwrap_or("claude");
+    let mut stdin_json = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin_json);
+    println!(
+        "{}",
+        loki::preread::run_read_context(root, harness, &stdin_json)
+    );
+    ExitCode::SUCCESS
+}
+
+/// Dispatches `loki stats`, `loki fix`, `loki upgrade`, `loki shape`, `loki verify`, `loki audit-rules`, and `loki read-context`.
 pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
     let (raw_root, idx) = parse_root_and_rest(argv);
     let cmd = argv.get(idx)?.as_str();
@@ -202,6 +259,8 @@ pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
         "upgrade" => Some(run_upgrade(&root, rest)),
         "shape" => Some(run_shape(&root, rest)),
         "verify" => Some(run_verify(&root, rest)),
+        "audit-rules" => Some(cmd_audit_rules(&root, rest)),
+        "read-context" => Some(cmd_read_context(&root, rest)),
         _ => None,
     }
 }

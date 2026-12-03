@@ -410,7 +410,7 @@ fn scan_brace_chunk(code: &str, depth: &mut usize, body: &mut String) -> bool {
     false
 }
 
-fn collect_brace_body(lines: &[&str], open_idx: usize, open_col: usize) -> Option<String> {
+fn collect_brace_body(lines: &[&str], open_idx: usize, open_col: usize) -> Option<(String, usize)> {
     let mut body = String::new();
     let mut depth = 1usize;
     let limit = (open_idx + 60).min(lines.len());
@@ -422,11 +422,34 @@ fn collect_brace_body(lines: &[&str], open_idx: usize, open_col: usize) -> Optio
             trimmed
         };
         if scan_brace_chunk(strip_line_comment_text(slice), &mut depth, &mut body) {
-            return Some(body);
+            return Some((body, open_idx + offset + 1));
         }
         body.push(' ');
     }
     None
+}
+
+fn extract_assign_var(trimmed: &str) -> Option<String> {
+    let lhs = trimmed.split_once('=')?.0.trim();
+    let lhs_no_type = lhs.split(':').next().unwrap_or(lhs).trim();
+    let ident = lhs_no_type
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .rfind(|part| !part.is_empty())?;
+    let first = ident.bytes().next()?;
+    (first.is_ascii_alphabetic() || first == b'_').then(|| ident.to_string())
+}
+
+fn to_upper_snake(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len() + 4);
+    let mut prev_lower = false;
+    for ch in ident.chars() {
+        if ch.is_ascii_uppercase() && prev_lower {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_uppercase());
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    out
 }
 
 fn split_top_level_entries(body: &str) -> Vec<&str> {
@@ -471,8 +494,8 @@ fn scan_dispatch_literal(
     open_idx: usize,
     open_col: usize,
     defined_fns: &HashSet<String>,
-) -> Option<usize> {
-    let body = collect_brace_body(lines, open_idx, open_col)?;
+) -> Option<(usize, usize)> {
+    let (body, end_line) = collect_brace_body(lines, open_idx, open_col)?;
     let entries = split_top_level_entries(&body);
     if entries.len() < 4 {
         return None;
@@ -480,10 +503,10 @@ fn scan_dispatch_literal(
     let all_callable = entries.iter().all(|entry| {
         entry_value_after_colon(entry).is_some_and(|val| is_callable_entry_value(val, defined_fns))
     });
-    all_callable.then_some(entries.len())
+    all_callable.then_some((entries.len(), end_line))
 }
 
-fn find_rebuilt_dispatch_tables(text: &str) -> Vec<(String, usize, usize)> {
+fn find_rebuilt_dispatch_tables(text: &str) -> Vec<(String, usize, usize, usize, Option<String>)> {
     let lines = py::splitlines(text, false);
     let defined_fns = collect_defined_fns(&lines);
     let mut cur_fn: Option<(String, usize)> = None;
@@ -507,9 +530,16 @@ fn find_rebuilt_dispatch_tables(text: &str) -> Vec<(String, usize, usize)> {
             continue;
         };
         if let Some(open_col) = brace_after_assign(trimmed)
-            && let Some(entries) = scan_dispatch_literal(&lines, idx, open_col, &defined_fns)
+            && let Some((entries, end_line)) =
+                scan_dispatch_literal(&lines, idx, open_col, &defined_fns)
         {
-            found.push((fn_name.clone(), idx + 1, entries));
+            found.push((
+                fn_name.clone(),
+                idx + 1,
+                end_line,
+                entries,
+                extract_assign_var(trimmed),
+            ));
         }
     }
     found
@@ -526,15 +556,23 @@ pub fn check_rebuilt_dispatch_tables(
     }
     let old_fns: HashSet<String> = find_rebuilt_dispatch_tables(before)
         .into_iter()
-        .map(|(name, _, _)| name)
+        .map(|(name, _, _, _, _)| name)
         .collect();
     find_rebuilt_dispatch_tables(after)
         .into_iter()
-        .filter(|(name, _, _)| !old_fns.contains(name))
-        .map(|(fn_name, line, entries)| {
-            let msg = format!(
-                "dispatch table ({entries} handlers) rebuilt in `{fn_name}`; hoist to module/class"
-            );
+        .filter(|(name, _, _, _, _)| !old_fns.contains(name))
+        .map(|(fn_name, line, end_line, entries, var)| {
+            let msg = match var {
+                Some(var_name) => {
+                    let const_name = to_upper_snake(&var_name);
+                    format!(
+                        "dispatch table `{var_name}` ({entries} handlers, L{line}-L{end_line}) rebuilt per call in `{fn_name}`; hoist to module-level `{const_name}`"
+                    )
+                }
+                None => format!(
+                    "dispatch table ({entries} handlers, L{line}-L{end_line}) rebuilt per call in `{fn_name}`; hoist to module-level constant"
+                ),
+            };
             DeadCodeFinding {
                 line,
                 rule: "loki/rebuilt-dispatch-table",

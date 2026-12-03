@@ -566,6 +566,9 @@ pub fn install_target(target: &str, force: bool) -> Result<(), InitError> {
     println!("Antigravity (agy): project hooks are installed in .agents/hooks.json.");
     println!("Codex: run /hooks and approve the project hooks.");
     println!("Factory: project hooks are installed in .factory/hooks.json.");
+    println!(
+        "Cursor / Windsurf / OpenCode: project hooks are installed in .cursor/, .windsurf/, .opencode/."
+    );
     println!("Pi: accept the project trust prompt.");
     println!("Claude Code and OMP: no trust action required.");
     println!(
@@ -730,6 +733,9 @@ fn write_managed_release(destination: &Path) -> Result<PathBuf, InitError> {
 }
 
 fn managed_fallback(operation: &str, harness: &str) -> &'static str {
+    if operation == "read-context" {
+        return "{ printf '{}\\n'; exit 0; }";
+    }
     if harness != "agy" {
         return "{ printf '%s\\n' 'loki: hook command failed' >&2; exit 2; }";
     }
@@ -758,6 +764,7 @@ fn rewrite_hook_handler(
         "context",
         "protect",
         "hook",
+        "read-context",
         "shell",
         "shell-writes",
         "verify",

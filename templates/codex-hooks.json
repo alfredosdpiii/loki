@@ -44,6 +44,17 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "matcher": "Read|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "R=\"$(git rev-parse --show-toplevel)\"; [ -f \"$R/.loki/loki.json\" ] || git -C \"$R\" cat-file -e HEAD:.loki/loki.json 2>/dev/null || [ -z \"$(git -C \"$R\" rev-list -1 --all -- .loki/loki.json 2>/dev/null)\" ] || { printf '{}\\n'; exit 0; }; loki --root \"$R\" read-context --harness codex || { printf '{}\\n'; exit 0; }",
+            "timeout": 5,
+            "additionalContextLimit": 500
+          }
+        ]
       }
     ],
     "Stop": [

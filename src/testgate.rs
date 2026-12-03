@@ -14,7 +14,7 @@ const MIN_COVERAGE_PCT: usize = 75;
 const MAX_STOP_RETRIES: usize = 2;
 const FAILURE_TAIL_LINES: usize = 20;
 
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("/test")
         || lower.starts_with("test/")
@@ -87,7 +87,7 @@ fn configured_contract_commands(config: &Config) -> Vec<Vec<String>> {
     cmds.iter().filter_map(parse_command_entry).collect()
 }
 
-fn python_pytest_cmd(root: &Path) -> Option<Vec<String>> {
+pub(crate) fn python_pytest_cmd(root: &Path) -> Option<Vec<String>> {
     for prefix in [".venv", "venv"] {
         let local = root.join(prefix).join("bin/pytest");
         if local.is_file() {
@@ -130,7 +130,7 @@ fn has_real_npm_test_script(root: &Path) -> bool {
     !script.trim().is_empty() && !script.contains("no test specified")
 }
 
-fn js_test_cmd(root: &Path) -> Option<Vec<String>> {
+pub(crate) fn js_test_cmd(root: &Path) -> Option<Vec<String>> {
     let vitest = root.join("node_modules/.bin/vitest");
     if vitest.is_file() {
         return Some(vec![vitest.to_string_lossy().into_owned(), "run".into()]);
@@ -395,6 +395,17 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
         )?;
         if blocking.is_empty() {
             run_optional_elixir_dialyzer(root, &changed, deadline, &mut blocking);
+        }
+        if blocking.is_empty() {
+            let mut_report = crate::mutate::verify_diff_mutations(
+                root,
+                config,
+                &changed,
+                &prod_changed,
+                deadline,
+            );
+            blocking.extend(mut_report.blocking);
+            warnings.extend(mut_report.warnings);
         }
     }
 

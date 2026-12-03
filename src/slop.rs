@@ -18,7 +18,9 @@ pub const SLOP_COMPLEXITY: i64 = 10;
 const CLONE_MIN_TOKENS: usize = 100;
 const CLONE_MIN_LINES: i64 = 3;
 const SLOP_WRITE_BUDGET: u64 = 2 * 1024 * 1024;
-const BRACE_LANGUAGES: [&str; 8] = ["java", "kotlin", "csharp", "c", "cpp", "swift", "scala", "php"];
+const BRACE_LANGUAGES: [&str; 8] = [
+    "java", "kotlin", "csharp", "c", "cpp", "swift", "scala", "php",
+];
 const EXACT_COMPLEXITY: [&str; 4] = ["python", "typescript", "go", "elixir"];
 const EXCLUDED_DIRECTORIES: [&str; 9] = [
     "vendor",
@@ -151,7 +153,8 @@ fn elixir_ruby_spans(masked: &Text) -> Vec<(String, usize, usize)> {
         let indent = head.group(&line_text, 1).unwrap_or("").chars().count();
         for other in index + 1..lines.len() {
             let candidate = lines[other];
-            let leading = candidate.chars().count() - candidate.trim_start_matches(py::is_space).chars().count();
+            let leading = candidate.chars().count()
+                - candidate.trim_start_matches(py::is_space).chars().count();
             if py::strip(candidate) == "end" && leading <= indent {
                 spans.push((name, offsets[index], offsets[other + 1]));
                 break;
@@ -192,7 +195,11 @@ fn brace_spans(masked: &Text, language: &str) -> Vec<(String, usize, usize)> {
             .find(|g| !g.is_empty())
             .unwrap_or("<anonymous>")
             .to_string();
-        if ["if", "for", "while", "switch", "catch", "function", "foreach"].contains(&name.as_str()) {
+        if [
+            "if", "for", "while", "switch", "catch", "function", "foreach",
+        ]
+        .contains(&name.as_str())
+        {
             continue;
         }
         spans.push((name, found.start(), matching_close(&masked.c, opening)));
@@ -201,12 +208,18 @@ fn brace_spans(masked: &Text, language: &str) -> Vec<(String, usize, usize)> {
 }
 
 re!(GO_DECISION, r"\bif\b|\bfor\b|\bcase\b|&&|\|\|");
-re!(RUST_DECISION, r"\bif\b|\bwhile\b|\bfor\b|=>|&&|\|\||\?(?![\w?])");
+re!(
+    RUST_DECISION,
+    r"\bif\b|\bwhile\b|\bfor\b|=>|&&|\|\||\?(?![\w?])"
+);
 re!(
     TS_DECISION,
     r"\bif\b|\bfor\b|\bwhile\b|\bcase\b|\bcatch\b|&&|\|\||\?\?|\?\.|\?(?![.?])"
 );
-re!(ELIXIR_DECISION, r"\bif\b|\bunless\b|->|&&|\|\||\band\b|\bor\b");
+re!(
+    ELIXIR_DECISION,
+    r"\bif\b|\bunless\b|->|&&|\|\||\band\b|\bor\b"
+);
 re!(
     RUBY_DECISION,
     r"\b(?:if|unless|elsif|while|until|for|when|rescue)\b|&&|\|\||\band\b|\bor\b"
@@ -279,7 +292,11 @@ fn span_metric(
 
 /// Approximate complexity for Go, Rust, Elixir, Ruby, brace languages and JS/TS
 /// without a compiler: functions found structurally on masked source.
-fn masked_functions(path: &str, text: &str, language: &str) -> Result<Vec<FunctionMetric>, CheckError> {
+fn masked_functions(
+    path: &str,
+    text: &str,
+    language: &str,
+) -> Result<Vec<FunctionMetric>, CheckError> {
     let masked = slop_mask(language, &Text::new(text))?;
     let spans = if language == "elixir" || language == "ruby" {
         elixir_ruby_spans(&masked)
@@ -599,7 +616,10 @@ fn parse_json_metrics(
     mask: fn(&Text) -> Text,
     extract: MetricExtractor,
 ) -> Option<Metrics> {
-    let lookup: HashMap<&str, &str> = texts.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let lookup: HashMap<&str, &str> = texts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let mut metrics = HashMap::new();
     for (name, functions) in report.as_object()? {
         let masked = mask(&Text::new(lookup.get(name.as_str())?));
@@ -641,7 +661,11 @@ fn extract_go_metric(item: &Value) -> Option<(String, i64, i64, i64, i64)> {
     ))
 }
 
-fn typescript_function_metrics(root: &Path, texts: &[(String, String)], deadline: Deadline) -> Option<Metrics> {
+fn typescript_function_metrics(
+    root: &Path,
+    texts: &[(String, String)],
+    deadline: Deadline,
+) -> Option<Metrics> {
     let compiler = crate::typescript::typescript_compiler(root)?;
     if texts.is_empty() {
         return None;
@@ -654,7 +678,14 @@ fn typescript_function_metrics(root: &Path, texts: &[(String, String)], deadline
     ];
     let input = py::dumps(&json_object(texts));
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let result = proc::run(&command, &cwd, Some(input.as_bytes()), &[], deadline.timeout().ok()?).ok()?;
+    let result = proc::run(
+        &command,
+        &cwd,
+        Some(input.as_bytes()),
+        &[],
+        deadline.timeout().ok()?,
+    )
+    .ok()?;
     if result.code != 0 {
         return None;
     }
@@ -721,8 +752,14 @@ fn go_function_metrics(texts: &[(String, String)], deadline: Deadline) -> Option
 }
 
 fn parse_elixir_metrics(stdout: &[u8], texts: &[(String, String)]) -> Option<Metrics> {
-    let lookup: HashMap<&str, &str> = texts.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let mut metrics: Metrics = texts.iter().map(|(name, _)| (name.clone(), vec![])).collect();
+    let lookup: HashMap<&str, &str> = texts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut metrics: Metrics = texts
+        .iter()
+        .map(|(name, _)| (name.clone(), vec![]))
+        .collect();
     let mut masks: HashMap<String, Text> = HashMap::new();
     for line in py::splitlines(&String::from_utf8_lossy(stdout), false) {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -775,7 +812,11 @@ fn elixir_function_metrics(texts: &[(String, String)], deadline: Deadline) -> Op
 }
 
 /// Parser-backed metrics for TS/JS, Go and Elixir, plus languages left approximate.
-fn exact_function_metrics(root: &Path, texts: &[(String, String)], deadline: Deadline) -> (Metrics, BTreeSet<String>) {
+fn exact_function_metrics(
+    root: &Path,
+    texts: &[(String, String)],
+    deadline: Deadline,
+) -> (Metrics, BTreeSet<String>) {
     let mut exact = HashMap::new();
     let mut approximate = BTreeSet::new();
     for language in ["typescript", "go", "elixir"] {
@@ -816,7 +857,9 @@ fn is_word(c: char) -> bool {
 fn scan_token(c: &[char], start: usize) -> Option<(usize, bool)> {
     let ch = c[start];
     if ch.is_ascii_alphabetic() || ch == '_' {
-        let end = (start + 1..c.len()).find(|&i| !is_word(c[i])).unwrap_or(c.len());
+        let end = (start + 1..c.len())
+            .find(|&i| !is_word(c[i]))
+            .unwrap_or(c.len());
         return Some((end, false));
     }
     if ch.is_numeric() {
@@ -834,7 +877,13 @@ fn scan_token(c: &[char], start: usize) -> Option<(usize, bool)> {
     (!py::is_space(ch)).then_some((start + 1, false))
 }
 
-fn classify_token(c: &[char], start: usize, end: usize, quoted: bool, keywords: &HashSet<&str>) -> String {
+fn classify_token(
+    c: &[char],
+    start: usize,
+    end: usize,
+    quoted: bool,
+    keywords: &HashSet<&str>,
+) -> String {
     let first = c[start];
     if first.is_alphabetic() || first == '_' {
         let symbol: String = c[start..end].iter().collect();
@@ -966,7 +1015,9 @@ fn build_token_runs(duplicates: &[Vec<(String, usize)>]) -> TokenRuns {
                     covered_tokens.len() - 1
                 }
             };
-            covered_tokens[entry].1.extend(*index..index + CLONE_MIN_TOKENS);
+            covered_tokens[entry]
+                .1
+                .extend(*index..index + CLONE_MIN_TOKENS);
         }
     }
     let mut run_of: HashMap<(String, usize), usize> = HashMap::new();
@@ -1042,7 +1093,10 @@ fn collect_clone_spans(
             let tokens = streams[path.as_str()];
             lines.push((path.clone(), tokens[*first].1, tokens[*last].1));
         }
-        if lines.iter().all(|(_, start, end)| end - start + 1 < CLONE_MIN_LINES) {
+        if lines
+            .iter()
+            .all(|(_, start, end)| end - start + 1 < CLONE_MIN_LINES)
+        {
             continue;
         }
         if let Some(focus) = focus
@@ -1051,7 +1105,10 @@ fn collect_clone_spans(
             continue;
         }
         for (path, start, end) in &lines {
-            covered.entry(path.clone()).or_default().extend(*start..=*end);
+            covered
+                .entry(path.clone())
+                .or_default()
+                .extend(*start..=*end);
         }
         lines.sort();
         spans.push(lines);
@@ -1061,7 +1118,10 @@ fn collect_clone_spans(
 }
 
 /// Normalized-token clones of at least 100 tokens and 3 lines.
-fn clone_lines(files: &[(String, String)], focus: Option<&HashSet<String>>) -> Result<Clones, CheckError> {
+fn clone_lines(
+    files: &[(String, String)],
+    focus: Option<&HashSet<String>>,
+) -> Result<Clones, CheckError> {
     let python: Vec<&str> = files
         .iter()
         .filter(|(p, _)| slop_language(p) == Some("python"))
@@ -1082,9 +1142,12 @@ fn clone_lines(files: &[(String, String)], focus: Option<&HashSet<String>>) -> R
             .collect()
     });
     if let (Some(focus), Some(wanted)) = (focus, &wanted) {
-        indexed.retain(|(path, (_, hashes))| focus.contains(path) || hashes.iter().any(|h| wanted.contains(h)));
+        indexed.retain(|(path, (_, hashes))| {
+            focus.contains(path) || hashes.iter().any(|h| wanted.contains(h))
+        });
     }
-    let streams: HashMap<&str, &Vec<(String, i64)>> = indexed.iter().map(|(p, (t, _))| (p.as_str(), t)).collect();
+    let streams: HashMap<&str, &Vec<(String, i64)>> =
+        indexed.iter().map(|(p, (t, _))| (p.as_str(), t)).collect();
     let duplicates = collect_duplicate_windows(&indexed, wanted.as_ref());
     let (runs, run_of) = build_token_runs(&duplicates);
     let components = group_run_components(runs.len(), &duplicates, &run_of);
@@ -1134,14 +1197,20 @@ fn python_module_map(files: &[(String, String)]) -> Vec<(String, String)> {
     modules
 }
 
-fn resolve_python_import(package: &str, level: Option<i64>, base: String, aliases: Vec<String>) -> Vec<String> {
+fn resolve_python_import(
+    package: &str,
+    level: Option<i64>,
+    base: String,
+    aliases: Vec<String>,
+) -> Vec<String> {
     let Some(level) = level else {
         return aliases;
     };
     let mut base = base;
     if level != 0 {
         let parts: Vec<&str> = package.split('.').collect();
-        let mut keep: Vec<&str> = parts[py_range(parts.len(), 0, parts.len() as i64 - level + 1)].to_vec();
+        let mut keep: Vec<&str> =
+            parts[py_range(parts.len(), 0, parts.len() as i64 - level + 1)].to_vec();
         let tail = base.clone();
         if !tail.is_empty() {
             keep.push(&tail);
@@ -1153,11 +1222,24 @@ fn resolve_python_import(package: &str, level: Option<i64>, base: String, aliase
         .collect()
 }
 
-fn python_import_graph(files: &[(String, String)]) -> Result<BTreeMap<String, BTreeSet<String>>, CheckError> {
+fn python_import_graph(
+    files: &[(String, String)],
+) -> Result<BTreeMap<String, BTreeSet<String>>, CheckError> {
     let modules = python_module_map(files);
-    let lookup: HashMap<&str, &str> = modules.iter().map(|(m, p)| (m.as_str(), p.as_str())).collect();
-    let texts: HashMap<&str, &str> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
-    pyast::prefetch(&modules.iter().map(|(_, p)| texts[p.as_str()]).collect::<Vec<_>>())?;
+    let lookup: HashMap<&str, &str> = modules
+        .iter()
+        .map(|(m, p)| (m.as_str(), p.as_str()))
+        .collect();
+    let texts: HashMap<&str, &str> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    pyast::prefetch(
+        &modules
+            .iter()
+            .map(|(_, p)| texts[p.as_str()])
+            .collect::<Vec<_>>(),
+    )?;
     let mut graph = BTreeMap::new();
     for (module, path) in &modules {
         let package = if path.ends_with("__init__.py") {
@@ -1209,7 +1291,10 @@ fn javascript_import_graph(files: &[(String, String)]) -> BTreeMap<String, BTree
         let text = Text::new(text);
         let mut edges = BTreeSet::new();
         for found in JS_IMPORT.iter(&text) {
-            let specifier = found.group(&text, 2).or_else(|| found.group(&text, 4)).unwrap_or("");
+            let specifier = found
+                .group(&text, 2)
+                .or_else(|| found.group(&text, 4))
+                .unwrap_or("");
             let directory = path.rsplit_once('/').map_or("", |(d, _)| d);
             let joined = if directory.is_empty() {
                 specifier.to_string()
@@ -1364,7 +1449,10 @@ re!(
     TS_VERBOSE,
     r"\bif\s*\([^()]*\)\s*\{?\s*return\s+(true|false)\s*;?\s*\}?\s*else\s*\{?\s*return\s+(true|false)\s*;?\s*\}?|[!=]==?\s*(?:true|false)\b"
 );
-re!(TS_CODE_COMMENT, r"[;{}]\s*$|^//\s*(?:const|let|return|if|await)\b");
+re!(
+    TS_CODE_COMMENT,
+    r"[;{}]\s*$|^//\s*(?:const|let|return|if|await)\b"
+);
 
 /// Lines matching handcrafted verbosity heuristics.
 fn verbose_lines(path: &str, text: &str) -> Result<BTreeSet<i64>, CheckError> {
@@ -1406,7 +1494,10 @@ pub(crate) fn slop_included(path: &str) -> bool {
     if PROTECTED_PATHS.iter().any(|p| path_matches(path, p)) {
         return false;
     }
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
     let directories = &parts[..parts.len().saturating_sub(1)];
     !directories.iter().any(|d| EXCLUDED_DIRECTORIES.contains(d)) && !GENERATED.is_match(path)
 }
@@ -1447,13 +1538,19 @@ fn ratio(numerator: f64, denominator: usize) -> Num {
 }
 
 fn is_fixture_path(path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
     let directories = &parts[..parts.len().saturating_sub(1)];
     directories.iter().any(|d| FIXTURE_DIRECTORIES.contains(d))
 }
 
 fn is_production_source_with(path: &str, excludes: &[String]) -> bool {
-    slop_language(path).is_some() && slop_included_with(path, excludes) && !is_test_path(path) && !is_fixture_path(path)
+    slop_language(path).is_some()
+        && slop_included_with(path, excludes)
+        && !is_test_path(path)
+        && !is_fixture_path(path)
 }
 
 fn count_verbose_lines(
@@ -1478,14 +1575,22 @@ fn slop_contributions(
     cycle_count: usize,
 ) -> (Map<String, Value>, i64) {
     let dimensions = [
-        ("complexity-erosion", 0.5, eroded_share, 0.25, eroded_count, 20.0),
+        (
+            "complexity-erosion",
+            0.5,
+            eroded_share,
+            0.25,
+            eroded_count,
+            20.0,
+        ),
         ("duplication", 0.3, duplication, 0.15, clone_count, 15.0),
         ("import-cycle", 0.2, cycle_density, 0.10, cycle_count, 5.0),
     ];
     let mut contributions = Map::new();
     let mut total = 0.0;
     for (name, weight, density, saturation, count, scale) in dimensions {
-        let points = (saturate(density.value(), saturation) + count_points(count as f64, scale)) / 2.0;
+        let points =
+            (saturate(density.value(), saturation) + count_points(count as f64, scale)) / 2.0;
         let value = py::round(weight * points, 2);
         total += value;
         contributions.insert(name.into(), json!(value));
@@ -1495,7 +1600,11 @@ fn slop_contributions(
 
 fn format_hotspots(eroded: &[&FunctionMetric]) -> Vec<Value> {
     let mut hotspots: Vec<&&FunctionMetric> = eroded.iter().collect();
-    hotspots.sort_by(|a, b| b.mass().partial_cmp(&a.mass()).unwrap_or(std::cmp::Ordering::Equal));
+    hotspots.sort_by(|a, b| {
+        b.mass()
+            .partial_cmp(&a.mass())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     hotspots
         .iter()
         .map(|item| {
@@ -1527,7 +1636,11 @@ fn format_clone_groups(groups: &[Vec<Span>]) -> Vec<Value> {
 }
 
 /// Raw structural metrics and the 0-100 sloppiness index (lower is better).
-pub fn slop_measure(root: &Path, files: &[(String, String)], deadline: Deadline) -> Result<Value, CheckError> {
+pub fn slop_measure(
+    root: &Path,
+    files: &[(String, String)],
+    deadline: Deadline,
+) -> Result<Value, CheckError> {
     slop_measure_with(root, files, &[], deadline)
 }
 
@@ -1555,8 +1668,14 @@ pub fn slop_measure_with(
     for (path, text) in &production {
         functions.extend(function_metrics(path, text, exact.get(path))?);
     }
-    let total_mass: f64 = functions.iter().map(FunctionMetric::mass).fold(0.0, |a, b| a + b);
-    let eroded: Vec<&FunctionMetric> = functions.iter().filter(|f| f.complexity > SLOP_COMPLEXITY).collect();
+    let total_mass: f64 = functions
+        .iter()
+        .map(FunctionMetric::mass)
+        .fold(0.0, |a, b| a + b);
+    let eroded: Vec<&FunctionMetric> = functions
+        .iter()
+        .filter(|f| f.complexity > SLOP_COMPLEXITY)
+        .collect();
     let lines: usize = production
         .iter()
         .map(|(_, text)| {
@@ -1580,9 +1699,15 @@ pub fn slop_measure_with(
         Num::Int(0)
     };
     let duplication = ratio(cloned as f64, lines);
-    let cycle_density = ratio(cycles.iter().map(Vec::len).sum::<usize>() as f64, graph.len());
+    let cycle_density = ratio(
+        cycles.iter().map(Vec::len).sum::<usize>() as f64,
+        graph.len(),
+    );
     let verbosity = ratio(verbose as f64, lines);
-    let languages: BTreeSet<&str> = production.iter().filter_map(|(p, _)| slop_language(p)).collect();
+    let languages: BTreeSet<&str> = production
+        .iter()
+        .filter_map(|(p, _)| slop_language(p))
+        .collect();
     let mut raw = Map::new();
     raw.insert("functions".into(), json!(functions.len()));
     raw.insert("eroded_functions".into(), json!(eroded.len()));
@@ -1597,7 +1722,10 @@ pub fn slop_measure_with(
         "approximate_complexity".into(),
         json!(approximate.iter().collect::<Vec<_>>()),
     );
-    raw.insert("languages".into(), json!(languages.iter().collect::<Vec<_>>()));
+    raw.insert(
+        "languages".into(),
+        json!(languages.iter().collect::<Vec<_>>()),
+    );
     let (contributions, index) = slop_contributions(
         eroded_share,
         eroded.len(),
@@ -1626,7 +1754,13 @@ fn source_paths(root: &Path) -> Vec<String> {
     let skipped = |relative: &str| relative.split('/').any(|p| SKIP_DIRECTORIES.contains(&p));
     let mut paths: Vec<String> = match git_output(
         root,
-        &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
         Deadline::none(),
         None,
     ) {
@@ -1634,7 +1768,9 @@ fn source_paths(root: &Path) -> Vec<String> {
             .split(|&b| b == 0)
             .filter(|n| !n.is_empty())
             .map(|n| String::from_utf8_lossy(n).into_owned())
-            .filter(|name| slop_language(name).is_some() && !skipped(name) && root.join(name).is_file())
+            .filter(|name| {
+                slop_language(name).is_some() && !skipped(name) && root.join(name).is_file()
+            })
             .collect(),
         Err(_) => {
             let mut found = Vec::new();
@@ -1659,7 +1795,9 @@ fn walk(root: &Path, directory: &Path, found: &mut Vec<String>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() {
             walk(root, &path, found);
         } else if path.is_file()
@@ -1671,12 +1809,17 @@ fn walk(root: &Path, directory: &Path, found: &mut Vec<String>) {
 }
 
 /// Readable source files by repository-relative path, within a byte budget.
-pub fn repository_sources(root: &Path, limit: Option<u64>) -> Result<Vec<(String, String)>, CheckError> {
+pub fn repository_sources(
+    root: &Path,
+    limit: Option<u64>,
+) -> Result<Vec<(String, String)>, CheckError> {
     let mut files = Vec::new();
     let mut total = 0u64;
     for relative in source_paths(root) {
         let path = root.join(&relative);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
         if meta.len() > 1024 * 1024 {
             continue;
         }
@@ -1693,7 +1836,11 @@ pub fn repository_sources(root: &Path, limit: Option<u64>) -> Result<Vec<(String
     Ok(files)
 }
 
-fn base_sources(root: &Path, reference: &str, excludes: &[String]) -> Result<Vec<(String, String)>, CheckError> {
+fn base_sources(
+    root: &Path,
+    reference: &str,
+    excludes: &[String],
+) -> Result<Vec<(String, String)>, CheckError> {
     let commit = git_output(
         root,
         &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
@@ -1702,7 +1849,12 @@ fn base_sources(root: &Path, reference: &str, excludes: &[String]) -> Result<Vec
     )?;
     let commit = String::from_utf8_lossy(&commit).trim().to_string();
     let skipped = |relative: &str| relative.split('/').any(|p| SKIP_DIRECTORIES.contains(&p));
-    let listing = git_output(root, &["ls-tree", "-r", "-z", &commit], Deadline::none(), None)?;
+    let listing = git_output(
+        root,
+        &["ls-tree", "-r", "-z", &commit],
+        Deadline::none(),
+        None,
+    )?;
     let mut candidates: Vec<(String, String)> = Vec::new();
     for row in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let tab = row.iter().position(|&b| b == b'\t').unwrap_or(row.len());
@@ -1788,7 +1940,12 @@ fn report_text(report: &Value, top: usize) -> String {
             "Import cycles: not measured for Go (rejected by the compiler) or Rust (module cycles are legal)".into(),
         );
     }
-    for item in report["hotspots"].as_array().into_iter().flatten().take(top) {
+    for item in report["hotspots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(top)
+    {
         lines.push(format!(
             "hotspot {}:{} {} CC {}, {} SLOC, mass {}",
             item["path"].as_str().unwrap_or(""),
@@ -1799,7 +1956,12 @@ fn report_text(report: &Value, top: usize) -> String {
             py::float_repr(item["mass"].as_f64().unwrap_or(0.0))
         ));
     }
-    for group in report["clone_groups"].as_array().into_iter().flatten().take(top) {
+    for group in report["clone_groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(top)
+    {
         let members: Vec<String> = group
             .as_array()
             .into_iter()
@@ -1815,7 +1977,12 @@ fn report_text(report: &Value, top: usize) -> String {
             .collect();
         lines.push(format!("clone {}", members.join(", ")));
     }
-    for cycle in report["import_cycles"].as_array().into_iter().flatten().take(top) {
+    for cycle in report["import_cycles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(top)
+    {
         let names: Vec<&str> = cycle
             .as_array()
             .into_iter()
@@ -1827,17 +1994,26 @@ fn report_text(report: &Value, top: usize) -> String {
     lines.join("\n")
 }
 
-fn slop_policy_failures(policy: &Map<String, Value>, index: i64, previous: Option<&Value>) -> Vec<String> {
+fn slop_policy_failures(
+    policy: &Map<String, Value>,
+    index: i64,
+    previous: Option<&Value>,
+) -> Vec<String> {
     let mut failures = Vec::new();
     if let Some(max) = policy.get("max_index").and_then(Value::as_i64)
         && index > max
     {
         failures.push(format!("index {index} exceeds max_index {max}"));
     }
-    if let (Some(previous), Some(max)) = (previous, policy.get("max_index_increase").and_then(Value::as_i64)) {
+    if let (Some(previous), Some(max)) = (
+        previous,
+        policy.get("max_index_increase").and_then(Value::as_i64),
+    ) {
         let increase = index - previous["index"].as_i64().unwrap_or(0);
         if increase > max {
-            failures.push(format!("index rose by {increase}, above max_index_increase {max}"));
+            failures.push(format!(
+                "index rose by {increase}, above max_index_increase {max}"
+            ));
         }
     }
     failures
@@ -1846,7 +2022,10 @@ fn slop_policy_failures(policy: &Map<String, Value>, index: i64, previous: Optio
 fn print_base_diff(base: &str, current: &Value, previous: &Value) {
     let index = current["index"].as_i64().unwrap_or(0);
     let before = previous["index"].as_i64().unwrap_or(0);
-    println!("Base {base}: index {before} -> {index} ({:+})", index - before);
+    println!(
+        "Base {base}: index {before} -> {index} ({:+})",
+        index - before
+    );
     let known: HashSet<(String, String)> = previous["hotspots"]
         .as_array()
         .into_iter()
@@ -1883,7 +2062,12 @@ pub fn slop_command(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let current = slop_measure_with(root, &repository_sources(root, None)?, &excludes, Deadline::none())?;
+    let current = slop_measure_with(
+        root,
+        &repository_sources(root, None)?,
+        &excludes,
+        Deadline::none(),
+    )?;
     let previous = match base.filter(|b| !b.is_empty()) {
         Some(base) => Some(slop_measure_with(
             root,
@@ -1963,7 +2147,10 @@ fn changed_functions(
     let mut changed: Vec<(String, Vec<FunctionMetric>)> = Vec::new();
     for item in new {
         let text = source(&new_lines, &item);
-        let namesakes = committed.iter_mut().find(|(n, _)| *n == item.name).map(|(_, l)| l);
+        let namesakes = committed
+            .iter_mut()
+            .find(|(n, _)| *n == item.name)
+            .map(|(_, l)| l);
         let same = namesakes
             .as_ref()
             .and_then(|list| list.iter().position(|(t, _)| *t == text));
@@ -1992,7 +2179,11 @@ fn changed_functions(
 
 type TextPairMap = (HashMap<String, String>, HashMap<String, String>);
 
-fn load_written_texts(root: &Path, names: &[String], deadline: Deadline) -> Result<TextPairMap, CheckError> {
+fn load_written_texts(
+    root: &Path,
+    names: &[String],
+    deadline: Deadline,
+) -> Result<TextPairMap, CheckError> {
     let mut after = HashMap::new();
     let mut before = HashMap::new();
     for name in names {
@@ -2038,12 +2229,26 @@ fn written_complexity_notes(
         let old = function_metrics(name, &before[name], side("before/", name))?;
         let new = function_metrics(name, &after[name], side("after/", name))?;
         for (item, prior) in changed_functions(old, new, &before[name], &after[name]) {
-            if item.complexity > SLOP_COMPLEXITY && prior.as_ref().is_none_or(|p| item.complexity > p.complexity) {
+            if item.complexity > SLOP_COMPLEXITY
+                && prior
+                    .as_ref()
+                    .is_none_or(|p| item.complexity > p.complexity)
+            {
                 let change = prior
                     .as_ref()
                     .map_or(String::new(), |p| format!("{} -> ", p.complexity));
+                let file_lines: Vec<&str> = after[name].lines().collect();
+                let start_usize = usize::try_from(item.start).unwrap_or(1);
+                let end_usize = usize::try_from(item.end).unwrap_or(start_usize);
+                let lo = start_usize.saturating_sub(1).min(file_lines.len());
+                let hi = end_usize.min(file_lines.len()).max(lo);
+                let hint = crate::shape::refactor_hotspot_hint(
+                    &file_lines[lo..hi],
+                    start_usize,
+                    Some("cc"),
+                );
                 notes.push(format!(
-                    "{name}:{}: loki/slop-complexity: {} cyclomatic complexity {change}{} (> {SLOP_COMPLEXITY}); split it into smaller functions",
+                    "{name}:{}: loki/slop-complexity: {} cyclomatic complexity {change}{} (> {SLOP_COMPLEXITY}); {hint}",
                     item.start, item.name, item.complexity
                 ));
             }
@@ -2092,7 +2297,10 @@ fn written_clone_notes(
         if seen.contains(&paths) {
             continue;
         }
-        let here = group.iter().find(|m| focus.contains(&m.0)).unwrap_or(&group[0]);
+        let here = group
+            .iter()
+            .find(|m| focus.contains(&m.0))
+            .unwrap_or(&group[0]);
         let others: Vec<String> = group
             .iter()
             .filter(|m| *m != here)
@@ -2138,7 +2346,11 @@ fn written_cycle_notes(
 }
 
 /// Hotspots, clones and cycles an edit introduces, against committed text.
-pub fn written_slop(root: &Path, targets: &[PathBuf], deadline: Deadline) -> Result<Vec<String>, CheckError> {
+pub fn written_slop(
+    root: &Path,
+    targets: &[PathBuf],
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
     written_slop_with(root, targets, &[], deadline)
 }
 
@@ -2153,7 +2365,11 @@ pub fn written_slop_with(
     let names: Vec<String> = targets
         .iter()
         .filter(|p| p.is_file() && slop_language(&p.to_string_lossy()).is_some())
-        .filter_map(|p| p.strip_prefix(&root).ok().map(|r| r.to_string_lossy().into_owned()))
+        .filter_map(|p| {
+            p.strip_prefix(&root)
+                .ok()
+                .map(|r| r.to_string_lossy().into_owned())
+        })
         .filter(|name| is_production_source_with(name, excludes))
         .collect();
     if names.is_empty() {
@@ -2203,8 +2419,14 @@ mod tests {
     fn loki_slop_excludes_fixtures_and_configured_globs() {
         // Fixtures stay included for hygiene/security checks, but excluded from slop production metrics.
         assert!(slop_included("crates/cli/fixtures/gen.mjs"));
-        assert!(!is_production_source_with("crates/cli/fixtures/gen.mjs", &[]));
-        assert!(!is_production_source_with("src/__fixtures__/sample.ts", &[]));
+        assert!(!is_production_source_with(
+            "crates/cli/fixtures/gen.mjs",
+            &[]
+        ));
+        assert!(!is_production_source_with(
+            "src/__fixtures__/sample.ts",
+            &[]
+        ));
         assert!(!is_production_source_with("pkg/testdata/case.go", &[]));
         assert!(is_production_source_with("crates/cli/src/main.rs", &[]));
         let excludes = vec!["packages/generated/**".to_string(), "*.snap.js".to_string()];

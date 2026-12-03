@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|patch",
+        "matcher": "Edit|Write|edit|write|patch",
         "hooks": [
           {
             "type": "command",
@@ -36,7 +36,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|patch",
+        "matcher": "Edit|Write|edit|write|patch",
         "hooks": [
           {
             "type": "command",
