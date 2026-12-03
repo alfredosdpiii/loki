@@ -51,6 +51,7 @@ pub mod shell;
 pub mod slop;
 pub mod supplychain;
 pub mod telemetry;
+pub mod testgate;
 pub mod text;
 pub mod thrash;
 pub mod typescript;

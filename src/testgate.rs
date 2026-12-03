@@ -1,0 +1,328 @@
+//! Deterministic stop-gate verification: runs project tests and enforces a coverage floor on
+//! newly added modules before an agent can finish a turn (`loki verify`).
+
+use crate::CheckError;
+use crate::config::Config;
+use crate::git::git_output;
+use crate::proc::{self, Deadline};
+use crate::run::Report;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+const MIN_COVERAGE_PCT: usize = 75;
+const MAX_STOP_RETRIES: usize = 2;
+const FAILURE_TAIL_LINES: usize = 20;
+
+fn is_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/test")
+        || lower.starts_with("tests/")
+        || lower.starts_with("test_")
+        || lower.contains("_test.")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+}
+
+fn is_source_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn changed_files(root: &Path, deadline: Deadline) -> Vec<String> {
+    let Ok(raw) = git_output(root, &["status", "--porcelain", "-uall"], deadline, None) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let mut files = Vec::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let status = &line[..2];
+        if status.contains('D') {
+            continue;
+        }
+        let path = line[3..].trim().trim_matches('"');
+        if !path.is_empty() && !path.starts_with(".loki/") {
+            files.push(path.to_string());
+        }
+    }
+    files
+}
+
+fn repo_has_tests(root: &Path, changed: &[String], deadline: Deadline) -> bool {
+    if changed.iter().any(|p| is_test_path(p)) {
+        return true;
+    }
+    let Ok(raw) = git_output(root, &["ls-files"], deadline, None) else {
+        return false;
+    };
+    String::from_utf8_lossy(&raw).lines().any(is_test_path)
+}
+
+fn parse_command_entry(value: &Value) -> Option<Vec<String>> {
+    let parts: Vec<String> = value
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn configured_contract_commands(config: &Config) -> Vec<Vec<String>> {
+    let Some(cmds) = config
+        .get("commands")
+        .and_then(|c| c.get("contract"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    cmds.iter().filter_map(parse_command_entry).collect()
+}
+
+fn python_pytest_cmd(root: &Path) -> Option<Vec<String>> {
+    for prefix in [".venv", "venv"] {
+        let local = root.join(prefix).join("bin/pytest");
+        if local.is_file() {
+            return Some(vec![local.to_string_lossy().into_owned()]);
+        }
+    }
+    if proc::which("pytest").is_some() {
+        return Some(vec!["pytest".into()]);
+    }
+    if proc::which("uv").is_some() && root.join("pyproject.toml").is_file() {
+        return Some(vec!["uv".into(), "run".into(), "pytest".into()]);
+    }
+    None
+}
+
+fn pytest_supports_cov(root: &Path, cmd: &[String], deadline: Deadline) -> bool {
+    let mut probe = cmd.to_vec();
+    probe.push("--help".into());
+    let Ok(timeout) = deadline.capped(4.0).timeout() else {
+        return false;
+    };
+    proc::run(&probe, root, None, &[], timeout)
+        .is_ok_and(|out| proc::text(&out.stdout).contains("--cov-branch"))
+}
+
+fn detect_test_command(
+    root: &Path,
+    changed: &[String],
+    deadline: Deadline,
+) -> Option<(Vec<String>, bool)> {
+    let has_py = changed.iter().any(|p| p.ends_with(".py"));
+    if has_py && let Some(mut cmd) = python_pytest_cmd(root) {
+        let cov = pytest_supports_cov(root, &cmd, deadline);
+        cmd.push("-q".into());
+        if cov {
+            cmd.extend([
+                "--cov=.".into(),
+                "--cov-branch".into(),
+                "--cov-report=term-missing".into(),
+            ]);
+        }
+        return Some((cmd, cov));
+    }
+    if changed.iter().any(|p| p.ends_with(".rs")) && root.join("Cargo.toml").is_file() {
+        return Some((vec!["cargo".into(), "test".into(), "--lib".into()], false));
+    }
+    if changed.iter().any(|p| p.ends_with(".go")) && root.join("go.mod").is_file() {
+        return Some((vec!["go".into(), "test".into(), "./...".into()], false));
+    }
+    None
+}
+
+fn failure_tail(stdout: &str, stderr: &str) -> String {
+    let combined: Vec<&str> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let start = combined.len().saturating_sub(FAILURE_TAIL_LINES);
+    combined[start..].join("\n")
+}
+
+/// Parses `pytest --cov --cov-report=term-missing` rows for files in `targets` below `MIN_COVERAGE_PCT`.
+pub fn parse_low_coverage(stdout: &str, targets: &BTreeSet<String>) -> Vec<String> {
+    let mut findings = Vec::new();
+    for raw in stdout.lines() {
+        let cols: Vec<&str> = raw.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let file = cols[0].trim_start_matches("./");
+        if !targets.contains(file) {
+            continue;
+        }
+        let Some((pct_idx, pct)) = cols.iter().enumerate().find_map(|(i, c)| {
+            c.strip_suffix('%')
+                .and_then(|n| n.parse::<usize>().ok())
+                .map(|v| (i, v))
+        }) else {
+            continue;
+        };
+        if pct < MIN_COVERAGE_PCT {
+            let missing = cols.get(pct_idx + 1..).unwrap_or(&[]).join(" ");
+            let detail = if missing.is_empty() {
+                String::new()
+            } else {
+                format!("; uncovered lines: {missing}")
+            };
+            findings.push(format!(
+                "{file}:1: loki/low-test-coverage: {pct}% coverage (minimum {MIN_COVERAGE_PCT}%){detail}"
+            ));
+        }
+    }
+    findings
+}
+
+fn stop_retry_path(root: &Path, deadline: Deadline) -> Option<PathBuf> {
+    let raw = git_output(root, &["rev-parse", "--absolute-git-dir"], deadline, None).ok()?;
+    let dir = PathBuf::from(String::from_utf8_lossy(&raw).trim());
+    Some(dir.join("loki-stop-attempts"))
+}
+
+fn read_stop_retries(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn write_stop_retries(path: &Path, count: usize) {
+    let _ = std::fs::write(path, format!("{count}\n"));
+}
+
+fn run_configured_contracts(root: &Path, cmds: &[Vec<String>], deadline: Deadline) -> Vec<String> {
+    let mut blocking = Vec::new();
+    for cmd in cmds {
+        let Ok(timeout) = deadline.timeout() else {
+            break;
+        };
+        match proc::run(cmd, root, None, &[], timeout) {
+            Ok(out) if out.code == 0 => {}
+            Ok(out) => {
+                let tail = failure_tail(&proc::text(&out.stdout), &proc::text(&out.stderr));
+                blocking.push(format!(
+                    "loki/test-failure: `{}` exited {}\n{tail}",
+                    cmd.join(" "),
+                    out.code
+                ));
+                break;
+            }
+            Err(err) => {
+                blocking.push(format!("loki/test-failure: `{}`: {err}", cmd.join(" ")));
+                break;
+            }
+        }
+    }
+    blocking
+}
+
+fn run_detected_tests(
+    root: &Path,
+    cmd: &[String],
+    has_cov: bool,
+    prod_changed: &BTreeSet<String>,
+    deadline: Deadline,
+    blocking: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CheckError> {
+    let timeout = deadline.timeout()?;
+    match proc::run(cmd, root, None, &[], timeout) {
+        Ok(out) if out.code == 0 => {
+            if has_cov {
+                let stdout = proc::text(&out.stdout);
+                blocking.extend(parse_low_coverage(&stdout, prod_changed));
+            }
+        }
+        Ok(out) => {
+            let tail = failure_tail(&proc::text(&out.stdout), &proc::text(&out.stderr));
+            blocking.push(format!(
+                "loki/test-failure: `{}` exited {}\n{tail}",
+                cmd.join(" "),
+                out.code
+            ));
+        }
+        Err(err) => warnings.push(format!("NOT CHECKED tests: {err}")),
+    }
+    Ok(())
+}
+
+/// Runs the deterministic test & coverage stop-gate for `root`.
+pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report, CheckError> {
+    let changed = changed_files(root, deadline);
+    let prod_changed: BTreeSet<String> = changed
+        .iter()
+        .filter(|p| is_source_path(p) && !is_test_path(p))
+        .cloned()
+        .collect();
+    if prod_changed.is_empty() {
+        return Ok(Report::default());
+    }
+
+    let retry_file = stop_retry_path(root, deadline);
+    let retries = retry_file.as_deref().map_or(0, read_stop_retries);
+    let mut blocking = Vec::new();
+    let mut warnings = Vec::new();
+
+    let contracts = configured_contract_commands(config);
+    if !contracts.is_empty() {
+        blocking.extend(run_configured_contracts(root, &contracts, deadline));
+    } else if !repo_has_tests(root, &changed, deadline) {
+        blocking.push("loki/missing-tests: production modules changed without tests".into());
+    } else if let Some((cmd, has_cov)) = detect_test_command(root, &changed, deadline) {
+        run_detected_tests(
+            root,
+            &cmd,
+            has_cov,
+            &prod_changed,
+            deadline,
+            &mut blocking,
+            &mut warnings,
+        )?;
+    }
+
+    if blocking.is_empty() {
+        if let Some(ref path) = retry_file {
+            write_stop_retries(path, 0);
+        }
+        return Ok(Report::new(blocking, warnings));
+    }
+    if retries >= MAX_STOP_RETRIES {
+        if let Some(ref path) = retry_file {
+            write_stop_retries(path, 0);
+        }
+        warnings.extend(blocking);
+        return Ok(Report::new(Vec::new(), warnings));
+    }
+    if let Some(ref path) = retry_file {
+        write_stop_retries(path, retries + 1);
+    }
+    Ok(Report::new(blocking, warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pytest_cov_below_floor() {
+        let rows = [
+            "Name Stmts Miss Branch BrPart Cover Missing",
+            "evaluator.py 100 35 40 10 62% 12-18, 44",
+            "syntax.py 80 5 20 2 91% 33",
+        ]
+        .join("\n");
+        let targets = BTreeSet::from(["evaluator.py".to_string(), "syntax.py".to_string()]);
+        let hits = parse_low_coverage(&rows, &targets);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].contains("evaluator.py:1: loki/low-test-coverage: 62%"));
+        assert!(hits[0].contains("12-18, 44"));
+    }
+}

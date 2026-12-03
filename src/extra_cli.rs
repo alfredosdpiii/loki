@@ -24,13 +24,16 @@ fn parse_root_and_rest(argv: &[String]) -> (PathBuf, usize) {
 
 fn git_dir_of(root: &Path) -> Option<PathBuf> {
     let deadline = Deadline::after(5.0);
-    let raw = loki::git::git_output(root, &["rev-parse", "--absolute-git-dir"], deadline, None).ok()?;
+    let raw =
+        loki::git::git_output(root, &["rev-parse", "--absolute-git-dir"], deadline, None).ok()?;
     Some(PathBuf::from(String::from_utf8_lossy(&raw).trim()))
 }
 
 fn run_stats(root: &Path, args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: loki stats [-h] [--json]\n\nShow per-rule trigger counts and estimated precision from Loki telemetry.");
+        println!(
+            "usage: loki stats [-h] [--json]\n\nShow per-rule trigger counts and estimated precision from Loki telemetry."
+        );
         return ExitCode::SUCCESS;
     }
     let as_json = args.iter().any(|a| a == "--json");
@@ -43,7 +46,9 @@ fn run_stats(root: &Path, args: &[String]) -> ExitCode {
 
 fn run_fix(root: &Path, args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: loki fix [-h] [--apply] [--json] [FILE ...]\n\nPreview or apply deterministic Loki auto-fixes.");
+        println!(
+            "usage: loki fix [-h] [--apply] [--json] [FILE ...]\n\nPreview or apply deterministic Loki auto-fixes."
+        );
         return ExitCode::SUCCESS;
     }
     let apply = args.iter().any(|a| a == "--apply");
@@ -55,7 +60,9 @@ fn run_fix(root: &Path, args: &[String]) -> ExitCode {
         .collect();
     if files.is_empty() {
         let deadline = Deadline::after(5.0);
-        if let Ok(raw) = loki::git::git_output(root, &["diff", "--name-only", "HEAD", "--"], deadline, None) {
+        if let Ok(raw) =
+            loki::git::git_output(root, &["diff", "--name-only", "HEAD", "--"], deadline, None)
+        {
             files = String::from_utf8_lossy(&raw)
                 .lines()
                 .filter(|l| !l.is_empty())
@@ -64,7 +71,10 @@ fn run_fix(root: &Path, args: &[String]) -> ExitCode {
         }
     }
     let patches = loki::autofix::run_fix(root, &files, apply);
-    print!("{}", loki::autofix::format_patches(&patches, apply, as_json));
+    print!(
+        "{}",
+        loki::autofix::format_patches(&patches, apply, as_json)
+    );
     ExitCode::SUCCESS
 }
 
@@ -83,9 +93,15 @@ fn run_upgrade(root: &Path, args: &[String]) -> ExitCode {
         }
         Ok(false) => {
             if root.join(".loki").is_dir() {
-                println!(".loki/ is already at v{} (pass --force to refresh).", loki::VERSION);
+                println!(
+                    ".loki/ is already at v{} (pass --force to refresh).",
+                    loki::VERSION
+                );
             } else {
-                println!("No .loki/ directory found in {}; run `loki init` first.", root.display());
+                println!(
+                    "No .loki/ directory found in {}; run `loki init` first.",
+                    root.display()
+                );
             }
             ExitCode::SUCCESS
         }
@@ -111,7 +127,9 @@ fn run_shape(root: &Path, args: &[String]) -> ExitCode {
         .collect();
     if files.is_empty() {
         let deadline = Deadline::after(5.0);
-        if let Ok(raw) = loki::git::git_output(root, &["diff", "--name-only", "HEAD", "--"], deadline, None) {
+        if let Ok(raw) =
+            loki::git::git_output(root, &["diff", "--name-only", "HEAD", "--"], deadline, None)
+        {
             files = String::from_utf8_lossy(&raw)
                 .lines()
                 .filter(|l| !l.is_empty())
@@ -130,7 +148,38 @@ fn run_shape(root: &Path, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Dispatches `loki stats`, `loki fix`, `loki upgrade`, and `loki shape`; returns `None` for all other subcommands.
+fn run_verify(root: &Path, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki verify [-h]\n\nRun project tests and enforce a 75% coverage floor on changed modules."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let config = match loki::run::load(root) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("loki: {}", err.message());
+            return ExitCode::from(2);
+        }
+    };
+    let report = match loki::testgate::verify(root, &config, Deadline::after(55.0)) {
+        Ok(rep) => rep,
+        Err(err) => {
+            eprintln!("loki: {}", err.message());
+            return ExitCode::from(2);
+        }
+    };
+    if report.blocked() {
+        eprintln!("{}", report.refusal_lines().join("\n"));
+        return ExitCode::from(2);
+    }
+    if !report.warnings.is_empty() {
+        eprintln!("{}", report.warnings.join("\n"));
+    }
+    ExitCode::SUCCESS
+}
+
+/// Dispatches `loki stats`, `loki fix`, `loki upgrade`, `loki shape`, and `loki verify`.
 pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
     let (raw_root, idx) = parse_root_and_rest(argv);
     let cmd = argv.get(idx)?.as_str();
@@ -141,6 +190,7 @@ pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
         "fix" => Some(run_fix(&root, rest)),
         "upgrade" => Some(run_upgrade(&root, rest)),
         "shape" => Some(run_shape(&root, rest)),
+        "verify" => Some(run_verify(&root, rest)),
         _ => None,
     }
 }
