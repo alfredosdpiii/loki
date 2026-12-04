@@ -344,9 +344,10 @@ fn collect_written_slop(
         .map(|gd| crate::telemetry::recent_edit_counts(gd, THRASH_BACKOFF_WINDOW_SECS))
         .unwrap_or_default();
     for note in notes {
+        let is_complexity = note.contains("loki/slop-complexity");
         if note.contains("NOT CHECKED")
             || is_demoted_in_config(&note, &warn_rules)
-            || is_tier2_thrash_demoted(&note, &recent_edits)
+            || (!is_complexity && is_tier2_thrash_demoted(&note, &recent_edits))
         {
             warnings.push(note);
         } else {
@@ -502,11 +503,15 @@ pub fn hook_violations(
         messages = kept;
     }
     if let Some(gd) = git_dir_for(root) {
-        for rel in paths {
+        for target in &targets {
+            let rel = target
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| target.to_string_lossy().into_owned());
             let (score, flagged_lines) =
-                crate::monotone::score_from_findings(rel, &messages, warnings);
+                crate::monotone::score_from_findings(&rel, &messages, warnings);
             if let Some(reg) =
-                crate::monotone::record_and_check_monotone(&gd, rel, score, &flagged_lines)
+                crate::monotone::record_and_check_monotone(&gd, &rel, score, &flagged_lines)
             {
                 warnings.push(reg);
             }

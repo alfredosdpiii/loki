@@ -239,19 +239,28 @@ impl GraphJepaModel {
         x.iter().map(|&v| v / (1.0 + (-v).exp())).collect()
     }
 
-    /// Returns `(ctx_z, prior_z)` in standard deviations above clean human calibration.
-    pub fn score(&self, ctx: &[f32; GRAPH_CTX_DIM], tgt: &[f32; NODE_DIM]) -> (f64, f64) {
-        let c: Vec<f32> = (0..GRAPH_CTX_DIM)
-            .map(|i| ((ctx[i] - self.ctx_mean[i]) / self.ctx_std[i].max(1e-4)).clamp(-8.0, 8.0))
-            .collect();
+    /// Encodes a 16-D target module vector into the 12-D EMA latent space (`z_e`).
+    pub fn embed_target(&self, tgt: &[f32; NODE_DIM]) -> Vec<f32> {
         let t: Vec<f32> = (0..NODE_DIM)
             .map(|i| ((tgt[i] - self.tgt_mean[i]) / self.tgt_std[i].max(1e-4)).clamp(-8.0, 8.0))
             .collect();
+        self.ema_l2.forward(&Self::silu(&self.ema_l1.forward(&t)))
+    }
+
+    /// Predicts the 12-D target latent (`z_p`) from a 48-D 1-hop context vector.
+    pub fn predict_context(&self, ctx: &[f32; GRAPH_CTX_DIM]) -> Vec<f32> {
+        let c: Vec<f32> = (0..GRAPH_CTX_DIM)
+            .map(|i| ((ctx[i] - self.ctx_mean[i]) / self.ctx_std[i].max(1e-4)).clamp(-8.0, 8.0))
+            .collect();
         let zc = self.ctx_l2.forward(&Self::silu(&self.ctx_l1.forward(&c)));
-        let zp = self
-            .pred_l2
-            .forward(&Self::silu(&self.pred_l1.forward(&zc)));
-        let ze = self.ema_l2.forward(&Self::silu(&self.ema_l1.forward(&t)));
+        self.pred_l2
+            .forward(&Self::silu(&self.pred_l1.forward(&zc)))
+    }
+
+    /// Returns `(ctx_z, prior_z)` in standard deviations above clean human calibration.
+    pub fn score(&self, ctx: &[f32; GRAPH_CTX_DIM], tgt: &[f32; NODE_DIM]) -> (f64, f64) {
+        let zp = self.predict_context(ctx);
+        let ze = self.embed_target(tgt);
         let ctx_dist = zp
             .iter()
             .zip(&ze)

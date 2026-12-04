@@ -303,6 +303,29 @@ fn reuse_summary(root: &Path, relative: &str, lang: &str) -> Option<String> {
     Some(format!("loki[read] reuse: {}", items.join(", ")))
 }
 
+fn impact_summary(root: &Path, relative: &str) -> Option<String> {
+    let graph = crate::graph_jepa::RepoGraph::load_or_build(root);
+    let commits = crate::impact::load_recent_commits(root, 120);
+    let cochange = crate::impact::CochangeIndex::from_commits(&commits);
+    let mut files: Vec<String> = graph.nodes.keys().cloned().collect();
+    for commit in &commits {
+        for path in commit {
+            if !files.contains(path) {
+                files.push(path.clone());
+            }
+        }
+    }
+    let ranked = crate::impact::rank_impact(
+        &graph,
+        &cochange,
+        &files,
+        relative,
+        3,
+        crate::impact::ImpactMode::Combined,
+    );
+    crate::impact::format_impact_hint(relative, &ranked)
+}
+
 /// Builds a concise `<= 2`-line structural context brief for `file_path`, deduplicated per
 /// `(session_id, file_path)` via `.loki/read-context-seen.json`.
 /// Always emits an untrusted-data warning when a read file contains hidden/bidi Unicode.
@@ -351,8 +374,16 @@ pub fn read_context(root: &Path, file_path: &Path, session_id: Option<&str>) -> 
         lines.push(truncate_chars(&line1, MAX_LINE_CHARS));
     }
 
-    if let Some(reuse) = reuse_summary(root, &relative, lang) {
-        lines.push(truncate_chars(&reuse, MAX_LINE_CHARS));
+    let reuse = reuse_summary(root, &relative, lang);
+    let impact = impact_summary(root, &relative);
+    match (reuse, impact) {
+        (Some(r), Some(imp)) => {
+            let combined = format!("{r} | {imp}");
+            lines.push(truncate_chars(&combined, MAX_LINE_CHARS));
+        }
+        (Some(r), None) => lines.push(truncate_chars(&r, MAX_LINE_CHARS)),
+        (None, Some(imp)) => lines.push(truncate_chars(&imp, MAX_LINE_CHARS)),
+        (None, None) => {}
     }
 
     if lines.is_empty() {
