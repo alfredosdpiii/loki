@@ -302,12 +302,6 @@ impl RoleKnnModel {
         if self.has_support(&fine_idx) {
             return Some((fine, fine_idx));
         }
-
-        let clustered = Stratum { lang: None, role };
-        let cl_idx = self.candidate_indices(clustered, exclude_repo);
-        if self.has_support(&cl_idx) {
-            return Some((clustered, cl_idx));
-        }
         None
     }
 
@@ -404,12 +398,7 @@ impl RoleKnnModel {
             };
         };
 
-        let clustered = Stratum { lang: None, role };
-        let Some(&threshold) = self
-            .quantiles
-            .get(&stratum)
-            .or_else(|| self.quantiles.get(&clustered))
-        else {
+        let Some(&threshold) = self.quantiles.get(&stratum) else {
             return RoleVerdict::Abstain {
                 reason: AbstainReason::UncalibratedStratum,
                 role,

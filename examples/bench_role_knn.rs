@@ -79,14 +79,17 @@ fn main() {
         ("serde", "/tmp/squint_corpus/serde"),
         ("flask", "/tmp/squint_corpus/flask"),
         ("httpx", "/tmp/squint_corpus/httpx"),
-        ("starlette", "/tmp/squint_corpus/starlette"),
         ("hono", "/tmp/squint_corpus/hono"),
     ];
     let mut gallery = Vec::new();
     for (name, path) in gallery_repos {
         gallery.extend(extract_entries(name, Path::new(path)));
     }
-    let cal = extract_entries("loki", Path::new("."));
+    let mut cal = extract_entries("loki", Path::new("."));
+    cal.extend(extract_entries(
+        "starlette",
+        Path::new("/tmp/squint_corpus/starlette"),
+    ));
 
     let mut model = RoleKnnModel::fit_gallery(&gallery, 60).with_support_bounds(10, 2);
     model.calibrate_mondrian(&cal, 0.05);
@@ -94,6 +97,10 @@ fn main() {
     println!("| Test Repo        | Eval | Covered      | Anomalous    | Abstained    |");
     println!("| ---              | ---: | ---:         | ---:         | ---:         |");
     for (name, path) in [
+        (
+            "slop-code-bench",
+            "/home/bryan/Projects/personal/slop-code-bench/src",
+        ),
         ("zod", "/tmp/squint_corpus/zod"),
         ("arm_clean", "/tmp/loki-prior-eval/arm_clean"),
         ("arm_fragmented", "/tmp/loki-prior-eval/arm_fragmented"),
