@@ -363,6 +363,14 @@ pub fn extract_shapes(text: &str) -> Vec<FunctionShape> {
         .collect()
 }
 
+/// Extracts each production function's shape along with its raw body line slice.
+pub fn extract_function_bodies<'a>(lines: &'a [&'a str]) -> Vec<(FunctionShape, &'a [&'a str])> {
+    extract_shape_spans(lines)
+        .into_iter()
+        .map(|(shape, start, end)| (shape, &lines[start..end]))
+        .collect()
+}
+
 fn score_shape_with_color(s: &FunctionShape, include_color: bool) -> (f64, Vec<String>) {
     if s.sloc < 10 {
         return (0.0, Vec::new());

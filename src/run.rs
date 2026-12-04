@@ -308,6 +308,8 @@ fn collect_written_hygiene(
             if let Some(outlier) = crate::role_knn::check_role_outlier(root, rel, &after) {
                 notes.push(outlier);
             }
+            notes.extend(crate::fn_shape_model::check_fn_shape_outliers(rel, &after));
+            notes.extend(crate::squint_jepa::check_squint_anomalies(rel, &after));
         }
     }
     partition_hygiene_notes_adaptive(

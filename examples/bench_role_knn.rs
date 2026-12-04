@@ -80,16 +80,26 @@ fn main() {
         ("flask", "/tmp/squint_corpus/flask"),
         ("httpx", "/tmp/squint_corpus/httpx"),
         ("hono", "/tmp/squint_corpus/hono"),
+        ("valibot", "/tmp/squint_corpus/valibot"),
+        ("elysia", "/tmp/squint_corpus/elysia"),
     ];
     let mut gallery = Vec::new();
     for (name, path) in gallery_repos {
-        gallery.extend(extract_entries(name, Path::new(path)));
+        let items = extract_entries(name, Path::new(path));
+        eprintln!("gallery {name}: {} modules", items.len());
+        gallery.extend(items);
     }
     let mut cal = extract_entries("loki", Path::new("."));
-    cal.extend(extract_entries(
-        "starlette",
-        Path::new("/tmp/squint_corpus/starlette"),
-    ));
+    eprintln!("cal loki: {} modules", cal.len());
+    for (name, path) in [
+        ("starlette", "/tmp/squint_corpus/starlette"),
+        ("kysely", "/tmp/squint_corpus/kysely"),
+        ("ky", "/tmp/squint_corpus/ky"),
+    ] {
+        let items = extract_entries(name, Path::new(path));
+        eprintln!("cal {name}: {} modules", items.len());
+        cal.extend(items);
+    }
 
     let mut model = RoleKnnModel::fit_gallery(&gallery, 60).with_support_bounds(10, 2);
     model.calibrate_mondrian(&cal, 0.05);

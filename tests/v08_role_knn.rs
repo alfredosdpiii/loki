@@ -97,20 +97,31 @@ fn mondrian_explains_outlier() {
 }
 
 #[test]
-fn embedded_model_abstains_on_typescript() {
+fn embedded_model_covers_ts() {
     let model = loki::role_knn::embedded_model().expect("embedded role gallery");
     let json = model.to_json().expect("serialize embedded model");
     let roundtrip = RoleKnnModel::from_json(&json).expect("deserialize embedded model");
 
-    let verdict = roundtrip.evaluate(
+    let ts_verdict = roundtrip.evaluate(
         LangFamily::TsJs,
         ModuleRole::CoreLogic,
         &[1.0; NODE_DIM],
         Some("unseen_ts_repo"),
     );
     assert!(
-        matches!(verdict, RoleVerdict::Abstain { .. }),
-        "uncalibrated TS must abstain, got {verdict:?}"
+        !matches!(ts_verdict, RoleVerdict::Abstain { .. }),
+        "calibrated TS CoreLogic should not abstain, got {ts_verdict:?}"
+    );
+
+    let other_verdict = roundtrip.evaluate(
+        LangFamily::Other,
+        ModuleRole::CoreLogic,
+        &[1.0; NODE_DIM],
+        Some("unseen_other_repo"),
+    );
+    assert!(
+        matches!(other_verdict, RoleVerdict::Abstain { .. }),
+        "uncalibrated Other language must abstain, got {other_verdict:?}"
     );
 }
 
