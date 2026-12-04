@@ -554,10 +554,17 @@ pub fn audit_rules_from_data(
                     0.0
                 };
                 let immutable = crate::config::is_immutable_rule(&rule);
+                let wilson_demote = crate::rule_lifecycle::recommend_lifecycle_action(
+                    crate::rule_lifecycle::RuleTier::Block,
+                    usize::try_from(blocks).unwrap_or(usize::MAX),
+                    usize::try_from(conversions).unwrap_or(usize::MAX),
+                    usize::try_from(thrashes + bypasses).unwrap_or(usize::MAX),
+                ) == crate::rule_lifecycle::LifecycleAction::DemoteToWarn;
                 let recommend_warn = !immutable
-                    && blocks >= 10
-                    && (thrash_rate >= 0.25
-                        || (conversion_rate < 0.50 && retry_rate + bypass_rate >= 0.40));
+                    && (wilson_demote
+                        || (blocks >= 10
+                            && (thrash_rate >= 0.25
+                                || (conversion_rate < 0.50 && retry_rate + bypass_rate >= 0.40))));
                 RuleAuditRow {
                     rule,
                     blocks,

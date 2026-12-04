@@ -1,0 +1,65 @@
+{
+  "name": "loki",
+  "version": "0.9.0",
+  "description": "Deterministic write-time code quality, anti-slop, security, and pre-PR guardrails for AI coding agents (zero LLM calls).",
+  "repository": "https://github.com/alfredosdpiii/loki",
+  "license": "MIT",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki protect --harness claude"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki shell-writes --harness claude"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki hook --harness claude"
+          }
+        ]
+      },
+      {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki read-context --harness claude"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki verify"
+          }
+        ]
+      }
+    ]
+  },
+  "mcpServers": {
+    "loki": {
+      "command": "loki",
+      "args": ["mcp-serve"]
+    }
+  }
+}

@@ -2243,11 +2243,20 @@ fn written_complexity_notes(
                 let end_usize = usize::try_from(item.end).unwrap_or(start_usize);
                 let lo = start_usize.saturating_sub(1).min(file_lines.len());
                 let hi = end_usize.min(file_lines.len()).max(lo);
-                let hint = crate::shape::refactor_hotspot_hint(
-                    &file_lines[lo..hi],
+                let hint = crate::extract_hint::suggest_extract_method(
+                    slop_language(name).unwrap_or(""),
+                    &after[name],
                     start_usize,
-                    Some("cc"),
-                );
+                    end_usize,
+                )
+                .map(|plan| plan.format_hint())
+                .unwrap_or_else(|| {
+                    crate::shape::refactor_hotspot_hint(
+                        &file_lines[lo..hi],
+                        start_usize,
+                        Some("cc"),
+                    )
+                });
                 notes.push(format!(
                     "{name}:{}: loki/slop-complexity: {} cyclomatic complexity {change}{} (> {SLOP_COMPLEXITY}); {hint}",
                     item.start, item.name, item.complexity

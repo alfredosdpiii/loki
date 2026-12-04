@@ -51,7 +51,9 @@ fn line_branch_points(trimmed: &str) -> usize {
     if trimmed.starts_with("//") || trimmed.starts_with('#') {
         return 0;
     }
-    const KWS: [&str; 8] = ["if ", "elif ", "else if ", "for ", "while ", "match ", "case ", "catch "];
+    const KWS: [&str; 8] = [
+        "if ", "elif ", "else if ", "for ", "while ", "match ", "case ", "catch ",
+    ];
     let kw_hits = KWS.iter().filter(|&&kw| trimmed.contains(kw)).count();
     let and_hits = trimmed.matches("\x26\x26").count();
     let or_hits = trimmed.matches("\x7c\x7c").count();
@@ -71,16 +73,21 @@ fn extract_functions(text: &str) -> Vec<FuncMetric> {
             if let Some(prev) = current.take() {
                 out.push(prev);
             }
-            current = Some(FuncMetric { name, line: idx + 1, cc: 1, sloc: 1 });
+            current = Some(FuncMetric {
+                name,
+                line: idx + 1,
+                cc: 1,
+                sloc: 1,
+            });
         } else if let Some(ref mut cur) = current {
             if !trimmed.is_empty() {
                 cur.sloc += 1;
             }
             cur.cc += line_branch_points(trimmed);
-            if *raw == "}" {
-                if let Some(done) = current.take() {
-                    out.push(done);
-                }
+            if *raw == "}"
+                && let Some(done) = current.take()
+            {
+                out.push(done);
             }
         }
     }
@@ -205,7 +212,9 @@ pub fn check_cross_file_duplicates(
         }
         let norm = normalized_code_lines(other_text);
         for win in norm.windows(CLONE_SHINGLE_LINES) {
-            index.entry(shingle_hash(win)).or_insert((other_path, win[0].0));
+            index
+                .entry(shingle_hash(win))
+                .or_insert((other_path, win[0].0));
         }
     }
     let cur = normalized_code_lines(after);
@@ -234,9 +243,8 @@ pub fn check_cross_file_duplicates(
 }
 
 const SKELETON_KEYWORDS: [&str; 22] = [
-    "if", "else", "elif", "for", "while", "match", "switch", "case", "return", "break",
-    "continue", "try", "except", "catch", "def", "fn", "func", "function", "let", "const",
-    "var", "async",
+    "if", "else", "elif", "for", "while", "match", "switch", "case", "return", "break", "continue",
+    "try", "except", "catch", "def", "fn", "func", "function", "let", "const", "var", "async",
 ];
 
 fn skip_quoted_chars(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) {
@@ -249,9 +257,16 @@ fn skip_quoted_chars(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote
     }
 }
 
-fn push_ident_skeleton(first: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+fn push_ident_skeleton(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) {
     let mut ident = String::from(first);
-    while chars.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+    while chars
+        .peek()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+    {
         if let Some(ch) = chars.next() {
             ident.push(ch);
         }
@@ -274,7 +289,10 @@ fn skeleton_line(line: &str) -> String {
         } else if c.is_ascii_alphabetic() || c == '_' {
             push_ident_skeleton(c, &mut chars, &mut out);
         } else if c.is_ascii_digit() {
-            while chars.peek().is_some_and(|ch| ch.is_ascii_digit() || *ch == '.') {
+            while chars
+                .peek()
+                .is_some_and(|ch| ch.is_ascii_digit() || *ch == '.')
+            {
                 let _ = chars.next();
             }
             out.push('#');
@@ -365,7 +383,8 @@ fn parse_header(raw: &str) -> Vec<String> {
 }
 ";
         let added: HashSet<usize> = (1..=12).collect();
-        let dupes = check_cross_file_duplicates("src/new.rs", shared, &added, &[("src/utils.rs", shared)]);
+        let dupes =
+            check_cross_file_duplicates("src/new.rs", shared, &added, &[("src/utils.rs", shared)]);
         assert_eq!(dupes.len(), 1, "{dupes:?}");
         assert_eq!(dupes[0].rule, "loki/cross-file-duplicate");
         assert!(dupes[0].message.contains("src/utils.rs:1"));

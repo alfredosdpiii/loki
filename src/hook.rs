@@ -2120,7 +2120,11 @@ fn check_rust_file(
                 warnings,
             )?;
             if let Some(ref gd) = git_dir {
-                crate::telemetry::record_latency(gd, "clippy", started.elapsed().as_millis() as u64);
+                crate::telemetry::record_latency(
+                    gd,
+                    "clippy",
+                    started.elapsed().as_millis() as u64,
+                );
             }
         }
         batch.checked.insert(key);

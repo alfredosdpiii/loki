@@ -43,7 +43,9 @@ fn home() -> PathBuf {
 /// `daemon_paths`: the socket and lock of `root`'s daemon, none when the socket path would not fit a
 /// `sockaddr_un` (107 bytes).
 pub fn daemon_paths(root: &Path) -> Option<(PathBuf, PathBuf)> {
-    let identity = crate::compat::sha256_hex(crate::resolve(root).as_os_str().as_encoded_bytes())[..16].to_string();
+    let identity = crate::compat::sha256_hex(crate::resolve(root).as_os_str().as_encoded_bytes())
+        [..16]
+        .to_string();
     let directory = home().join(".cache/loki/d");
     let socket = directory.join(&identity);
     if socket.as_os_str().len() > 107 {
@@ -73,7 +75,10 @@ pub fn autostart(root: &Path, paths: &(PathBuf, PathBuf)) {
     {
         return;
     }
-    let created = std::fs::OpenOptions::new().write(true).create_new(true).open(lock);
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock);
     if created.is_err() {
         let fresh = std::fs::metadata(lock)
             .and_then(|m| m.modified())
@@ -93,10 +98,17 @@ pub fn autostart(root: &Path, paths: &(PathBuf, PathBuf)) {
             return;
         }
     }
-    let Ok(engine) = std::env::current_exe() else { return };
+    let Ok(engine) = std::env::current_exe() else {
+        return;
+    };
     use std::os::unix::process::CommandExt;
     let _ = Command::new(engine)
-        .args(["--root".as_ref(), root.as_os_str(), "daemon".as_ref(), "serve".as_ref()])
+        .args([
+            "--root".as_ref(),
+            root.as_os_str(),
+            "daemon".as_ref(),
+            "serve".as_ref(),
+        ])
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -138,7 +150,9 @@ pub fn client(argv: &[String], stdin: &mut dyn Read) -> Forwarded {
 }
 
 fn build_request(argv: &[String], raw: &str) -> std::io::Result<Value> {
-    let env: serde_json::Map<String, Value> = std::env::vars().map(|(k, v)| (k, Value::String(v))).collect();
+    let env: serde_json::Map<String, Value> = std::env::vars()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
     let cwd = std::env::current_dir()?;
     Ok(json!({
         "engine": engine_digest(),
@@ -178,7 +192,9 @@ fn parse_reply(reply: &Value) -> Option<Reply> {
 
 fn read_harness_stdin(argv: &[String], stdin: &mut dyn Read) -> Option<String> {
     let mut raw = String::new();
-    if argv.iter().any(|a| a == "--harness" || a == "--preview") && stdin.read_to_string(&mut raw).is_err() {
+    if argv.iter().any(|a| a == "--harness" || a == "--preview")
+        && stdin.read_to_string(&mut raw).is_err()
+    {
         return None;
     }
     Some(raw)
@@ -243,7 +259,8 @@ fn prepare_socket_dir(socket: &Path) -> Result<(), &'static str> {
         .mode(0o700)
         .create(directory)
         .is_ok();
-    let owned = std::fs::metadata(directory).map(|m| m.uid()).ok() == Some(rustix::process::getuid().as_raw());
+    let owned = std::fs::metadata(directory).map(|m| m.uid()).ok()
+        == Some(rustix::process::getuid().as_raw());
     if !created || !owned {
         return Err("loki: daemon directory is not owned by this user\n");
     }
@@ -302,7 +319,11 @@ fn accept_loop(root: &Path, socket: &Path, engine: &str) -> std::io::Result<()> 
 /// or a request names another engine (`stop` does).
 fn serve(root: &Path) -> (i32, String, String) {
     let Some((socket, lock)) = daemon_paths(root) else {
-        return (1, String::new(), "loki: daemon socket path too long\n".into());
+        return (
+            1,
+            String::new(),
+            "loki: daemon socket path too long\n".into(),
+        );
     };
     if let Err(message) = prepare_socket_dir(&socket) {
         return (1, String::new(), message.into());

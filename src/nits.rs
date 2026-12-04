@@ -120,9 +120,10 @@ pub fn score(
             *slot = WarmWorker::start(launchers, SERVER_DRIVER, json!("ping"));
         }
         if let Some(worker) = slot.as_mut() {
-            match worker.request(payload.clone()).and_then(|val| {
-                parse_value(val).ok_or_else(|| "unreadable reply".to_string())
-            }) {
+            match worker
+                .request(payload.clone())
+                .and_then(|val| parse_value(val).ok_or_else(|| "unreadable reply".to_string()))
+            {
                 Ok(found) => return Ok(found),
                 Err(_) => {
                     *slot = None;

@@ -27,7 +27,7 @@ const COMMANDS: [&str; 14] = [
     "daemon",
     "init",
 ];
-const TOP_USAGE: &str = "usage: loki [-h] [--version] [--root ROOT]\n            {verify-installation,explain,context,elixir,apply,shell,shell-writes,protect,hook,scan,slop,hygiene,daemon,init} ...";
+const TOP_USAGE: &str = "usage: loki [-h] [--version] [--root ROOT]\n            {verify-installation,explain,context,elixir,apply,shell,shell-writes,protect,hook,scan,slop,hygiene,daemon,init,verify,pre-pr,mcp-serve,mcp-proxy,attest,conventions,sandbox,claim,release,mine-candidates,rule-backtest,stats,fix,shape,audit-rules,read-context} ...";
 
 const USAGES: &[(&str, &str)] = &[
     (

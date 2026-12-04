@@ -651,6 +651,9 @@ pub fn protected_change_violations(
         ".loki/read-context-seen.json",
         ".loki/pkg-cache.json",
         ".loki/analyzer-cache.json",
+        ".loki/pre-pr-pass.json",
+        ".loki/leases.json",
+        ".loki/leases.lock",
     ];
     Ok(changes
         .iter()

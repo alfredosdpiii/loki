@@ -11,19 +11,25 @@ pub mod agy;
 pub mod analyzers;
 pub mod apply;
 pub mod arch;
+pub mod attest;
 pub mod auto_setup;
 pub mod autofix;
 pub mod cache;
 pub mod child;
+pub mod ci_parity;
 pub mod color;
 pub mod compat;
 pub mod config;
+pub mod conventions;
 pub mod daemon;
 pub mod datamodel;
 pub mod deadcode;
+pub mod diag;
+pub mod diffcov;
 pub mod diffguard;
 pub mod elixir;
 pub mod evidence;
+pub mod extract_hint;
 pub mod extrarules;
 pub mod git;
 pub mod graph_jepa;
@@ -32,15 +38,21 @@ pub mod hygiene;
 pub mod hygiene_model;
 pub mod impact;
 pub mod imports;
+pub mod infra_rules;
 pub mod init;
 pub mod installation;
 pub mod jepa;
 pub mod jsrules;
 pub mod langrules;
 pub mod learned;
+pub mod leases;
+pub mod mcp_proxy;
+pub mod mcp_serve;
 pub mod monotone;
 pub mod mutate;
 pub mod nits;
+pub mod pr_rules;
+pub mod pre_pr;
 pub mod preread;
 pub mod proc;
 pub mod project;
@@ -49,16 +61,21 @@ pub mod pyast;
 pub mod pyjson;
 pub mod ratchet;
 pub mod registry;
+pub mod reward_hack;
 pub mod role_knn;
+pub mod rule_lifecycle;
 pub mod rules;
 pub mod run;
+pub mod sandbox;
 pub mod scan;
+pub mod schema_guard;
 pub mod settings;
 pub mod shape;
 pub mod shell;
 pub mod slop;
 pub mod supplychain;
 pub mod symbols;
+pub mod taint;
 pub mod telemetry;
 pub mod testgate;
 pub mod text;
@@ -804,10 +821,42 @@ fn preview_hygiene(
 ) {
     let mut symbol_notes = Vec::new();
     let git_dir = run::git_dir_for(root);
+    let schema_graph = schema_guard::SchemaGraph::load_from_repo(root);
     for (name, before, after) in changes {
         violations.extend(trojan::check_invisible_unicode(name, after));
         violations.extend(trojan::check_cuckoo_config(name, before, after));
         violations.extend(trojan::check_slopsquatting(root, name, before, after));
+        violations.extend(reward_hack::check_reward_hacking(
+            root,
+            name,
+            (!before.is_empty()).then_some(before.as_str()),
+            after,
+        ));
+        violations.extend(pr_rules::check_pr_rules(
+            name,
+            (!before.is_empty()).then_some(before.as_str()),
+            after,
+        ));
+        violations.extend(infra_rules::check_infra_write_rules(
+            name,
+            (!before.is_empty()).then_some(before.as_str()),
+            after,
+        ));
+        violations.extend(schema_guard::check_schema_rules(
+            &schema_graph,
+            name,
+            (!before.is_empty()).then_some(before.as_str()),
+            after,
+        ));
+        violations.extend(schema_guard::check_vacuous_authz(
+            name,
+            (!before.is_empty()).then_some(before.as_str()),
+            after,
+        ));
+        let active_session = std::env::var("LOKI_SESSION_ID").unwrap_or_else(|_| "default".into());
+        if let Some(conflict) = leases::check_lease_conflict(root, name, &active_session) {
+            violations.push(conflict);
+        }
         if let Some(ref gd) = git_dir {
             let flagged = monotone::load_flagged_lines(gd, name);
             if !flagged.is_empty() {

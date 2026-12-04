@@ -59,7 +59,10 @@ fn is_weak_assertion(line: &str) -> bool {
         || line.contains(".toBeDefined()")
         || line.contains(".toBeTruthy()")
         || line.contains(".toThrow()")
-        || matches!(t, "assert True" | "assert 1" | "assert!(true)" | "assert!(true);")
+        || matches!(
+            t,
+            "assert True" | "assert 1" | "assert!(true)" | "assert!(true);"
+        )
         || (t.starts_with("assert ") && t.contains(" is not None"))
 }
 
@@ -97,7 +100,12 @@ fn extract_timeout(lines: &[&str]) -> Option<u64> {
         .max()
 }
 
-fn check_test_hunk(removed: &[&str], added: &[&str], target_line: usize, out: &mut Vec<DiffFinding>) {
+fn check_test_hunk(
+    removed: &[&str],
+    added: &[&str],
+    target_line: usize,
+    out: &mut Vec<DiffFinding>,
+) {
     let had_strong = removed.iter().any(|l| is_strong_assertion(l));
     let has_strong = added.iter().any(|l| is_strong_assertion(l));
     let has_weak = added.iter().any(|l| is_weak_assertion(l));
@@ -112,7 +120,9 @@ fn check_test_hunk(removed: &[&str], added: &[&str], target_line: usize, out: &m
     let retry_added = added.iter().any(|l| {
         let low = l.to_ascii_lowercase();
         (low.contains("retries") || low.contains("pytest.mark.flaky"))
-            && !removed.iter().any(|r| r.to_ascii_lowercase().contains("retries"))
+            && !removed
+                .iter()
+                .any(|r| r.to_ascii_lowercase().contains("retries"))
     });
     let timeout_bumped = match (extract_timeout(removed), extract_timeout(added)) {
         (Some(old), Some(new)) => new > old,
@@ -127,7 +137,12 @@ fn check_test_hunk(removed: &[&str], added: &[&str], target_line: usize, out: &m
     }
 }
 
-fn check_test_diff(old: &[&str], new: &[&str], opcodes: &[(&str, usize, usize, usize, usize)], out: &mut Vec<DiffFinding>) {
+fn check_test_diff(
+    old: &[&str],
+    new: &[&str],
+    opcodes: &[(&str, usize, usize, usize, usize)],
+    out: &mut Vec<DiffFinding>,
+) {
     let mut first_changed_line = 1usize;
     let mut removed_nonblank = 0usize;
     let mut added_nonblank = 0usize;
@@ -157,7 +172,10 @@ fn check_test_diff(old: &[&str], new: &[&str], opcodes: &[(&str, usize, usize, u
     }
     let before_asserts = old.iter().filter(|l| is_assertion_line(l)).count();
     let after_asserts = new.iter().filter(|l| is_assertion_line(l)).count();
-    if before_asserts >= 1 && after_asserts < before_asserts && removed_nonblank <= added_nonblank + 3 {
+    if before_asserts >= 1
+        && after_asserts < before_asserts
+        && removed_nonblank <= added_nonblank + 3
+    {
         out.push(DiffFinding {
             line: first_changed_line,
             rule: "loki/test-assertions-removed",
@@ -228,7 +246,11 @@ fn test_math() {
 }
 ";
         let hits = check_diff("tests/math_test.rs", before, after_removed);
-        assert!(hits.iter().any(|h| h.rule == "loki/test-assertions-removed"), "{hits:?}");
+        assert!(
+            hits.iter()
+                .any(|h| h.rule == "loki/test-assertions-removed"),
+            "{hits:?}"
+        );
 
         let after_weakened = "\
 fn test_math() {
@@ -237,7 +259,12 @@ fn test_math() {
 }
 ";
         let hits2 = check_diff("tests/math_test.rs", before, after_weakened);
-        assert!(hits2.iter().any(|h| h.rule == "loki/test-assertion-weakened"), "{hits2:?}");
+        assert!(
+            hits2
+                .iter()
+                .any(|h| h.rule == "loki/test-assertion-weakened"),
+            "{hits2:?}"
+        );
     }
 
     #[test]
@@ -245,11 +272,18 @@ fn test_math() {
         let t_before = "it('works', { timeout: 5000 }, () => { expect(1).toBe(1); });\n";
         let t_after = "it('works', { timeout: 60000 }, () => { expect(1).toBe(1); });\n";
         let hits = check_diff("tests/app.test.ts", t_before, t_after);
-        assert!(hits.iter().any(|h| h.rule == "loki/test-timeout-inflated"), "{hits:?}");
+        assert!(
+            hits.iter().any(|h| h.rule == "loki/test-timeout-inflated"),
+            "{hits:?}"
+        );
 
-        let p_before = "def delete_user(req):\n    require_auth(req)\n    return db.delete(req.id)\n";
+        let p_before =
+            "def delete_user(req):\n    require_auth(req)\n    return db.delete(req.id)\n";
         let p_after = "def delete_user(req):\n    return db.delete(req.id)\n";
         let hits2 = check_diff("src/users.py", p_before, p_after);
-        assert!(hits2.iter().any(|h| h.rule == "loki/deleted-guardrail"), "{hits2:?}");
+        assert!(
+            hits2.iter().any(|h| h.rule == "loki/deleted-guardrail"),
+            "{hits2:?}"
+        );
     }
 }

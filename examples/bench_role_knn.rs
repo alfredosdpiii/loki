@@ -95,13 +95,13 @@ fn main() {
     model.calibrate_mondrian(&cal, 0.05);
 
     let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|arg| arg == "--export") {
-        if let Some(out_path) = args.get(pos + 1) {
-            let json = model.to_json().expect("serialize role gallery");
-            std::fs::write(out_path, &json).expect("write role gallery");
-            println!("Exported {} bytes to {out_path}", json.len());
-            return;
-        }
+    if let Some(pos) = args.iter().position(|arg| arg == "--export")
+        && let Some(out_path) = args.get(pos + 1)
+    {
+        let json = model.to_json().expect("serialize role gallery");
+        std::fs::write(out_path, &json).expect("write role gallery");
+        println!("Exported {} bytes to {out_path}", json.len());
+        return;
     }
 
     println!("| Test Repo        | Eval | Covered      | Anomalous    | Abstained    |");

@@ -33,7 +33,10 @@ pub fn quote(text: &str, safe: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         let c = byte as char;
-        if byte.is_ascii_alphanumeric() || "_.-~".contains(c) || (byte.is_ascii() && safe.contains(c)) {
+        if byte.is_ascii_alphanumeric()
+            || "_.-~".contains(c)
+            || (byte.is_ascii() && safe.contains(c))
+        {
             out.push(c);
         } else {
             out.push_str(&format!("%{byte:02X}"));
@@ -49,7 +52,10 @@ pub fn registry_url(ecosystem: &str, name: &str) -> String {
         "npm" => format!("https://registry.npmjs.org/{quoted}"),
         "pypi" => format!("https://pypi.org/pypi/{quoted}/json"),
         "crates" => format!("https://crates.io/api/v1/crates/{quoted}"),
-        "go" => format!("https://proxy.golang.org/{}/@latest", quote(&go_proxy_name(name), "/")),
+        "go" => format!(
+            "https://proxy.golang.org/{}/@latest",
+            quote(&go_proxy_name(name), "/")
+        ),
         _ => format!("https://hex.pm/api/packages/{quoted}"),
     }
 }
@@ -66,7 +72,9 @@ pub fn dependency_violation(ecosystem: &str, name: &str, lookup: Lookup) -> Opti
         Ok(status) => Some(format!(
             "{ecosystem}: registry check unavailable: {name}: HTTP {status}"
         )),
-        Err(error) => Some(format!("{ecosystem}: registry check unavailable: {name}: {error}")),
+        Err(error) => Some(format!(
+            "{ecosystem}: registry check unavailable: {name}: {error}"
+        )),
     }
 }
 
@@ -113,7 +121,11 @@ pub fn fetch(url: &str) -> Lookup {
             .user_agent("loki/1")
             .build()
             .map_err(|e| format!("<urlopen error {e}>"))?;
-        let response = client.get(effective(url)).send().await.map_err(|e| url_error(&e))?;
+        let response = client
+            .get(effective(url))
+            .send()
+            .await
+            .map_err(|e| url_error(&e))?;
         Ok(response.status().as_u16())
     })
 }
@@ -133,11 +145,20 @@ pub fn slopsquatting_with(
     let private: Vec<String> = config
         .get("private_packages")
         .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let dependencies: Vec<(String, String)> = crate::hook::manifest_dependencies(root)
         .into_iter()
-        .filter(|(_, name)| !private.iter().any(|prefix| name.starts_with(prefix.as_str())))
+        .filter(|(_, name)| {
+            !private
+                .iter()
+                .any(|prefix| name.starts_with(prefix.as_str()))
+        })
         .collect();
     let mut results: Vec<Option<String>> = vec![None; dependencies.len()];
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -150,8 +171,14 @@ pub fn slopsquatting_with(
                     let Some((ecosystem, name)) = dependencies.get(index) else {
                         return;
                     };
-                    let found = dependency_violation(ecosystem, name, lookup(&registry_url(ecosystem, name)));
-                    slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[index] = found;
+                    let found = dependency_violation(
+                        ecosystem,
+                        name,
+                        lookup(&registry_url(ecosystem, name)),
+                    );
+                    slots
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)[index] = found;
                 }
             });
         }

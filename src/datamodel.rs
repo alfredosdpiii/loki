@@ -40,9 +40,11 @@ fn is_record_target_path(path: &str) -> bool {
         return false;
     }
     let lower = path.to_ascii_lowercase();
-    [".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".ex", ".exs"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    [
+        ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".ex", ".exs",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 fn extract_param_slice(trimmed: &str) -> Option<&str> {

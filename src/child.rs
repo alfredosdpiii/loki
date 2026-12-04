@@ -80,8 +80,16 @@ pub fn run(command: &mut Command, input: Option<&[u8]>, bound: Bound) -> std::io
 /// Spawns `command` with stdin piped and fed `input` (closed after it; `None`: stdin is null), in a process group of
 /// its own when `bound.stop.group`. stdout and stderr are as the command set them; the piped ones are drained from
 /// now on.
-pub fn start(command: &mut Command, input: Option<&[u8]>, bound: Bound) -> std::io::Result<Running> {
-    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+pub fn start(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    bound: Bound,
+) -> std::io::Result<Running> {
+    command.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     if bound.stop.group {
         command.process_group(0);
     }
@@ -95,8 +103,14 @@ pub fn start(command: &mut Command, input: Option<&[u8]>, bound: Bound) -> std::
     }
     let (sender, done) = mpsc::channel();
     let streams: [Option<Box<dyn Read + Send>>; 2] = [
-        child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
-        child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
     ];
     let kept: [Arc<Mutex<Kept>>; 2] = Default::default();
     let mut readers = 0;
@@ -176,7 +190,10 @@ impl Running {
                 break;
             }
         }
-        let [stdout, stderr] = self.kept.each_ref().map(|kept| Kept::take(kept, self.bound.keep));
+        let [stdout, stderr] = self
+            .kept
+            .each_ref()
+            .map(|kept| Kept::take(kept, self.bound.keep));
         Output {
             end,
             stdout: stdout.bytes,
@@ -238,9 +255,10 @@ impl Watched {
         let waiter = shared.clone();
         std::thread::spawn(move || {
             // Wait without reaping, so a signal sent under the lock below never reaches another process.
-            while let Err(rustix::io::Errno::INTR) =
-                rustix::process::waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT)
-            {}
+            while let Err(rustix::io::Errno::INTR) = rustix::process::waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            ) {}
             let mut state = waiter.0.lock().unwrap_or_else(PoisonError::into_inner);
             state.reaped = Some(child.wait().ok());
             drop(state);
@@ -304,7 +322,11 @@ impl Watched {
                 return Waited::Cancelled;
             }
             state = match deadline {
-                None => self.shared.1.wait(state).unwrap_or_else(PoisonError::into_inner),
+                None => self
+                    .shared
+                    .1
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
                 Some(deadline) => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {

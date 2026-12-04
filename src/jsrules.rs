@@ -545,7 +545,10 @@ re!(
     JS_TAUTOLOGY_TEST,
     r"\bexpect\s*\(\s*(true|false)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)"
 );
-re!(JS_SKIPPED_TEST, r"(?m)^[ \t]*(?:it|test|describe)\.skip\s*\(");
+re!(
+    JS_SKIPPED_TEST,
+    r"(?m)^[ \t]*(?:it|test|describe)\.skip\s*\("
+);
 
 fn js_effect_gen_rules(masked: &Text, findings: &mut Vec<Finding>) {
     for found in EFFECT_GEN_OPEN.iter(masked) {
@@ -573,9 +576,14 @@ fn js_async_slop_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) 
     for found in JS_ASYNC_MAP.iter(masked) {
         let line_start = text.sl(0, found.start()).rfind('\n').map_or(0, |i| i + 1);
         let prefix = masked.sl(line_start, found.start());
-        let wrapped = ["Promise.all", "Promise.allSettled", "Promise.race", "Promise.any"]
-            .iter()
-            .any(|p| prefix.contains(p));
+        let wrapped = [
+            "Promise.all",
+            "Promise.allSettled",
+            "Promise.race",
+            "Promise.any",
+        ]
+        .iter()
+        .any(|p| prefix.contains(p));
         if !wrapped {
             findings.push((
                 "loki/js-unawaited-map-async",
@@ -618,7 +626,8 @@ fn js_test_weakening_rules(text: &Text, masked: &Text, findings: &mut Vec<Findin
     for found in JS_TAUTOLOGY_TEST.iter(masked) {
         findings.push((
             "loki/tautological-test",
-            "tautological assertion `expect(true).toBe(true)` always passes and tests nothing".into(),
+            "tautological assertion `expect(true).toBe(true)` always passes and tests nothing"
+                .into(),
             found.start(),
         ));
     }
@@ -1007,19 +1016,32 @@ mod tests {
         let bad = Text::new(
             "const a = Effect.gen(function* () {\n  await fetch('/x');\n  Effect.runSync(other());\n  return yield* fetchUser().pipe(Effect.catchAll(() => Effect.void));\n});\nconst b = Effect.fail(new Error('boom'));\nconst c = items.map(async (x) => send(x));\nconst d = new Promise(async (resolve) => resolve(1));\nexpect(true).toBe(true);\nit.skip('broken', () => {});\n",
         );
-        let rules: Vec<&str> = javascript_rules(&bad).into_iter().map(|(r, _, _)| r).collect();
+        let rules: Vec<&str> = javascript_rules(&bad)
+            .into_iter()
+            .map(|(r, _, _)| r)
+            .collect();
         assert!(rules.contains(&"loki/effect-swallowed-error"), "{rules:?}");
-        assert!(rules.contains(&"loki/effect-run-inside-effect"), "{rules:?}");
+        assert!(
+            rules.contains(&"loki/effect-run-inside-effect"),
+            "{rules:?}"
+        );
         assert!(rules.contains(&"loki/effect-await-in-gen"), "{rules:?}");
         assert!(rules.contains(&"loki/effect-untagged-error"), "{rules:?}");
         assert!(rules.contains(&"loki/js-unawaited-map-async"), "{rules:?}");
-        assert!(rules.contains(&"loki/js-async-promise-executor"), "{rules:?}");
+        assert!(
+            rules.contains(&"loki/js-async-promise-executor"),
+            "{rules:?}"
+        );
         assert!(rules.contains(&"loki/tautological-test"), "{rules:?}");
         assert!(rules.contains(&"loki/skipped-test"), "{rules:?}");
 
         let clean = Text::new(
             "const ok = Effect.gen(function* () {\n  return yield* fetchUser().pipe(Effect.catchTag('NotFound', (e) => Effect.logWarning(e)));\n});\nconst all = await Promise.all(items.map(async (x) => send(x)));\n// tracked in #123\nit.skip('pending upstream fix', () => {});\n",
         );
-        assert!(javascript_rules(&clean).is_empty(), "{:?}", javascript_rules(&clean));
+        assert!(
+            javascript_rules(&clean).is_empty(),
+            "{:?}",
+            javascript_rules(&clean)
+        );
     }
 }

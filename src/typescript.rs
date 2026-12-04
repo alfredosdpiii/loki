@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub const TYPESCRIPT_SUFFIXES: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+pub const TYPESCRIPT_SUFFIXES: [&str; 8] =
+    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
 const CHECKER: &str = r#"
 const path = require('node:path');
@@ -181,7 +182,10 @@ pub fn typescript_compiler(root: &Path) -> Option<PathBuf> {
         return Some(local);
     }
     let tsc = proc::which("tsc")?;
-    let compiler = resolve(Path::new(&tsc)).parent()?.parent()?.join("lib/typescript.js");
+    let compiler = resolve(Path::new(&tsc))
+        .parent()?
+        .parent()?
+        .join("lib/typescript.js");
     compiler.is_file().then_some(compiler)
 }
 
@@ -209,7 +213,10 @@ fn diagnostics(
     overrides: Option<&Path>,
     shadow: Option<&Path>,
 ) -> Result<Report, CheckError> {
-    let text = |p: Option<&Path>| p.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let text = |p: Option<&Path>| {
+        p.map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
     let command = vec![
         "node".to_string(),
         "-e".into(),
@@ -228,7 +235,8 @@ fn diagnostics(
         )));
     }
     let stdout = proc::text(&result.stdout);
-    let report: Value = serde_json::from_str(&stdout).map_err(|e| invalid(crate::pyjson::error_text(&stdout, &e)))?;
+    let report: Value = serde_json::from_str(&stdout)
+        .map_err(|e| invalid(crate::pyjson::error_text(&stdout, &e)))?;
     let mut found = Counter::new();
     let mut lines = HashMap::new();
     for item in report["diagnostics"].as_array().into_iter().flatten() {
@@ -239,7 +247,9 @@ fn diagnostics(
             item[3].as_str().unwrap_or("").to_string(),
         );
         found.add(key.clone());
-        lines.entry(key).or_insert(item[4].as_i64().unwrap_or(0) + 1);
+        lines
+            .entry(key)
+            .or_insert(item[4].as_i64().unwrap_or(0) + 1);
     }
     let uncovered = report["uncovered"].as_array().cloned().unwrap_or_default();
     Ok(Report {
@@ -258,8 +268,10 @@ fn typescript_state(
     overrides: Option<&BTreeMap<String, String>>,
 ) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let mut files: BTreeMap<String, Option<Vec<u8>>> =
-        changes.iter().map(|c| (c.path.clone(), c.after.clone())).collect();
+    let mut files: BTreeMap<String, Option<Vec<u8>>> = changes
+        .iter()
+        .map(|c| (c.path.clone(), c.after.clone()))
+        .collect();
     for (name, text) in overrides.into_iter().flatten() {
         files.insert(name.clone(), Some(text.clone().into_bytes()));
     }
@@ -305,7 +317,11 @@ fn typescript_extends(raw: Option<&[u8]>) -> Option<HashSet<String>> {
         None => vec![],
     };
     let mut names = HashSet::new();
-    for target in targets.iter().filter_map(Value::as_str).filter(|t| t.starts_with('.')) {
+    for target in targets
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|t| t.starts_with('.'))
+    {
         let path = crate::slop::normpath(target);
         names.insert(format!("{path}.json"));
         names.insert(path);
@@ -336,7 +352,12 @@ fn report_setup(notices: Option<&mut Vec<String>>, message: String) -> Vec<Strin
     }
 }
 
-fn read_base_file(root: &Path, base: &str, path: &str, deadline: Deadline) -> Result<Option<Vec<u8>>, CheckError> {
+fn read_base_file(
+    root: &Path,
+    base: &str,
+    path: &str,
+    deadline: Deadline,
+) -> Result<Option<Vec<u8>>, CheckError> {
     match git_output(root, &["show", &format!("{base}:{path}")], deadline, None) {
         Ok(raw) => Ok(Some(raw)),
         Err(CheckError::Value(_)) => Ok(None),
@@ -355,7 +376,9 @@ fn check_config_and_deps(
         .chain(overrides.into_iter().flatten().map(|(k, _)| k.as_str()));
     for name in names {
         if typescript_config_json(name, extends) {
-            return Some(format!("{name}: JSON/config change requires separate review"));
+            return Some(format!(
+                "{name}: JSON/config change requires separate review"
+            ));
         }
         if name.starts_with("node_modules/") {
             return Some("typescript: dependency changes require separate review".into());
@@ -405,7 +428,9 @@ fn prepare_typescript_check(
     };
     let (base, changes) = git::git_changes(root, None, deadline)?;
     let Some(base) = base else {
-        return Ok(Prepared::Setup("typescript: committed base required".into()));
+        return Ok(Prepared::Setup(
+            "typescript: committed base required".into(),
+        ));
     };
     let policy = git::base_policy(root, Some(&base), deadline)?.unwrap_or_default();
     let findings = git::protected_change_violations(&changes, &policy)?;
@@ -489,14 +514,20 @@ fn baseline_diagnostics(
     deadline: Deadline,
 ) -> Result<Counter<Key>, CheckError> {
     let texts = load_base_texts(root, base, &after.found, deadline)?;
-    if !possibly_existing(after.found.keys().map(|k| (k.0.as_str(), k.3.as_str())), &texts) {
+    if !possibly_existing(
+        after.found.keys().map(|k| (k.0.as_str(), k.3.as_str())),
+        &texts,
+    ) {
         return Ok(Counter::new());
     }
     let before = dir.join("before");
     git::materialize_base(root, base, &before, deadline)?;
     if root.join("node_modules").is_dir() {
-        std::os::unix::fs::symlink(resolve(&root.join("node_modules")), before.join("node_modules"))
-            .map_err(|e| CheckError::os(&e, None))?;
+        std::os::unix::fs::symlink(
+            resolve(&root.join("node_modules")),
+            before.join("node_modules"),
+        )
+        .map_err(|e| CheckError::os(&e, None))?;
     }
     Ok(diagnostics(compiler, &before, None, deadline, None, None)?.found)
 }
@@ -511,7 +542,10 @@ fn format_findings(after: &Report, previous: &Counter<Key>) -> Vec<String> {
         };
         crate::evidence::finding(&format!("typescript:{code}"), Some(&key.0));
         for _ in 0..count {
-            findings.push(format!("{}:{}: {label}: {}", key.0, after.lines[&key], key.2));
+            findings.push(format!(
+                "{}:{}: {label}: {}",
+                key.0, after.lines[&key], key.2
+            ));
         }
     }
     findings
@@ -574,7 +608,8 @@ pub fn typescript_violations(
     notices: Option<&mut Vec<String>>,
     overrides: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<String>, CheckError> {
-    let (compiler, base, raw, changes) = match prepare_typescript_check(root, overrides, deadline)? {
+    let (compiler, base, raw, changes) = match prepare_typescript_check(root, overrides, deadline)?
+    {
         Prepared::Ready {
             compiler,
             base,
@@ -599,12 +634,16 @@ pub fn preview_typescript(
     changes: &[(String, String, String)],
     deadline: Deadline,
 ) -> Result<Vec<String>, CheckError> {
-    if config.get("typescript_check") == Some(&Value::Bool(false)) || !root.join("tsconfig.json").is_file() {
+    if config.get("typescript_check") == Some(&Value::Bool(false))
+        || !root.join("tsconfig.json").is_file()
+    {
         return Ok(vec![]);
     }
     let overrides: BTreeMap<String, String> = changes
         .iter()
-        .filter(|(name, _, _)| crate::rules::suffix(name).is_some_and(|s| TYPESCRIPT_SUFFIXES.contains(&s.as_str())))
+        .filter(|(name, _, _)| {
+            crate::rules::suffix(name).is_some_and(|s| TYPESCRIPT_SUFFIXES.contains(&s.as_str()))
+        })
         .map(|(name, _, new)| (name.clone(), new.clone()))
         .collect();
     if overrides.is_empty() {

@@ -65,7 +65,9 @@ pub fn policy(source: &str, path: &str, raw: Option<&[u8]>, base: Option<&str>) 
 pub fn finding(rule: &str, path: Option<&str>) {
     ACTIVE.with(|active| {
         if let Some(evidence) = active.borrow_mut().as_mut() {
-            evidence.findings.push(json!({ "rule": rule, "path": path }));
+            evidence
+                .findings
+                .push(json!({ "rule": rule, "path": path }));
         }
     });
 }
@@ -153,7 +155,10 @@ pub fn record_event(
         return Err(std::io::Error::other("events log is a symlink"));
     }
     if let Some(parent) = path.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
     }
     let event = build_event(operation, outcome, started, evidence);
     append_event(&path, &event)

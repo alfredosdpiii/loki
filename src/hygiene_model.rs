@@ -17,18 +17,42 @@ const LEGACY_THRESHOLD: f32 = 0.55;
 const POW3: [u8; 5] = [1, 3, 9, 27, 81];
 
 const SPEC: [(&str, &str, f32); 12] = [
-    ("deep_nesting", "Deep nesting; flatten with guard clauses", 0.55),
+    (
+        "deep_nesting",
+        "Deep nesting; flatten with guard clauses",
+        0.55,
+    ),
     (
         "poor_naming",
         "Over-abstracted (*Factory), cryptic short name, or magic index",
         0.55,
     ),
-    ("noisy_comment", "Comment restates code or leaves TODO/lint noise", 0.95),
-    ("swallowed_error", "Ignored error or silent fallback value", 0.92),
-    ("dense_line", "Long line, chained calls, or nested ternary", 0.85),
-    ("special_casing", "Stacked hardcoded special-case branches", 0.98),
+    (
+        "noisy_comment",
+        "Comment restates code or leaves TODO/lint noise",
+        0.95,
+    ),
+    (
+        "swallowed_error",
+        "Ignored error or silent fallback value",
+        0.92,
+    ),
+    (
+        "dense_line",
+        "Long line, chained calls, or nested ternary",
+        0.85,
+    ),
+    (
+        "special_casing",
+        "Stacked hardcoded special-case branches",
+        0.98,
+    ),
     ("duplicate_block", "Duplicated logic block", 0.55),
-    ("cramped_layout", "Unbroken statement wall or inconsistent indent", 0.90),
+    (
+        "cramped_layout",
+        "Unbroken statement wall or inconsistent indent",
+        0.90,
+    ),
     (
         "defensive_bloat",
         "Redundant runtime type/null guard or silent default on internal data",
@@ -63,7 +87,9 @@ struct Weights {
 
 impl Weights {
     fn get(&self, name: &str) -> &Tensor {
-        self.params.get(name).unwrap_or_else(|| panic!("missing weight {name}"))
+        self.params
+            .get(name)
+            .unwrap_or_else(|| panic!("missing weight {name}"))
     }
 }
 
@@ -141,7 +167,11 @@ fn read_zip_entry(zip: &[u8], pos: usize) -> Result<(String, Vec<u8>, usize), St
         .map_err(|_| "weights.npz: non-utf8 entry name")?
         .to_string();
     let data = read_local_payload(zip, &hdr)?;
-    Ok((name, data, pos + 46 + hdr.name_len + hdr.extra_len + hdr.comment_len))
+    Ok((
+        name,
+        data,
+        pos + 46 + hdr.name_len + hdr.extra_len + hdr.comment_len,
+    ))
 }
 
 /// Extracts all entries from a ZIP archive via its Central Directory.
@@ -169,16 +199,27 @@ fn npy_payload(npy: &[u8]) -> Result<&[u8], String> {
         return Err("invalid .npy magic".into());
     }
     let (hstart, hlen) = if npy[6] == 1 {
-        (10usize, u16_le(npy, 8).ok_or("truncated .npy v1 header")? as usize)
+        (
+            10usize,
+            u16_le(npy, 8).ok_or("truncated .npy v1 header")? as usize,
+        )
     } else {
-        (12usize, u32_le(npy, 8).ok_or("truncated .npy v2 header")? as usize)
+        (
+            12usize,
+            u32_le(npy, 8).ok_or("truncated .npy v2 header")? as usize,
+        )
     };
-    npy.get(hstart + hlen..).ok_or_else(|| "truncated .npy payload".into())
+    npy.get(hstart + hlen..)
+        .ok_or_else(|| "truncated .npy payload".into())
 }
 
 fn parse_shape(dims: &str) -> Result<Vec<usize>, String> {
     dims.split(',')
-        .map(|d| d.trim().parse::<usize>().map_err(|_| format!("bad dim: {d}")))
+        .map(|d| {
+            d.trim()
+                .parse::<usize>()
+                .map_err(|_| format!("bad dim: {d}"))
+        })
         .collect()
 }
 
@@ -400,7 +441,14 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 /// `out = a @ b + bias` where `a` is `(m, k)`, `b` is `(k, n)`, optional `bias` is `(n,)`.
-fn matmul_add(a: &[f32], b: &[f32], bias: Option<&[f32]>, m: usize, k: usize, n: usize) -> Vec<f32> {
+fn matmul_add(
+    a: &[f32],
+    b: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; m * n];
     for i in 0..m {
         let out_row = &mut out[i * n..(i + 1) * n];
@@ -436,27 +484,31 @@ fn active_kernel_pairs(kernel: &Tensor, c_in: usize) -> Vec<(usize, usize)> {
     active
 }
 
-fn conv1d_cell(
-    cells_line: &[f32],
+struct Conv1dLayout {
     w: usize,
     num_cols: usize,
     c_in: usize,
     pad: isize,
+}
+
+fn conv1d_cell(
+    cells_line: &[f32],
+    layout: Conv1dLayout,
     active: &[(usize, usize)],
     kernel: &Tensor,
     dst: &mut [f32],
 ) {
     let c_out = dst.len();
     for &(offset, ic) in active {
-        let src_w = (w as isize) + (offset as isize) - pad;
-        if src_w < 0 || src_w >= num_cols as isize {
+        let src_w = (layout.w as isize) + (offset as isize) - layout.pad;
+        if src_w < 0 || src_w >= layout.num_cols as isize {
             continue;
         }
-        let val = cells_line[src_w as usize * c_in + ic];
+        let val = cells_line[src_w as usize * layout.c_in + ic];
         if val == 0.0 {
             continue;
         }
-        let k_base = (offset * c_in + ic) * c_out;
+        let k_base = (offset * layout.c_in + ic) * c_out;
         let k_slice = &kernel.data[k_base..k_base + c_out];
         for (d, &kv) in dst.iter_mut().zip(k_slice) {
             *d += val * kv;
@@ -465,7 +517,14 @@ fn conv1d_cell(
 }
 
 /// 1D convolution along the column axis of `cells` `(L, W, C_in)` with `kernel` `(K, C_in, C_out)` and `bias` `(C_out,)`.
-fn conv1d(cells: &[f32], num_lines: usize, num_cols: usize, c_in: usize, kernel: &Tensor, bias: &Tensor) -> Vec<f32> {
+fn conv1d(
+    cells: &[f32],
+    num_lines: usize,
+    num_cols: usize,
+    c_in: usize,
+    kernel: &Tensor,
+    bias: &Tensor,
+) -> Vec<f32> {
     let c_out = kernel.shape[2];
     let pad = ((kernel.shape[0] - 1) / 2) as isize;
     let active = active_kernel_pairs(kernel, c_in);
@@ -475,7 +534,13 @@ fn conv1d(cells: &[f32], num_lines: usize, num_cols: usize, c_in: usize, kernel:
         for w in 0..num_cols {
             let dst = &mut out[(l * num_cols + w) * c_out..(l * num_cols + w + 1) * c_out];
             dst.copy_from_slice(&bias.data);
-            conv1d_cell(cells_line, w, num_cols, c_in, pad, &active, kernel, dst);
+            let layout = Conv1dLayout {
+                w,
+                num_cols,
+                c_in,
+                pad,
+            };
+            conv1d_cell(cells_line, layout, &active, kernel, dst);
         }
     }
     out
@@ -579,7 +644,8 @@ fn attend_head_line(
     for j in 0..ctx.num_lines {
         let kj = &ctx.k_proj[j * ctx.q_dim + h_off..j * ctx.q_dim + h_off + ctx.head_dim];
         let dot: f32 = qi.iter().zip(kj).map(|(&a, &b)| a * b).sum();
-        let rel_idx = ((j as isize - i as isize).clamp(-MAX_REL_DIST, MAX_REL_DIST) + MAX_REL_DIST) as usize;
+        let rel_idx =
+            ((j as isize - i as isize).clamp(-MAX_REL_DIST, MAX_REL_DIST) + MAX_REL_DIST) as usize;
         let l = dot / ctx.scale + ctx.b_rel[rel_idx];
         logits[j] = l;
         max_l = max_l.max(l);
@@ -602,7 +668,13 @@ fn attend_head_line(
     }
 }
 
-fn sink_attn(w: &Weights, layer: &str, state: &[f32], num_lines: usize, d_model: usize) -> Vec<f32> {
+fn sink_attn(
+    w: &Weights,
+    layer: &str,
+    state: &[f32],
+    num_lines: usize,
+    d_model: usize,
+) -> Vec<f32> {
     let wq = w.get(&format!("attn{layer}_wq"));
     let wk = w.get(&format!("attn{layer}_wk"));
     let wv = w.get(&format!("attn{layer}_wv"));
@@ -673,7 +745,14 @@ fn encode_cells(w: &Weights, grid: &[u8], num_lines: usize) -> (Vec<f32>, usize)
 
     let pre_w = w.get("pre_conv3_w");
     let lex_dim = pre_w.shape[2];
-    let mut lex = conv1d(&emb, num_lines, MAX_COLS, emb_dim, pre_w, w.get("pre_conv3_b"));
+    let mut lex = conv1d(
+        &emb,
+        num_lines,
+        MAX_COLS,
+        emb_dim,
+        pre_w,
+        w.get("pre_conv3_b"),
+    );
     relu_in_place(&mut lex);
 
     let lex_cat = concat_last(total_cells, &[(&emb, emb_dim), (&lex, lex_dim)]);
@@ -689,7 +768,10 @@ fn encode_cells(w: &Weights, grid: &[u8], num_lines: usize) -> (Vec<f32>, usize)
     );
     let prefix1 = causal_prefix(&pref1_in, w.get("W_causal1"), num_lines, pref1_dim);
 
-    let gate1_in = concat_last(total_cells, &[(&emb, emb_dim), (&lex, lex_dim), (&prefix1, pref1_dim)]);
+    let gate1_in = concat_last(
+        total_cells,
+        &[(&emb, emb_dim), (&lex, lex_dim), (&prefix1, pref1_dim)],
+    );
     let gate1_w = w.get("gate1_w");
     let gate_dim = gate1_w.shape[1];
     let mut gates = matmul_add(
@@ -704,7 +786,14 @@ fn encode_cells(w: &Weights, grid: &[u8], num_lines: usize) -> (Vec<f32>, usize)
 
     let pref2_proj = w.get("pref2_proj");
     let pref2_dim = pref2_proj.shape[1];
-    let pref2_in = matmul_add(&gates, &pref2_proj.data, None, total_cells, gate_dim, pref2_dim);
+    let pref2_in = matmul_add(
+        &gates,
+        &pref2_proj.data,
+        None,
+        total_cells,
+        gate_dim,
+        pref2_dim,
+    );
     let prefix2 = causal_prefix(&pref2_in, w.get("W_causal2"), num_lines, pref2_dim);
 
     let fuse_in = concat_last(
@@ -730,9 +819,21 @@ fn encode_cells(w: &Weights, grid: &[u8], num_lines: usize) -> (Vec<f32>, usize)
     (cells, cell_dim)
 }
 
-fn encode_sketches(w: &Weights, cells: &[f32], num_lines: usize, cell_dim: usize) -> (Vec<f32>, Vec<f32>, usize) {
+fn encode_sketches(
+    w: &Weights,
+    cells: &[f32],
+    num_lines: usize,
+    cell_dim: usize,
+) -> (Vec<f32>, Vec<f32>, usize) {
     let sketch_w = w.get("sketch_w");
-    let raw = conv1d_relu_sum(cells, num_lines, MAX_COLS, cell_dim, sketch_w, w.get("sketch_b"));
+    let raw = conv1d_relu_sum(
+        cells,
+        num_lines,
+        MAX_COLS,
+        cell_dim,
+        sketch_w,
+        w.get("sketch_b"),
+    );
     let total = sketch_w.shape[2];
     let b_dim = total - SKETCH_DIM;
     let clamped: Vec<f32> = raw.iter().map(|&v| v.clamp(0.0, 1.0)).collect();
@@ -751,9 +852,28 @@ fn encode_sketches(w: &Weights, cells: &[f32], num_lines: usize, cell_dim: usize
 }
 
 /// Block 1: k=3/7/13 pattern convolutions + SimHash stem sketches -> state `(L, d_model)`.
-fn encode_line_state(w: &Weights, cells: &[f32], num_lines: usize, cell_dim: usize) -> (Vec<f32>, usize) {
-    let conv3 = conv1d_relu_sum(cells, num_lines, MAX_COLS, cell_dim, w.get("conv3_w"), w.get("conv3_b"));
-    let conv7 = conv1d_relu_sum(cells, num_lines, MAX_COLS, cell_dim, w.get("conv7_w"), w.get("conv7_b"));
+fn encode_line_state(
+    w: &Weights,
+    cells: &[f32],
+    num_lines: usize,
+    cell_dim: usize,
+) -> (Vec<f32>, usize) {
+    let conv3 = conv1d_relu_sum(
+        cells,
+        num_lines,
+        MAX_COLS,
+        cell_dim,
+        w.get("conv3_w"),
+        w.get("conv3_b"),
+    );
+    let conv7 = conv1d_relu_sum(
+        cells,
+        num_lines,
+        MAX_COLS,
+        cell_dim,
+        w.get("conv7_w"),
+        w.get("conv7_b"),
+    );
     let conv13 = conv1d_relu_sum(
         cells,
         num_lines,
@@ -816,13 +936,26 @@ fn encode_line_state(w: &Weights, cells: &[f32], num_lines: usize, cell_dim: usi
 }
 
 /// Block 2: one cross-line sink-attention + context-MLP residual pass.
-fn apply_context_block(w: &Weights, layer: &str, state: &mut [f32], num_lines: usize, d_model: usize) {
+fn apply_context_block(
+    w: &Weights,
+    layer: &str,
+    state: &mut [f32],
+    num_lines: usize,
+    d_model: usize,
+) {
     let delta = sink_attn(w, layer, state, num_lines, d_model);
     state.iter_mut().zip(&delta).for_each(|(s, &d)| *s += d);
 
     let c1_w = w.get(&format!("cmlp{layer}_w"));
     let c1_b = w.get(&format!("cmlp{layer}_b"));
-    let mut ctx_hidden = matmul_add(state, &c1_w.data, Some(&c1_b.data), num_lines, d_model, c1_w.shape[1]);
+    let mut ctx_hidden = matmul_add(
+        state,
+        &c1_w.data,
+        Some(&c1_b.data),
+        num_lines,
+        d_model,
+        c1_w.shape[1],
+    );
     relu_in_place(&mut ctx_hidden);
 
     let c2_w = w.get(&format!("cmlp{layer}_2_w"));
@@ -902,7 +1035,10 @@ const WINDOW_THRESHOLD_LINES: usize = 256;
 /// Scores only windows around `target_lines` (1-based) when `code` is large, mapping line numbers
 /// back to the full file. Falls back to [`score_code`] on small files or when windows cover most
 /// of the file.
-pub fn score_code_windowed(code: &str, target_lines: &HashSet<usize>) -> Result<Vec<Squiggle>, String> {
+pub fn score_code_windowed(
+    code: &str,
+    target_lines: &HashSet<usize>,
+) -> Result<Vec<Squiggle>, String> {
     if target_lines.is_empty() {
         return Ok(Vec::new());
     }
@@ -916,7 +1052,10 @@ pub fn score_code_windowed(code: &str, target_lines: &HashSet<usize>) -> Result<
         .filter(|&&line| line >= 1 && line <= total)
         .map(|&line| {
             let idx = line - 1;
-            (idx.saturating_sub(WINDOW_RADIUS), (idx + WINDOW_RADIUS + 1).min(total))
+            (
+                idx.saturating_sub(WINDOW_RADIUS),
+                (idx + WINDOW_RADIUS + 1).min(total),
+            )
         })
         .collect();
     if intervals.is_empty() {

@@ -1,0 +1,42 @@
+name: "Loki Pre-PR Guardrails & Attestation"
+description: "Run deterministic Loki pre-PR checks (size budget, diff-line/branch coverage, env/route/manifest wiring, Dockerfile COPY, branch name, local CI parity) and optional DSSE Proof-of-Guardrail attestation."
+inputs:
+  base:
+    description: "Git base ref to diff against (default: origin/main)"
+    required: false
+    default: "origin/main"
+  max-loc:
+    description: "Maximum allowed diff LOC before blocking"
+    required: false
+    default: "3000"
+  run-ci:
+    description: "Run local-safe workflow CI steps"
+    required: false
+    default: "false"
+  attest-output:
+    description: "Optional path to write signed DSSE Proof-of-Guardrail attestation"
+    required: false
+    default: ""
+  attest-key:
+    description: "Optional HMAC signing key for DSSE attestation"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Loki pre-pr
+      shell: bash
+      run: |
+        args=(pre-pr --base "${{ inputs.base }}" --max-loc "${{ inputs.max-loc }}")
+        if [ "${{ inputs.run-ci }}" = "true" ]; then
+          args+=(--run-ci)
+        fi
+        loki "${args[@]}"
+    - name: Emit Proof-of-Guardrail attestation
+      if: ${{ inputs.attest-output != '' }}
+      shell: bash
+      env:
+        LOKI_ATTEST_KEY: ${{ inputs.attest-key }}
+      run: |
+        loki attest --base "${{ inputs.base }}" --output "${{ inputs.attest-output }}"

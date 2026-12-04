@@ -22,8 +22,9 @@ static GO_ERRORF_FIX: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 static EX_LEN_ZERO_FIX: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\blength\s*\(\s*([a-z_]\w*)\s*\)\s*==\s*0\b").ok());
-static RUST_ALLOC_CMP_FIX: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"\b([a-zA-Z_]\w*)\.(?:to_string|to_owned)\(\)\s*(==|!=)\s*("[^"]*")"#).ok());
+static RUST_ALLOC_CMP_FIX: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"\b([a-zA-Z_]\w*)\.(?:to_string|to_owned)\(\)\s*(==|!=)\s*("[^"]*")"#).ok()
+});
 
 fn apply_regex_fix(
     file: &str,
@@ -78,9 +79,9 @@ fn apply_learned_fixes(
         if find.is_empty() || !content.contains(find.as_str()) {
             continue;
         }
-        let line = content
-            .find(find.as_str())
-            .map_or(1, |idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1);
+        let line = content.find(find.as_str()).map_or(1, |idx| {
+            content[..idx].bytes().filter(|&b| b == b'\n').count() + 1
+        });
         let id = if rule.id.starts_with("loki/") {
             rule.id.clone()
         } else {

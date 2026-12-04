@@ -44,7 +44,9 @@ impl Deadline {
     pub fn timeout(&self) -> Result<f64, CheckError> {
         let remaining = match self.0 {
             None => COMMAND_TIMEOUT,
-            Some(at) => COMMAND_TIMEOUT.min(at.saturating_duration_since(Instant::now()).as_secs_f64()),
+            Some(at) => {
+                COMMAND_TIMEOUT.min(at.saturating_duration_since(Instant::now()).as_secs_f64())
+            }
         };
         if remaining <= 0.0 {
             return Err(CheckError::Value("loki: hook deadline exceeded".into()));
@@ -78,7 +80,11 @@ impl std::fmt::Display for RunError {
 fn command_repr(command: &[String]) -> String {
     format!(
         "[{}]",
-        command.iter().map(|c| py::repr_str(c)).collect::<Vec<_>>().join(", ")
+        command
+            .iter()
+            .map(|c| py::repr_str(c))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
@@ -147,14 +153,17 @@ pub fn run(
 
 /// Text-mode output: `errors="replace"` decoding and universal newlines.
 pub fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n")
+    String::from_utf8_lossy(bytes)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
 }
 
 /// `shutil.which(name)`.
 pub fn which(name: &str) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
-    let executable =
-        |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let executable = |path: &Path| {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
     if name.contains('/') {
         return executable(Path::new(name)).then(|| name.to_string());
     }
@@ -194,7 +203,9 @@ pub fn decode(bytes: &[u8]) -> Result<String, String> {
                     "'utf-8' codec can't decode byte 0x{byte:02x} in position {position}: unexpected end of data"
                 ),
                 Some(_) if (0x80..0xc2).contains(&byte) || byte > 0xf4 => {
-                    format!("'utf-8' codec can't decode byte 0x{byte:02x} in position {position}: invalid start byte")
+                    format!(
+                        "'utf-8' codec can't decode byte 0x{byte:02x} in position {position}: invalid start byte"
+                    )
                 }
                 Some(_) => format!(
                     "'utf-8' codec can't decode byte 0x{byte:02x} in position {position}: invalid continuation byte"

@@ -15,9 +15,24 @@ impl DenseLayer {
     fn from_json(v: &Value) -> Option<Self> {
         let in_dim = v.get("in")?.as_u64()? as usize;
         let out_dim = v.get("out")?.as_u64()? as usize;
-        let w: Vec<f32> = v.get("w")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-        let b: Vec<f32> = v.get("b")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-        (w.len() == in_dim * out_dim && b.len() == out_dim).then_some(Self { in_dim, out_dim, w, b })
+        let w: Vec<f32> = v
+            .get("w")?
+            .as_array()?
+            .iter()
+            .filter_map(|x| x.as_f64().map(|f| f as f32))
+            .collect();
+        let b: Vec<f32> = v
+            .get("b")?
+            .as_array()?
+            .iter()
+            .filter_map(|x| x.as_f64().map(|f| f as f32))
+            .collect();
+        (w.len() == in_dim * out_dim && b.len() == out_dim).then_some(Self {
+            in_dim,
+            out_dim,
+            w,
+            b,
+        })
     }
 
     fn forward(&self, x: &[f32]) -> Vec<f32> {
@@ -52,7 +67,13 @@ impl JepaModel {
     fn from_str(raw: &str) -> Option<Self> {
         let v: Value = serde_json::from_str(raw).ok()?;
         let arr = |k: &str| -> Option<Vec<f32>> {
-            Some(v.get(k)?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+            Some(
+                v.get(k)?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|x| x.as_f64().map(|f| f as f32))
+                    .collect(),
+            )
         };
         let ctx_mean = arr("ctx_mean")?;
         if ctx_mean.len() != CONTEXT_DIM {
@@ -89,9 +110,16 @@ impl JepaModel {
             .map(|i| ((tgt[i] - self.tgt_mean[i]) / self.tgt_std[i]).clamp(-8.0, 8.0))
             .collect();
         let zc = self.ctx_l2.forward(&Self::silu(&self.ctx_l1.forward(&c)));
-        let zp = self.pred_l2.forward(&Self::silu(&self.pred_l1.forward(&zc)));
+        let zp = self
+            .pred_l2
+            .forward(&Self::silu(&self.pred_l1.forward(&zc)));
         let ze = self.ema_l2.forward(&Self::silu(&self.ema_l1.forward(&t)));
-        let ctx_dist = zp.iter().zip(&ze).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+        let ctx_dist = zp
+            .iter()
+            .zip(&ze)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            .sqrt();
         let prior_dist = ze
             .iter()
             .zip(&self.clean_centroid)

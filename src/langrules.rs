@@ -205,19 +205,37 @@ re!(
     r"(?:\.(?:to_string|to_owned)\s*\(\s*\)\s*[!=]=|[!=]=\s*[A-Za-z_]\w*\.(?:to_string|to_owned)\s*\(\s*\))"
 );
 re!(RUST_BARE_IGNORE, r"(?m)^\s*#\[\s*ignore\s*\]");
-re!(RUST_PTR_ARG, r"\bfn\s+[A-Za-z_]\w*[^{]*:\s*&(?:String|Vec<|PathBuf)\b");
+re!(
+    RUST_PTR_ARG,
+    r"\bfn\s+[A-Za-z_]\w*[^{]*:\s*&(?:String|Vec<|PathBuf)\b"
+);
 re!(RUST_SYNC_LOCK, r"\.(?:lock|read|write)\s*\(\s*\)");
 re!(RUST_AWAIT_TOKEN, r"\.await\b");
-re!(EX_INFINITY_CALL, r"\b(?:GenServer\.call|Task\.await)\s*\([^)]*,\s*:infinity\s*\)");
+re!(
+    EX_INFINITY_CALL,
+    r"\b(?:GenServer\.call|Task\.await)\s*\([^)]*,\s*:infinity\s*\)"
+);
 re!(EX_ENUM_ITER, r"\bEnum\.(?:map|each)\s*\(");
-re!(EX_REPO_QUERY_CALL, r"\bRepo\.(?:get|get_by|one|all|preload)\s*\(");
-re!(EX_SQL_INTERP, r#"\b(?:fragment|Repo\.query!?)\s*\(\s*"[^"]*#\{"#);
+re!(
+    EX_REPO_QUERY_CALL,
+    r"\bRepo\.(?:get|get_by|one|all|preload)\s*\("
+);
+re!(
+    EX_SQL_INTERP,
+    r#"\b(?:fragment|Repo\.query!?)\s*\(\s*"[^"]*#\{"#
+);
 re!(EX_TASK_ASYNC, r"\bTask\.async\s*\(");
 re!(GO_FOR_LOOP, r"\bfor\b[^{]*\{");
 re!(GO_DEFER_STMT, r"\bdefer\b");
-re!(GO_ERRORF_NO_WRAP, r#"\bfmt\.Errorf\s*\(\s*"[^"]*%(?:v|s)[^"]*"\s*,\s*[^)]*\berr\b"#);
+re!(
+    GO_ERRORF_NO_WRAP,
+    r#"\bfmt\.Errorf\s*\(\s*"[^"]*%(?:v|s)[^"]*"\s*,\s*[^)]*\berr\b"#
+);
 re!(GO_HTTP_CALL, r"\bhttp\.(?:Get|Post|PostForm|Head)\s*\(");
-re!(GO_IGNORED_ERR, r"(?m)^\s*_\s*=\s*(?:os\.(?:WriteFile|Remove|RemoveAll|MkdirAll)|json\.Unmarshal|[a-zA-Z_]\w*\.(?:Exec|Commit|Close|Write)\s*\()");
+re!(
+    GO_IGNORED_ERR,
+    r"(?m)^\s*_\s*=\s*(?:os\.(?:WriteFile|Remove|RemoveAll|MkdirAll)|json\.Unmarshal|[a-zA-Z_]\w*\.(?:Exec|Commit|Close|Write)\s*\()"
+);
 
 fn rust_async_slop_rules(masked: &Text, findings: &mut Vec<Finding>) {
     for function in RUST_ASYNC_FN.iter(masked) {
@@ -476,7 +494,8 @@ fn go_anti_slop_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
     for found in GO_IGNORED_ERR.iter(masked) {
         findings.push((
             "loki/go-ignored-error",
-            "`_ = ...` silently discards a fallible Go error; check and handle or return the error".into(),
+            "`_ = ...` silently discards a fallible Go error; check and handle or return the error"
+                .into(),
             found.start(),
         ));
     }
@@ -1179,10 +1198,13 @@ mod tests {
             vec!["loki/elixir-infinity-call"]
         );
         assert_eq!(
-            rust_rules_for("src/a.rs", &Text::new("fn f(x: &str) -> bool { x.to_string() == \"ok\" }\n"))
-                .into_iter()
-                .map(|(r, _, _)| r)
-                .collect::<Vec<_>>(),
+            rust_rules_for(
+                "src/a.rs",
+                &Text::new("fn f(x: &str) -> bool { x.to_string() == \"ok\" }\n")
+            )
+            .into_iter()
+            .map(|(r, _, _)| r)
+            .collect::<Vec<_>>(),
             vec!["loki/rust-alloc-compare"]
         );
         assert_eq!(
@@ -1193,20 +1215,30 @@ mod tests {
             vec!["loki/rust-unexplained-ignore"]
         );
         assert!(
-            rust_rules_for("src/a.rs", &Text::new("#[ignore = \"requires live db\"]\nfn t() {}\n")).is_empty()
+            rust_rules_for(
+                "src/a.rs",
+                &Text::new("#[ignore = \"requires live db\"]\nfn t() {}\n")
+            )
+            .is_empty()
         );
         assert_eq!(
-            rust_rules_for("src/a.rs", &Text::new("fn f(s: &String) -> usize { s.len() }\n"))
-                .into_iter()
-                .map(|(r, _, _)| r)
-                .collect::<Vec<_>>(),
+            rust_rules_for(
+                "src/a.rs",
+                &Text::new("fn f(s: &String) -> usize { s.len() }\n")
+            )
+            .into_iter()
+            .map(|(r, _, _)| r)
+            .collect::<Vec<_>>(),
             vec!["loki/rust-ptr-arg"]
         );
         assert_eq!(
-            rust_rules_for("src/a.rs", &Text::new("async fn f(m: &Mutex<u8>) { let _g = m.lock(); work().await; }\n"))
-                .into_iter()
-                .map(|(r, _, _)| r)
-                .collect::<Vec<_>>(),
+            rust_rules_for(
+                "src/a.rs",
+                &Text::new("async fn f(m: &Mutex<u8>) { let _g = m.lock(); work().await; }\n")
+            )
+            .into_iter()
+            .map(|(r, _, _)| r)
+            .collect::<Vec<_>>(),
             vec!["loki/rust-await-holding-std-lock"]
         );
         let go_bad = Text::new(
@@ -1218,11 +1250,17 @@ mod tests {
         assert!(go_r.contains(&"loki/go-unclosed-http-body"), "{go_r:?}");
         assert!(go_r.contains(&"loki/go-ignored-error"), "{go_r:?}");
         assert_eq!(
-            check("lib/a.ex", "Enum.map(ids, fn id -> Repo.get(User, id) end)\n"),
+            check(
+                "lib/a.ex",
+                "Enum.map(ids, fn id -> Repo.get(User, id) end)\n"
+            ),
             vec!["loki/elixir-ecto-n-plus-one"]
         );
         assert_eq!(
-            check("lib/a.ex", "fragment(\"SELECT * FROM users WHERE name = '#{name}'\")\n"),
+            check(
+                "lib/a.ex",
+                "fragment(\"SELECT * FROM users WHERE name = '#{name}'\")\n"
+            ),
             vec!["loki/elixir-sql-fragment-interpolation"]
         );
         assert_eq!(

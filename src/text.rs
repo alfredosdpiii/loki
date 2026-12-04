@@ -72,7 +72,10 @@ impl Text {
 
     /// `str.count("\n", 0, end)`.
     pub fn newlines_before(&self, end: usize) -> usize {
-        self.c[..end.min(self.c.len())].iter().filter(|&&c| c == '\n').count()
+        self.c[..end.min(self.c.len())]
+            .iter()
+            .filter(|&&c| c == '\n')
+            .count()
     }
 
     pub fn at(&self, index: usize) -> Option<char> {
@@ -119,7 +122,10 @@ impl Re {
     fn convert(&self, text: &Text, caps: &fancy_regex::Captures<'_, str>) -> M {
         M {
             spans: (0..caps.len())
-                .map(|i| caps.get(i).map(|m| (text.index(m.start()), text.index(m.end()))))
+                .map(|i| {
+                    caps.get(i)
+                        .map(|m| (text.index(m.start()), text.index(m.end())))
+                })
                 .collect(),
         }
     }
@@ -172,7 +178,11 @@ impl Re {
 
     /// `re.findall` for patterns without groups (whole matches) on plain strings.
     pub fn find_strs<'s>(&self, s: &'s str) -> Vec<&'s str> {
-        self.0.find_iter(s).filter_map(Result::ok).map(|m| m.as_str()).collect()
+        self.0
+            .find_iter(s)
+            .filter_map(Result::ok)
+            .map(|m| m.as_str())
+            .collect()
     }
 
     /// Group 1 of every match (`re.findall` with one group); `""` when it did not take part.
@@ -385,12 +395,14 @@ pub fn mask_elixir(text: &Text) -> Text {
     Text::from_chars(chars)
 }
 
-static RUST_INTERESTING: std::sync::LazyLock<Re> = std::sync::LazyLock::new(|| Re::new(r#"/[/*]|b?r#*"|["']"#));
+static RUST_INTERESTING: std::sync::LazyLock<Re> =
+    std::sync::LazyLock::new(|| Re::new(r#"/[/*]|b?r#*"|["']"#));
 static RUST_RAW: std::sync::LazyLock<Re> = std::sync::LazyLock::new(|| Re::new(r##"b?r(#*)""##));
 static RUST_CHAR: std::sync::LazyLock<Re> =
     std::sync::LazyLock::new(|| Re::new(r#"'(?:\\u\{[0-9a-fA-F]+\}|\\.|[^\\'\n])'"#));
 
-static GO_INTERESTING: std::sync::LazyLock<Re> = std::sync::LazyLock::new(|| Re::new(r#"/[/*]|["'`]"#));
+static GO_INTERESTING: std::sync::LazyLock<Re> =
+    std::sync::LazyLock::new(|| Re::new(r#"/[/*]|["'`]"#));
 
 /// Blank comments and literals in Rust, Go and other C-family source.
 pub fn mask_rust(text: &Text) -> Text {
@@ -472,7 +484,11 @@ fn mask_c_token(text: &Text, chars: &mut [char], index: usize) -> usize {
 fn mask_c_family(text: &Text, go: bool) -> Text {
     let mut chars = text.c.clone();
     let mut index = 0;
-    let interesting = if go { &GO_INTERESTING } else { &RUST_INTERESTING };
+    let interesting = if go {
+        &GO_INTERESTING
+    } else {
+        &RUST_INTERESTING
+    };
     while let Some(found) = interesting.search(text, index) {
         index = mask_c_token(text, &mut chars, found.start());
     }
@@ -553,7 +569,10 @@ mod tests {
         let rust = mask_rust(&Text::new(
             "let s = r#\"a\"b\"#; // x\nlet c = 'q'; /* a /* b */ c */ 'a",
         ));
-        assert_eq!(rust.s, "let s = r#\"   \"#;     \nlet c = ' ';                   'a");
+        assert_eq!(
+            rust.s,
+            "let s = r#\"   \"#;     \nlet c = ' ';                   'a"
+        );
         let ex = mask_elixir(&Text::new("x = ~s(a) <> \"b\" # c\n?a"));
         assert_eq!(ex.s, "x = ~s( ) <> \" \"    \n? ");
     }

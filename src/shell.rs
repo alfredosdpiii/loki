@@ -403,10 +403,26 @@ pub fn shell_violation(
     root: &Path,
     cwd: &Path,
 ) -> Result<Option<String>, CheckError> {
-    if let Some(text) = command.as_str()
-        && let Some(result) = redirect_shell_violation(text, root, cwd)
-    {
-        return result;
+    if let Some(text) = command.as_str() {
+        if let Some(reason) = crate::pre_pr::check_push_gate(root, text) {
+            crate::evidence::finding("pre-pr-required", None);
+            return Ok(Some(reason));
+        }
+        if crate::taint::is_outbound_shell_command(text)
+            && let Some(gd) = crate::run::git_dir_for(root)
+            && let Some(reason) = crate::taint::check_any_active_session_sink(
+                &gd,
+                "default",
+                text,
+                crate::taint::PrivilegeTier::Full,
+            )
+        {
+            crate::evidence::finding("taint-exfiltration", None);
+            return Ok(Some(reason));
+        }
+        if let Some(result) = redirect_shell_violation(text, root, cwd) {
+            return result;
+        }
     }
     let words = match config::simple_shell_words(command) {
         Ok(words) => words,

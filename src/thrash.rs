@@ -150,15 +150,45 @@ mod tests {
     #[test]
     fn detects_oscillation_and_thrash() {
         let mut hist = vec![
-            EditEvent { ts: 100, path: "src/a.rs".into(), hash: fnv1a64("v1"), start_line: 10, end_line: 20 },
-            EditEvent { ts: 120, path: "src/a.rs".into(), hash: fnv1a64("v2"), start_line: 12, end_line: 22 },
+            EditEvent {
+                ts: 100,
+                path: "src/a.rs".into(),
+                hash: fnv1a64("v1"),
+                start_line: 10,
+                end_line: 20,
+            },
+            EditEvent {
+                ts: 120,
+                path: "src/a.rs".into(),
+                hash: fnv1a64("v2"),
+                start_line: 12,
+                end_line: 22,
+            },
         ];
-        let osc = EditEvent { ts: 140, path: "src/a.rs".into(), hash: fnv1a64("v1"), start_line: 10, end_line: 20 };
+        let osc = EditEvent {
+            ts: 140,
+            path: "src/a.rs".into(),
+            hash: fnv1a64("v1"),
+            start_line: 10,
+            end_line: 20,
+        };
         let msg = detect_in_history(&hist, &osc).expect("oscillation");
         assert!(msg.contains("loki/edit-oscillation"), "{msg}");
 
-        hist.push(EditEvent { ts: 150, path: "src/a.rs".into(), hash: fnv1a64("v3"), start_line: 14, end_line: 24 });
-        let thrash = EditEvent { ts: 170, path: "src/a.rs".into(), hash: fnv1a64("v4"), start_line: 15, end_line: 25 };
+        hist.push(EditEvent {
+            ts: 150,
+            path: "src/a.rs".into(),
+            hash: fnv1a64("v3"),
+            start_line: 14,
+            end_line: 24,
+        });
+        let thrash = EditEvent {
+            ts: 170,
+            path: "src/a.rs".into(),
+            hash: fnv1a64("v4"),
+            start_line: 15,
+            end_line: 25,
+        };
         let msg2 = detect_in_history(&hist, &thrash).expect("thrash");
         assert!(msg2.contains("loki/edit-thrash"), "{msg2}");
     }

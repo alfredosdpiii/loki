@@ -1,0 +1,534 @@
+//! Deterministic pre-PR gate (`loki pre-pr`):
+//! - PR size & scope budget (warn >1,000 LOC, block >3,000 LOC / >50 files)
+//! - Env-var, HTTP route-doc, hashed-requirements & Cloud Run deploy-spec wiring checks
+//! - Changed-line/branch diff coverage + zero-exec diff-to-test pairing
+//! - Local CI-parity runner & 3x shuffled new-test stress (via [`crate::ci_parity`])
+//! - Tree-hash pass cache (`.loki/pre-pr-pass.json`) for shell-guard `git push` / `gh pr create` gating.
+
+use crate::ci_parity::run_ci_parity_steps;
+pub use crate::ci_parity::{
+    WorkflowStep, changed_test_stress_cmd, discover_workflow_steps, parse_workflow_yaml,
+};
+use crate::diffcov;
+use crate::git::git_output;
+use crate::proc::{self, Deadline};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::LazyLock;
+
+pub const DEFAULT_WARN_LOC: usize = 1_000;
+pub const DEFAULT_BLOCK_LOC: usize = 3_000;
+pub const DEFAULT_BLOCK_FILES: usize = 50;
+const PASS_CACHE_REL: &str = ".loki/pre-pr-pass.json";
+
+static ENV_READ_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:os\.getenv|os\.environ\.get|std::env::var)\(\s*["']([A-Z][A-Z0-9_]{2,})["']|os\.environ\[["']([A-Z][A-Z0-9_]{2,})["']\]|process\.env\.([A-Z][A-Z0-9_]{2,})"#,
+    )
+    .ok()
+});
+static ROUTE_DEF_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?:@app|@router|router)\.(?:get|post|put|patch|delete)\(\s*["']([^"']+)["']"#)
+        .ok()
+});
+
+/// Configuration for one `loki pre-pr` run.
+#[derive(Debug, Clone)]
+pub struct PrePrOptions {
+    pub base: String,
+    pub warn_loc: usize,
+    pub block_loc: usize,
+    pub block_files: usize,
+    pub run_ci: bool,
+    pub stress_tests: bool,
+}
+
+/// Complete report produced by `loki pre-pr`.
+#[derive(Debug, Clone, Default)]
+pub struct PrePrReport {
+    pub blocking: Vec<String>,
+    pub warnings: Vec<String>,
+    pub not_checked: Vec<String>,
+    pub changed_files: usize,
+    pub total_loc: usize,
+    pub tree_sha256: String,
+}
+
+impl PrePrReport {
+    pub fn passed(&self) -> bool {
+        self.blocking.is_empty()
+    }
+}
+
+/// Parses `git diff --numstat` and evaluates PR size & file-count budgets.
+pub fn check_pr_size_budget(
+    numstat: &str,
+    warn_loc: usize,
+    block_loc: usize,
+    block_files: usize,
+) -> (usize, usize, Vec<String>, Vec<String>) {
+    let mut files = 0usize;
+    let mut total_loc = 0usize;
+    for line in numstat.lines() {
+        let mut parts = line.split('\t');
+        let Some(add_s) = parts.next() else { continue };
+        let Some(del_s) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        if path.ends_with(".lock")
+            || path.ends_with("package-lock.json")
+            || path.starts_with(".loki/")
+        {
+            continue;
+        }
+        files += 1;
+        total_loc += add_s.parse::<usize>().unwrap_or(0) + del_s.parse::<usize>().unwrap_or(0);
+    }
+    let mut blocking = Vec::new();
+    let mut warnings = Vec::new();
+    if total_loc > block_loc || files > block_files {
+        blocking.push(format!(
+            "loki/pr-too-large: diff is {total_loc} LOC across {files} files \
+             (budget: <={block_loc} LOC, <={block_files} files) \
+             | Fix: split into smaller focused PRs before requesting review."
+        ));
+    } else if total_loc > warn_loc {
+        warnings.push(format!(
+            "loki/pr-size-warn: diff is {total_loc} LOC across {files} files (warn threshold: {warn_loc} LOC)"
+        ));
+    }
+    (files, total_loc, blocking, warnings)
+}
+
+fn extract_added_env_vars(diff_u0: &str) -> BTreeSet<String> {
+    let mut vars = BTreeSet::new();
+    let Some(re) = ENV_READ_RE.as_ref() else {
+        return vars;
+    };
+    for line in diff_u0.lines() {
+        let Some(added) = line.strip_prefix('+') else {
+            continue;
+        };
+        if line.starts_with("+++") {
+            continue;
+        }
+        for cap in re.captures_iter(added) {
+            for idx in 1..=3 {
+                if let Some(m) = cap.get(idx)
+                    && !m.as_str().starts_with("LOKI_")
+                {
+                    vars.insert(m.as_str().to_string());
+                }
+            }
+        }
+    }
+    vars
+}
+
+fn extract_added_routes(diff_u0: &str) -> BTreeSet<String> {
+    let mut routes = BTreeSet::new();
+    let Some(re) = ROUTE_DEF_RE.as_ref() else {
+        return routes;
+    };
+    for line in diff_u0.lines() {
+        if let Some(added) = line.strip_prefix('+')
+            && !line.starts_with("+++")
+        {
+            for cap in re.captures_iter(added) {
+                if let Some(m) = cap.get(1) {
+                    routes.insert(m.as_str().to_string());
+                }
+            }
+        }
+    }
+    routes
+}
+
+fn read_doc_and_deploy_corpus(root: &Path) -> String {
+    let mut corpus = String::new();
+    for rel in [
+        "README.md",
+        ".env.example",
+        "docs/CHANGELOG-API.md",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ] {
+        if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
+            corpus.push_str(&text);
+            corpus.push('\n');
+        }
+    }
+    for dir_name in ["infra", "deploy", "scanner", ".github/workflows"] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir_name)) else {
+            continue;
+        };
+        for entry in entries.flatten().take(30) {
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                corpus.push_str(&text);
+                corpus.push('\n');
+            }
+        }
+    }
+    corpus
+}
+
+fn repo_uses_hashed_requirements(root: &Path) -> bool {
+    ["requirements.txt", "backend/requirements.txt"]
+        .iter()
+        .any(|rel| {
+            std::fs::read_to_string(root.join(rel))
+                .is_ok_and(|text| text.contains("--hash=sha256:"))
+        })
+}
+
+fn check_manifest_parity(
+    root: &Path,
+    changed_files: &[String],
+    doc_corpus: &str,
+    blocking: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    if repo_uses_hashed_requirements(root) {
+        for rel in changed_files {
+            if rel.ends_with("requirements.txt")
+                && let Ok(text) = std::fs::read_to_string(root.join(rel))
+                && !text.contains("--hash=sha256:")
+            {
+                blocking.push(format!(
+                    "{rel}:1: loki/unhashed-requirements: repo pins `--hash=sha256:` in requirements.txt \
+                     but `{rel}` has no hashes | Fix: compile with `pip-compile --generate-hashes`."
+                ));
+            }
+        }
+    }
+    let touched_cloudrun = changed_files.iter().any(|p| p.contains("cloudrun-service"));
+    let image_only_update = doc_corpus.contains("services update --image")
+        || (doc_corpus.contains("'services'")
+            && doc_corpus.contains("'update'")
+            && doc_corpus.contains("'--image'"));
+    if touched_cloudrun && image_only_update {
+        warnings.push(
+            "loki/deploy-spec-unapplied: modified cloudrun-service YAML while deploy trigger uses \
+             `services update --image` | Fix: use `gcloud run services replace` so service spec changes apply."
+                .to_string(),
+        );
+    }
+}
+
+/// Checks env-var documentation/deploy wiring, API changelog updates, hashed requirements parity,
+/// and Cloud Run deploy-spec application.
+pub fn check_wiring_and_manifests(
+    root: &Path,
+    changed_files: &[String],
+    diff_u0: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut blocking = Vec::new();
+    let mut warnings = Vec::new();
+    let doc_corpus = read_doc_and_deploy_corpus(root);
+
+    let missing_envs: Vec<String> = extract_added_env_vars(diff_u0)
+        .into_iter()
+        .filter(|var| !doc_corpus.contains(var.as_str()))
+        .collect();
+    if !missing_envs.is_empty() {
+        warnings.push(format!(
+            "loki/unwired-env: new env var(s) not referenced in README/.env.example/infra: {} \
+             | Fix: document and wire each new env var in README and deploy config.",
+            missing_envs.join(", ")
+        ));
+    }
+
+    let added_routes = extract_added_routes(diff_u0);
+    let changelog_exists = root.join("docs/CHANGELOG-API.md").is_file();
+    let changelog_touched = changed_files.iter().any(|p| p.contains("CHANGELOG"));
+    if !added_routes.is_empty() && changelog_exists && !changelog_touched {
+        let sample: Vec<&str> = added_routes.iter().take(3).map(String::as_str).collect();
+        warnings.push(format!(
+            "loki/undocumented-api: added route(s) ({}) without updating docs/CHANGELOG-API.md \
+             | Fix: document new endpoints and response keys in docs/CHANGELOG-API.md.",
+            sample.join(", ")
+        ));
+    }
+
+    check_manifest_parity(
+        root,
+        changed_files,
+        &doc_corpus,
+        &mut blocking,
+        &mut warnings,
+    );
+    (blocking, warnings)
+}
+
+/// Computes a deterministic hash of `HEAD` + working-tree diff for pass-cache validation.
+pub fn current_tree_sha256(root: &Path) -> String {
+    let (_, digest) = crate::attest::git_subject_digest(root);
+    digest
+}
+
+/// Records a passing `loki pre-pr` tree hash in `.loki/pre-pr-pass.json`.
+pub fn record_pass(root: &Path, tree_sha256: &str) -> std::io::Result<()> {
+    let path = root.join(PASS_CACHE_REL);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(&json!({ "tree_sha256": tree_sha256 }))
+        .map_err(std::io::Error::other)?;
+    std::fs::write(path, body.as_bytes())
+}
+
+/// Returns true when any segment of `command` invokes `git push` or `gh pr create`.
+pub fn command_invokes_push_or_pr(command: &str) -> bool {
+    for segment in command.split(['|', ';', '&', '\n']) {
+        let tokens: Vec<&str> = segment
+            .split_whitespace()
+            .filter(|w| !(w.contains('=') && !w.starts_with('-')))
+            .filter(|w| !matches!(*w, "env" | "sudo" | "nohup"))
+            .collect();
+        let Some(&first) = tokens.first() else {
+            continue;
+        };
+        let bin = first.rsplit('/').next().unwrap_or(first);
+        if bin == "git" && tokens.iter().skip(1).any(|&t| t == "push") {
+            return true;
+        }
+        if bin == "gh"
+            && tokens
+                .windows(2)
+                .any(|pair| pair[0] == "pr" && pair[1] == "create")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether `git push` or `gh pr create` is gated by `LOKI_PRE_PR_GATE=1` and whether
+/// `.loki/pre-pr-pass.json` matches the current working-tree hash.
+pub fn check_push_gate(root: &Path, command: &str) -> Option<String> {
+    if std::env::var("LOKI_PRE_PR_GATE").as_deref() != Ok("1")
+        || !command_invokes_push_or_pr(command)
+    {
+        return None;
+    }
+    let current = current_tree_sha256(root);
+    let passed_sha = std::fs::read_to_string(root.join(PASS_CACHE_REL))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("tree_sha256")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+    if passed_sha.as_deref() == Some(current.as_str()) {
+        return None;
+    }
+    Some(
+        "loki/pre-pr-required: `LOKI_PRE_PR_GATE=1` requires a passing `loki pre-pr` on the current tree \
+         before `git push` / `gh pr create` | Fix: run `loki pre-pr --run-ci` first."
+            .to_string(),
+    )
+}
+
+fn load_coverage_if_present(root: &Path) -> Option<diffcov::CoverageData> {
+    if let Ok(raw) = std::fs::read_to_string(root.join("coverage.xml")) {
+        return Some(diffcov::parse_cobertura_xml(&raw));
+    }
+    if let Ok(raw) = std::fs::read_to_string(root.join("lcov.info")) {
+        return Some(diffcov::parse_lcov(&raw));
+    }
+    None
+}
+
+fn collect_git_diff_inputs(
+    root: &Path,
+    base: &str,
+    deadline: Deadline,
+) -> (String, String, Vec<String>) {
+    let numstat = git_output(root, &["diff", "--numstat", base], deadline, None)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let diff_u0 = git_output(root, &["diff", "-U0", base], deadline, None)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let mut changed: Vec<String> = git_output(root, &["diff", "--name-only", base], deadline, None)
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Ok(raw) = git_output(
+        root,
+        &["ls-files", "--others", "--exclude-standard"],
+        deadline,
+        None,
+    ) {
+        for rel in String::from_utf8_lossy(&raw).lines() {
+            if !rel.is_empty()
+                && !rel.starts_with(".loki/")
+                && !changed.iter().any(|existing| existing == rel)
+            {
+                changed.push(rel.to_string());
+            }
+        }
+    }
+    (numstat, diff_u0, changed)
+}
+
+fn run_optional_stress_tests(
+    root: &Path,
+    changed_files: &[String],
+    deadline: Deadline,
+    blocking: &mut Vec<String>,
+) {
+    let Some(cmd) = changed_test_stress_cmd(changed_files) else {
+        return;
+    };
+    let Ok(timeout) = deadline.capped(30.0).timeout() else {
+        return;
+    };
+    if let Ok(out) = proc::run(&cmd, root, None, &[], timeout)
+        && out.code != 0
+    {
+        blocking.push(format!(
+            "loki/flaky-stress-failed: `{}` failed under 3x randomized run",
+            cmd.join(" ")
+        ));
+    }
+}
+
+/// Runs the full deterministic `loki pre-pr` suite against `opts.base`.
+pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
+    let deadline = Deadline::after(90.0);
+    let (numstat, diff_u0, changed_files) = collect_git_diff_inputs(root, &opts.base, deadline);
+    let (file_count, total_loc, mut blocking, mut warnings) =
+        check_pr_size_budget(&numstat, opts.warn_loc, opts.block_loc, opts.block_files);
+    let mut not_checked = Vec::new();
+
+    blocking.extend(diffcov::check_diff_to_test_pairing(
+        &changed_files,
+        &diff_u0,
+    ));
+
+    let added_lines = diffcov::parse_diff_added_lines(&diff_u0);
+    if let Some(cov) = load_coverage_if_present(root) {
+        let cov_rep = diffcov::evaluate_diff_coverage(&added_lines, &cov);
+        blocking.extend(diffcov::diff_coverage_violations(
+            &cov_rep,
+            diffcov::DEFAULT_MIN_DIFF_LINE_PCT,
+            diffcov::DEFAULT_MIN_DIFF_BRANCH_PCT,
+        ));
+    } else if !added_lines.is_empty() {
+        not_checked.push("NOT CHECKED diff-coverage: no coverage.xml or lcov.info found".into());
+    }
+
+    let (wire_block, wire_warn) = check_wiring_and_manifests(root, &changed_files, &diff_u0);
+    blocking.extend(wire_block);
+    warnings.extend(wire_warn);
+
+    let branch = git_output(root, &["rev-parse", "--abbrev-ref", "HEAD"], deadline, None)
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .unwrap_or_default();
+    blocking.extend(crate::infra_rules::check_branch_name(root, &branch));
+    blocking.extend(crate::infra_rules::check_dockerfile_missing_copy(
+        root,
+        &changed_files,
+    ));
+
+    if opts.run_ci {
+        run_ci_parity_steps(root, deadline, &mut blocking, &mut not_checked);
+    }
+    if opts.stress_tests {
+        run_optional_stress_tests(root, &changed_files, deadline, &mut blocking);
+    }
+
+    let tree_sha256 = current_tree_sha256(root);
+    if blocking.is_empty() {
+        drop(record_pass(root, &tree_sha256));
+    }
+
+    PrePrReport {
+        blocking,
+        warnings,
+        not_checked,
+        changed_files: file_count,
+        total_loc,
+        tree_sha256,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_pr_size_budget_and_ignores_lockfiles() {
+        let numstat = "2500\t700\tsrc/huge.py\n9000\t1000\tCargo.lock\n";
+        let (files, loc, blocking, _) = check_pr_size_budget(numstat, 1000, 3000, 50);
+        assert_eq!(files, 1);
+        assert_eq!(loc, 3200);
+        assert!(blocking.iter().any(|b| b.contains("loki/pr-too-large")));
+    }
+
+    #[test]
+    fn flags_unwired_env_undocumented_route_and_unhashed_reqs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("docs")).expect("mkdir docs");
+        std::fs::create_dir_all(dir.path().join("scanner")).expect("mkdir scanner");
+        std::fs::write(dir.path().join("README.md"), "# App\n").expect("write readme");
+        std::fs::write(dir.path().join("docs/CHANGELOG-API.md"), "# API\n").expect("write log");
+        std::fs::write(
+            dir.path().join("requirements.txt"),
+            "fastapi==0.133.0 --hash=sha256:abc\n",
+        )
+        .expect("write reqs");
+        std::fs::write(
+            dir.path().join("scanner/requirements.txt"),
+            "fastapi==0.115.0\n",
+        )
+        .expect("write scanner reqs");
+
+        let diff = "\
++++ b/backend/app/main.py
++BUCKET = os.getenv(\"QUARANTINE_BUCKET\")
++@app.delete(\"/api/batches/{batch_id}\")
+";
+        let changed = vec![
+            "backend/app/main.py".to_string(),
+            "scanner/requirements.txt".to_string(),
+        ];
+        let (blocking, warnings) = check_wiring_and_manifests(dir.path(), &changed, diff);
+        assert!(
+            blocking
+                .iter()
+                .any(|b| b.contains("loki/unhashed-requirements"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("loki/unwired-env") && w.contains("QUARANTINE_BUCKET"))
+        );
+        assert!(warnings.iter().any(|w| w.contains("loki/undocumented-api")));
+    }
+
+    #[test]
+    fn classifies_workflow_steps_into_local_safe_vs_remote() {
+        let yaml = "\
+jobs:
+  unit:
+    steps:
+      - run: pytest -q
+      - run: ruff check .
+      - run: gcloud run deploy aqua --image gcr.io/x
+";
+        let steps = parse_workflow_yaml("ci.yml", yaml);
+        assert_eq!(steps.len(), 3);
+        assert!(steps[0].local_safe);
+        assert!(steps[1].local_safe);
+        assert!(!steps[2].local_safe);
+    }
+}

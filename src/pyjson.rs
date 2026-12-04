@@ -61,7 +61,11 @@ impl Scanner<'_> {
         if matches!(self.at(k), Some('+' | '-')) {
             k += 1;
         }
-        if self.is_digit(k) { self.scan_digits(k) } else { j }
+        if self.is_digit(k) {
+            self.scan_digits(k)
+        } else {
+            j
+        }
     }
 
     fn number(&self, i: usize) -> Option<usize> {
@@ -91,7 +95,8 @@ impl Scanner<'_> {
                         return Err(Fail("Unterminated string starting at", begin));
                     };
                     if escape == 'u' {
-                        let hex = (i + 2..i + 6).all(|j| self.at(j).is_some_and(|c| c.is_ascii_hexdigit()));
+                        let hex = (i + 2..i + 6)
+                            .all(|j| self.at(j).is_some_and(|c| c.is_ascii_hexdigit()));
                         if !hex {
                             return Err(Fail("Invalid \\uXXXX escape", i + 1));
                         }
@@ -133,7 +138,12 @@ impl Scanner<'_> {
         match self.at(end) {
             Some('}') => return Ok(end + 1),
             Some('"') => end += 1,
-            _ => return Err(Fail("Expecting property name enclosed in double quotes", end)),
+            _ => {
+                return Err(Fail(
+                    "Expecting property name enclosed in double quotes",
+                    end,
+                ));
+            }
         }
         loop {
             end = self.object_pair(end)?;
@@ -141,8 +151,15 @@ impl Scanner<'_> {
                 Delim::Closed(done) => return Ok(done),
                 Delim::Comma { comma, next } => match self.at(next) {
                     Some('"') => end = next + 1,
-                    Some('}') => return Err(Fail("Illegal trailing comma before end of object", comma)),
-                    _ => return Err(Fail("Expecting property name enclosed in double quotes", next)),
+                    Some('}') => {
+                        return Err(Fail("Illegal trailing comma before end of object", comma));
+                    }
+                    _ => {
+                        return Err(Fail(
+                            "Expecting property name enclosed in double quotes",
+                            next,
+                        ));
+                    }
                 },
             }
         }
@@ -182,7 +199,11 @@ fn locate(chars: &[char], message: &str, pos: usize) -> String {
 pub fn python_error(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     if chars.first() == Some(&'\u{feff}') {
-        return Some(locate(&chars, "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0));
+        return Some(locate(
+            &chars,
+            "Unexpected UTF-8 BOM (decode using utf-8-sig)",
+            0,
+        ));
     }
     let scanner = Scanner { s: &chars };
     let start = scanner.skip(0);
@@ -216,7 +237,10 @@ mod tests {
                 "[1,]",
                 "Illegal trailing comma before end of array: line 1 column 3 (char 2)",
             ),
-            ("{\"a\" 1}", "Expecting ':' delimiter: line 1 column 6 (char 5)"),
+            (
+                "{\"a\" 1}",
+                "Expecting ':' delimiter: line 1 column 6 (char 5)",
+            ),
             (
                 "{a:1}",
                 "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
@@ -225,9 +249,15 @@ mod tests {
             ("", "Expecting value: line 1 column 1 (char 0)"),
             ("  ", "Expecting value: line 1 column 3 (char 2)"),
             ("{\"a\": tru}", "Expecting value: line 1 column 7 (char 6)"),
-            ("\"abc", "Unterminated string starting at: line 1 column 1 (char 0)"),
+            (
+                "\"abc",
+                "Unterminated string starting at: line 1 column 1 (char 0)",
+            ),
             ("\"a\\x\"", "Invalid \\escape: line 1 column 3 (char 2)"),
-            ("\"a\u{1}\"", "Invalid control character at: line 1 column 3 (char 2)"),
+            (
+                "\"a\u{1}\"",
+                "Invalid control character at: line 1 column 3 (char 2)",
+            ),
             ("{\"a\":1} x", "Extra data: line 1 column 9 (char 8)"),
             (
                 "[1,\n 2,\n]",
@@ -239,10 +269,16 @@ mod tests {
             ),
             ("[", "Expecting value: line 1 column 2 (char 1)"),
             ("{\"a\":", "Expecting value: line 1 column 6 (char 5)"),
-            ("\"\\u12\"", "Invalid \\uXXXX escape: line 1 column 3 (char 2)"),
+            (
+                "\"\\u12\"",
+                "Invalid \\uXXXX escape: line 1 column 3 (char 2)",
+            ),
             ("-", "Expecting value: line 1 column 1 (char 0)"),
             ("1.", "Extra data: line 1 column 2 (char 1)"),
-            ("[\"a\\", "Unterminated string starting at: line 1 column 2 (char 1)"),
+            (
+                "[\"a\\",
+                "Unterminated string starting at: line 1 column 2 (char 1)",
+            ),
             (
                 "{\"a\":1,",
                 "Expecting property name enclosed in double quotes: line 1 column 8 (char 7)",

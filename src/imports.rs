@@ -18,8 +18,9 @@ pub struct ImportFinding {
 static JS_REL_IMPORT: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"(?:import\b[^'"]*\bfrom\s*|require\s*\(\s*)['"](\.\.?/[^'"]+)['"]"#).ok()
 });
-static PY_REL_IMPORT: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^\s*from\s+(\.+)([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)?\s+import\b").ok());
+static PY_REL_IMPORT: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\s*from\s+(\.+)([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)?\s+import\b").ok()
+});
 static RUST_MOD_DECL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z_]\w*)\s*;").ok());
 
@@ -38,7 +39,8 @@ fn js_target_exists(base_dir: &Path, spec: &str) -> bool {
     if EXTS.iter().any(|ext| stem.with_extension(ext).is_file()) {
         return true;
     }
-    EXTS.iter().any(|ext| stem.join(format!("index.{ext}")).is_file())
+    EXTS.iter()
+        .any(|ext| stem.join(format!("index.{ext}")).is_file())
 }
 
 fn py_target_exists(base_dir: &Path, dots: usize, module: &str) -> bool {
@@ -61,9 +63,7 @@ fn rust_mod_exists(file_path: &Path, mod_name: &str) -> bool {
     let Some(dir) = file_path.parent() else {
         return true;
     };
-    if dir.join(format!("{mod_name}.rs")).is_file()
-        || dir.join(mod_name).join("mod.rs").is_file()
-    {
+    if dir.join(format!("{mod_name}.rs")).is_file() || dir.join(mod_name).join("mod.rs").is_file() {
         return true;
     }
     if let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) {
@@ -83,7 +83,9 @@ fn check_js_import(base_dir: &Path, raw: &str, line_no: usize) -> Option<ImportF
     (!js_target_exists(base_dir, spec)).then(|| ImportFinding {
         line: line_no,
         rule: "loki/phantom-import",
-        message: format!("relative import `{spec}` does not resolve to an existing file in this workspace"),
+        message: format!(
+            "relative import `{spec}` does not resolve to an existing file in this workspace"
+        ),
     })
 }
 
@@ -131,7 +133,9 @@ pub fn check_phantom_imports(
             continue;
         };
         let hit = match suffix.as_deref() {
-            Some(".ts" | ".tsx" | ".js" | ".jsx" | ".mjs" | ".cjs") => check_js_import(base_dir, raw, line_no),
+            Some(".ts" | ".tsx" | ".js" | ".jsx" | ".mjs" | ".cjs") => {
+                check_js_import(base_dir, raw, line_no)
+            }
             Some(".py") => check_py_import(base_dir, raw, line_no),
             Some(".rs") => check_rust_mod(&file_path, raw, line_no),
             _ => None,

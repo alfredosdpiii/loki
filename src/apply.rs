@@ -33,13 +33,22 @@ pub fn as_posix(text: &str) -> String {
     } else {
         ""
     };
-    let parts: Vec<&str> = text.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let parts: Vec<&str> = text
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
     let joined = format!("{prefix}{}", parts.join("/"));
-    if joined.is_empty() { ".".into() } else { joined }
+    if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
 }
 
 fn parts(name: &str) -> Vec<&str> {
-    name.split('/').filter(|p| !p.is_empty() && *p != ".").collect()
+    name.split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect()
 }
 
 fn valid_path(value: Option<&Value>) -> Result<String, CheckError> {
@@ -93,13 +102,16 @@ impl Plan {
 
 fn read_manifest(manifest: &Path) -> Result<Vec<Value>, CheckError> {
     let shown = manifest.to_string_lossy().into_owned();
-    let size = std::fs::metadata(manifest).map_err(|e| os(&e, Some(&shown)))?.len();
+    let size = std::fs::metadata(manifest)
+        .map_err(|e| os(&e, Some(&shown)))?
+        .len();
     if size > MAX_MANIFEST {
         return Err(invalid("transaction manifest exceeds 4 MiB"));
     }
     let raw = std::fs::read(manifest).map_err(|e| os(&e, Some(&shown)))?;
     let text = crate::proc::decode(&raw).map_err(invalid)?;
-    let operations: Value = serde_json::from_str(&text).map_err(|e| invalid(crate::pyjson::error_text(&text, &e)))?;
+    let operations: Value =
+        serde_json::from_str(&text).map_err(|e| invalid(crate::pyjson::error_text(&text, &e)))?;
     match operations.as_array() {
         Some(list) if !list.is_empty() => Ok(list.clone()),
         _ => Err(invalid("transaction requires a nonempty operation list")),
@@ -115,7 +127,9 @@ fn check_relative_path(root: &Path, name: &str) -> Result<(), CheckError> {
         .first()
         .is_some_and(|first| [".git", "node_modules"].contains(first))
     {
-        return Err(invalid("transaction cannot mutate Git metadata or dependencies"));
+        return Err(invalid(
+            "transaction cannot mutate Git metadata or dependencies",
+        ));
     }
     let target = root.join(name);
     let parent = target.parent().unwrap_or(root).to_path_buf();
@@ -125,7 +139,12 @@ fn check_relative_path(root: &Path, name: &str) -> Result<(), CheckError> {
     Ok(())
 }
 
-fn validate_target_path(root: &Path, config: &Config, plan: &mut Plan, name: &str) -> Result<(), CheckError> {
+fn validate_target_path(
+    root: &Path,
+    config: &Config,
+    plan: &mut Plan,
+    name: &str,
+) -> Result<(), CheckError> {
     check_relative_path(root, name)?;
     if plan.desired(name).is_some() {
         return Err(invalid(format!("duplicate transaction target: {name}")));
@@ -147,7 +166,9 @@ fn validate_target_path(root: &Path, config: &Config, plan: &mut Plan, name: &st
 fn operation_names(op: &str, operation: &Value) -> Result<(String, Vec<String>), CheckError> {
     let path = valid_path(operation.get("path"))?;
     if as_posix(&path) != path {
-        return Err(invalid("transaction paths must use canonical POSIX spelling"));
+        return Err(invalid(
+            "transaction paths must use canonical POSIX spelling",
+        ));
     }
     let mut names = vec![path.clone()];
     if op == "move" {
@@ -160,7 +181,13 @@ fn operation_names(op: &str, operation: &Value) -> Result<(String, Vec<String>),
     Ok((path, names))
 }
 
-fn apply_operation_to_plan(plan: &mut Plan, op: &str, operation: &Value, path: &str, names: &[String]) -> Result<(), CheckError> {
+fn apply_operation_to_plan(
+    plan: &mut Plan,
+    op: &str,
+    operation: &Value,
+    path: &str,
+    names: &[String],
+) -> Result<(), CheckError> {
     if op == "write" {
         let Some(content) = operation.get("content").and_then(Value::as_str) else {
             return Err(invalid("write content must be a string"));
@@ -232,7 +259,9 @@ fn verify_no_concurrent_changes(
 ) -> Result<(), CheckError> {
     let (current_base, current_changes) = git_changes(root, None, deadline)?;
     if current_base.as_deref() != Some(base) || current_changes != existing {
-        return Err(invalid("concurrent repository modification; retry transaction"));
+        return Err(invalid(
+            "concurrent repository modification; retry transaction",
+        ));
     }
     // Recheck targets before mutation; the lock serializes Loki writers.
     for (name, original) in &plan.originals {
@@ -243,7 +272,10 @@ fn verify_no_concurrent_changes(
     Ok(())
 }
 
-fn load_transaction_context(root: &Path, deadline: Deadline) -> Result<(String, Vec<FileChange>, Config), CheckError> {
+fn load_transaction_context(
+    root: &Path,
+    deadline: Deadline,
+) -> Result<(String, Vec<FileChange>, Config), CheckError> {
     let (base, existing) = git_changes(root, None, deadline)?;
     let Some(base) = base else {
         return Err(invalid("transaction requires committed base"));
@@ -271,13 +303,25 @@ fn check_and_verify_candidate(
         .prefix("loki-transaction-")
         .tempdir()
         .map_err(|e| os(&e, None))?;
-    check_candidate(root, base, existing, plan, config, directory.path(), deadline)?;
+    check_candidate(
+        root,
+        base,
+        existing,
+        plan,
+        config,
+        directory.path(),
+        deadline,
+    )?;
     verify_no_concurrent_changes(root, base, existing, plan, deadline)
 }
 
 /// `apply_transaction`: check (and unless `check_only`, write) the operations of `manifest`; what it prints on
 /// success is returned.
-pub fn apply_transaction(root: &Path, manifest: &Path, check_only: bool) -> Result<String, CheckError> {
+pub fn apply_transaction(
+    root: &Path,
+    manifest: &Path,
+    check_only: bool,
+) -> Result<String, CheckError> {
     let operations = read_manifest(manifest)?;
     let deadline = Deadline::after(20.0);
     let (base, existing, config) = load_transaction_context(root, deadline)?;
@@ -295,7 +339,12 @@ pub fn apply_transaction(root: &Path, manifest: &Path, check_only: bool) -> Resu
     ))
 }
 
-fn init_baseline_git(root: &Path, base: &str, baseline: &Path, deadline: Deadline) -> Result<(), CheckError> {
+fn init_baseline_git(
+    root: &Path,
+    base: &str,
+    baseline: &Path,
+    deadline: Deadline,
+) -> Result<(), CheckError> {
     materialize_base(root, base, baseline, deadline)?;
     git_output(baseline, &["init"], deadline, None)?;
     git_output(baseline, &["add", "."], deadline, None)?;
@@ -316,7 +365,11 @@ fn init_baseline_git(root: &Path, base: &str, baseline: &Path, deadline: Deadlin
     Ok(())
 }
 
-fn apply_plan_changes(workspace: &Path, existing: &[FileChange], plan: &Plan) -> Result<(), CheckError> {
+fn apply_plan_changes(
+    workspace: &Path,
+    existing: &[FileChange],
+    plan: &Plan,
+) -> Result<(), CheckError> {
     for change in existing {
         apply_snapshot_change(workspace, change)?;
     }
@@ -351,8 +404,11 @@ fn prepare_candidate_workspace(
     std::fs::remove_dir_all(workspace.join(".git")).map_err(|e| os(&e, None))?;
     copy_tree(&baseline.join(".git"), &workspace.join(".git"))?;
     if root.join("node_modules").is_dir() {
-        std::os::unix::fs::symlink(resolve(&root.join("node_modules")), workspace.join("node_modules"))
-            .map_err(|e| os(&e, None))?;
+        std::os::unix::fs::symlink(
+            resolve(&root.join("node_modules")),
+            workspace.join("node_modules"),
+        )
+        .map_err(|e| os(&e, None))?;
     }
     Ok(workspace)
 }
@@ -383,15 +439,7 @@ fn check_candidate_python(
     let mut findings = Vec::new();
     for target in &python {
         findings.extend(hook::check_file(
-            target,
-            workspace,
-            config,
-            true,
-            deadline,
-            warnings,
-            &python,
-            &mut batch,
-            None,
+            target, workspace, config, true, deadline, warnings, &python, &mut batch, None,
         )?);
         flush(warnings);
     }
@@ -410,8 +458,13 @@ fn check_candidate(
     deadline: Deadline,
 ) -> Result<(), CheckError> {
     let workspace = prepare_candidate_workspace(root, base, existing, plan, directory, deadline)?;
-    let targets: Vec<PathBuf> = plan.desired.iter().map(|(name, _)| workspace.join(name)).collect();
-    let mut findings = hook::write_guardrail_violations(&targets, &workspace, config, deadline, None)?;
+    let targets: Vec<PathBuf> = plan
+        .desired
+        .iter()
+        .map(|(name, _)| workspace.join(name))
+        .collect();
+    let mut findings =
+        hook::write_guardrail_violations(&targets, &workspace, config, deadline, None)?;
     let mut warnings = Vec::new();
     if has_typescript_plan(plan) {
         findings.extend(typescript::typescript_findings(
@@ -480,7 +533,8 @@ pub fn apply_snapshot_change(root: &Path, change: &FileChange) -> Result<(), Che
             }
             std::fs::write(&path, content).map_err(|e| os(&e, None))?;
             let bits = if mode == "100755" { 0o755 } else { 0o644 };
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).map_err(|e| os(&e, None))
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits))
+                .map_err(|e| os(&e, None))
         }
         _ => Err(invalid(format!(
             "isolated checks: unsupported candidate entry: {}",
@@ -562,7 +616,9 @@ fn write_targets(root: &Path, plan: &Plan) -> Result<(), CheckError> {
 fn write_atomically(target: &Path, content: &[u8], mode: &str) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::Builder::new().prefix(".loki-write-").tempfile_in(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".loki-write-")
+        .tempfile_in(parent)?;
     temporary.write_all(content)?;
     let bits = if mode == "100755" { 0o755 } else { 0o644 };
     temporary

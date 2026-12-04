@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 fn spool_dir(root: &Path) -> PathBuf {
     let identity = crate::compat::sha256_hex(crate::resolve(root).as_os_str().as_encoded_bytes());
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     home.join(".local/state/loki").join(identity).join("agy")
 }
 
@@ -32,7 +34,10 @@ fn sanitize_id(conversation_id: Option<&str>) -> String {
 fn spool_paths(root: &Path, conversation_id: Option<&str>) -> (PathBuf, PathBuf) {
     let dir = spool_dir(root);
     let id = sanitize_id(conversation_id);
-    (dir.join(format!("{id}.json")), dir.join(format!("{id}.unresolved.json")))
+    (
+        dir.join(format!("{id}.json")),
+        dir.join(format!("{id}.unresolved.json")),
+    )
 }
 
 fn read_lines(path: &Path) -> (Vec<String>, Vec<String>) {
@@ -55,7 +60,10 @@ fn read_lines(path: &Path) -> (Vec<String>, Vec<String>) {
 
 fn write_atomic(path: &Path, blocking: &[String], warnings: &[String]) {
     let Some(parent) = path.parent() else { return };
-    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+    let _ = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent);
     let tmp = parent.join(format!(
         ".tmp-{}-{}",
         std::process::id(),
@@ -87,7 +95,12 @@ pub fn conversation_id(payload: Option<&Value>) -> Option<String> {
 
 /// Called by `loki hook --harness agy` (`PostToolUse`): record blocking/warning diagnostics for the
 /// upcoming `PreInvocation`, or clear the unresolved stop-gate when a write passes cleanly.
-pub fn record_post_tool(root: &Path, conversation_id: Option<&str>, blocking: &[String], warnings: &[String]) {
+pub fn record_post_tool(
+    root: &Path,
+    conversation_id: Option<&str>,
+    blocking: &[String],
+    warnings: &[String],
+) {
     let (pending_path, unresolved_path) = spool_paths(root, conversation_id);
     if blocking.is_empty() {
         let _ = std::fs::remove_file(&unresolved_path);

@@ -321,7 +321,11 @@ fn detect_install_ecosystem(tokens: &[String]) -> Option<(Ecosystem, usize)> {
     (0..tokens.len()).find_map(|i| match_install_at(tokens, i))
 }
 
-fn banned_install_finding(tok: &str, pkg: &str, rule: &crate::arch::BannedPackageRule) -> Option<String> {
+fn banned_install_finding(
+    tok: &str,
+    pkg: &str,
+    rule: &crate::arch::BannedPackageRule,
+) -> Option<String> {
     if normalize_pkg(&rule.package) != pkg {
         return None;
     }
@@ -463,8 +467,16 @@ mod tests {
         }))
         .unwrap();
         let banned_hits = check_install_policy("pip install requests", &cfg);
-        assert!(banned_hits.iter().any(|h| h.contains("loki/banned-package")));
-        assert!(banned_hits.iter().any(|h| h.contains("install `httpx` instead")));
+        assert!(
+            banned_hits
+                .iter()
+                .any(|h| h.contains("loki/banned-package"))
+        );
+        assert!(
+            banned_hits
+                .iter()
+                .any(|h| h.contains("install `httpx` instead"))
+        );
         assert!(check_install_policy("pip install httpx", &cfg).is_empty());
     }
 }

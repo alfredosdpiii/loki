@@ -159,14 +159,13 @@ fn build_shuffled_contexts(
 }
 
 fn largest_off_diag(matrix: &[Vec<f64>]) -> (usize, usize, f64) {
-    let dim = matrix.len();
     let mut best_row = 0usize;
     let mut best_col = 1usize;
     let mut best_val = 0.0f64;
 
-    for row in 0..dim {
-        for col in (row + 1)..dim {
-            let mag = matrix[row][col].abs();
+    for (row, vals) in matrix.iter().enumerate() {
+        for (col, &cell) in vals.iter().enumerate().skip(row + 1) {
+            let mag = cell.abs();
             if mag > best_val {
                 best_val = mag;
                 best_row = row;

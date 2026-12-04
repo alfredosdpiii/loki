@@ -209,7 +209,10 @@ fn serialize_index(index: &BTreeMap<String, Vec<SymbolEntry>>) -> String {
 }
 
 fn deserialize_index(raw: &str) -> Option<BTreeMap<String, Vec<SymbolEntry>>> {
-    let obj = serde_json::from_str::<Value>(raw).ok()?.as_object()?.clone();
+    let obj = serde_json::from_str::<Value>(raw)
+        .ok()?
+        .as_object()?
+        .clone();
     let mut out: BTreeMap<String, Vec<SymbolEntry>> = BTreeMap::new();
     for (name, val) in obj {
         let Some(items) = val.as_array() else {

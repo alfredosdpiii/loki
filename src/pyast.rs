@@ -1329,7 +1329,12 @@ fn check_python_call_slop(
     let func = tree.func_text(node);
     if matches!(
         func,
-        "requests.get" | "requests.post" | "requests.put" | "requests.delete" | "requests.patch" | "requests.request"
+        "requests.get"
+            | "requests.post"
+            | "requests.put"
+            | "requests.delete"
+            | "requests.patch"
+            | "requests.request"
     ) && !tree
         .list(node, "keywords")
         .iter()
@@ -1413,7 +1418,9 @@ fn check_python_slop(
     let in_test = jsrules::TEST_PATH.is_match(relative);
     for &node in walked {
         match tree.kind(node) {
-            "ExceptHandler" if is_broad_except(tree, node) && is_swallowed_except_body(tree, node) => {
+            "ExceptHandler"
+                if is_broad_except(tree, node) && is_swallowed_except_body(tree, node) =>
+            {
                 findings.push((
                     "loki/bare-except",
                     "swallowed exception: bare or broad except block silently discards errors; catch a specific exception and handle or re-raise it".into(),
@@ -2239,15 +2246,24 @@ mod tests {
             vec!["loki/mutable-default-arg"]
         );
         assert_eq!(
-            check("app.py", "import requests\nrequests.get('https://example.com')\n"),
+            check(
+                "app.py",
+                "import requests\nrequests.get('https://example.com')\n"
+            ),
             vec!["loki/requests-no-timeout"]
         );
         assert_eq!(
-            check("app.py", "import requests\nrequests.get('https://example.com', timeout=5)\n"),
+            check(
+                "app.py",
+                "import requests\nrequests.get('https://example.com', timeout=5)\n"
+            ),
             vec![] as Vec<&str>
         );
         assert_eq!(
-            check("tests/test_a.py", "@pytest.mark.skip\ndef test_x():\n    pass\n"),
+            check(
+                "tests/test_a.py",
+                "@pytest.mark.skip\ndef test_x():\n    pass\n"
+            ),
             vec!["loki/skipped-test"]
         );
     }

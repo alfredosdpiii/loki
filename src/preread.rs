@@ -431,6 +431,9 @@ pub fn run_read_context(root: &Path, harness: &str, stdin_json: &str) -> String 
         return "{}".to_string();
     };
     let session_id = extract_session_id(&payload);
+    if let Some(gd) = crate::run::git_dir_for(root) {
+        crate::taint::record_read(&gd, session_id.as_deref().unwrap_or("default"), &raw_path);
+    }
     let Some(context) = read_context(root, Path::new(&raw_path), session_id.as_deref()) else {
         return "{}".to_string();
     };

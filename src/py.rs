@@ -15,7 +15,15 @@ pub fn strip(s: &str) -> &str {
 fn line_break(c: char) -> bool {
     matches!(
         c,
-        '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        '\n' | '\r'
+            | '\x0b'
+            | '\x0c'
+            | '\x1c'
+            | '\x1d'
+            | '\x1e'
+            | '\u{85}'
+            | '\u{2028}'
+            | '\u{2029}'
     )
 }
 
@@ -129,7 +137,11 @@ fn format_fixed_float(digits: &str, point: i64) -> String {
     } else if point >= length {
         format!("{digits}{}.0", "0".repeat((point - length) as usize))
     } else {
-        format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+        format!(
+            "{}.{}",
+            &digits[..point as usize],
+            &digits[point as usize..]
+        )
     }
 }
 
@@ -140,7 +152,12 @@ fn format_sci_float(digits: &str, point: i64) -> String {
         String::new()
     };
     let e = point - 1;
-    format!("{}{rest}e{}{:02}", &digits[..1], if e < 0 { '-' } else { '+' }, e.abs())
+    format!(
+        "{}{rest}e{}{:02}",
+        &digits[..1],
+        if e < 0 { '-' } else { '+' },
+        e.abs()
+    )
 }
 
 /// `repr(float)`: shortest round-trip digits in Python's layout.
@@ -149,7 +166,11 @@ pub fn float_repr(x: f64) -> String {
         return "NaN".into();
     }
     if x.is_infinite() {
-        return if x > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+        return if x > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
     }
     let sci = format!("{:e}", x.abs());
     let (mantissa, exponent) = sci.split_once('e').expect("scientific form");
@@ -215,7 +236,11 @@ pub fn dumps_sorted(value: &Value) -> String {
             Value::Object(map) => {
                 let mut keys: Vec<&String> = map.keys().collect();
                 keys.sort_by(|a, b| a.chars().cmp(b.chars()));
-                Value::Object(keys.into_iter().map(|k| (k.clone(), sorted(&map[k]))).collect())
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), sorted(&map[k])))
+                        .collect(),
+                )
             }
             other => other.clone(),
         }
@@ -236,7 +261,8 @@ pub fn os_error(error: &std::io::Error, filename: Option<&str>) -> String {
     }
 }
 
-const REPR_ESCAPES: [(char, &str); 4] = [('\\', "\\\\"), ('\n', "\\n"), ('\r', "\\r"), ('\t', "\\t")];
+const REPR_ESCAPES: [(char, &str); 4] =
+    [('\\', "\\\\"), ('\n', "\\n"), ('\r', "\\r"), ('\t', "\\t")];
 
 fn write_repr_char(c: char, quote: char, out: &mut String) {
     if let Some((_, esc)) = REPR_ESCAPES.iter().find(|&&(ch, _)| ch == c) {
@@ -287,7 +313,10 @@ fn extend_match<T: Eq>(
         bestj -= 1;
         bestsize += 1;
     }
-    while besti + bestsize < ahi && bestj + bestsize < bhi && a[besti + bestsize] == b[bestj + bestsize] {
+    while besti + bestsize < ahi
+        && bestj + bestsize < bhi
+        && a[besti + bestsize] == b[bestj + bestsize]
+    {
         bestsize += 1;
     }
     (besti, bestj, bestsize)
@@ -311,7 +340,12 @@ fn longest_match<T: Eq + std::hash::Hash>(
             if j >= bhi {
                 break;
             }
-            let k = j.checked_sub(1).and_then(|p| j2len.get(&p)).copied().unwrap_or(0) + 1;
+            let k = j
+                .checked_sub(1)
+                .and_then(|p| j2len.get(&p))
+                .copied()
+                .unwrap_or(0)
+                + 1;
             next.insert(j, k);
             if k > bestsize {
                 besti = i + 1 - k;
@@ -324,7 +358,11 @@ fn longest_match<T: Eq + std::hash::Hash>(
     extend_match(a, b, bounds, (besti, bestj, bestsize))
 }
 
-fn merge_blocks(blocks: Vec<(usize, usize, usize)>, a_len: usize, b_len: usize) -> Vec<(usize, usize, usize)> {
+fn merge_blocks(
+    blocks: Vec<(usize, usize, usize)>,
+    a_len: usize,
+    b_len: usize,
+) -> Vec<(usize, usize, usize)> {
     let (mut i1, mut j1, mut k1) = (0, 0, 0);
     let mut merged = Vec::new();
     for (i2, j2, k2) in blocks {
@@ -377,7 +415,10 @@ fn opcode_tag(i: usize, ai: usize, j: usize, bj: usize) -> &'static str {
 }
 
 /// `difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()`.
-pub fn opcodes<T: Eq + std::hash::Hash>(a: &[T], b: &[T]) -> Vec<(&'static str, usize, usize, usize, usize)> {
+pub fn opcodes<T: Eq + std::hash::Hash>(
+    a: &[T],
+    b: &[T],
+) -> Vec<(&'static str, usize, usize, usize, usize)> {
     let (mut i, mut j) = (0, 0);
     let mut answer = Vec::new();
     for (ai, bj, size) in matching_blocks(a, b) {
@@ -608,16 +649,30 @@ mod tests {
     fn loki_py_dumps_matches_python_json() {
         // python3 -c 'import json; print(json.dumps({"a": [1, "é\n", None, True]}))'
         let value = json!({"a": [1, "é\n😀", null, true]});
-        assert_eq!(dumps(&value), r#"{"a": [1, "\u00e9\n\ud83d\ude00", null, true]}"#);
+        assert_eq!(
+            dumps(&value),
+            r#"{"a": [1, "\u00e9\n\ud83d\ude00", null, true]}"#
+        );
     }
 
     #[test]
     fn loki_py_float_repr_matches_python() {
         // python3 -c 'print([repr(x) for x in (0.0, 1.0, 0.1, 1e-05, 0.0001, 1e16, 1e15, 12.5, -0.25, 1/3)])'
-        let got: Vec<String> = [0.0, 1.0, 0.1, 1e-05, 0.0001, 1e16, 1e15, 12.5, -0.25, 1.0 / 3.0]
-            .iter()
-            .map(|x| float_repr(*x))
-            .collect();
+        let got: Vec<String> = [
+            0.0,
+            1.0,
+            0.1,
+            1e-05,
+            0.0001,
+            1e16,
+            1e15,
+            12.5,
+            -0.25,
+            1.0 / 3.0,
+        ]
+        .iter()
+        .map(|x| float_repr(*x))
+        .collect();
         assert_eq!(
             got,
             [
@@ -634,7 +689,10 @@ mod tests {
             ]
         );
         // python3 -c 'print(round(2.675, 2), round(0.125, 2), round(7.45, 1))'
-        assert_eq!((round(2.675, 2), round(0.125, 2), round(7.45, 1)), (2.67, 0.12, 7.5));
+        assert_eq!(
+            (round(2.675, 2), round(0.125, 2), round(7.45, 1)),
+            (2.67, 0.12, 7.5)
+        );
     }
 
     #[test]

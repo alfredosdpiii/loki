@@ -1,60 +1,26 @@
 {
+  "version": 1,
   "hooks": {
-    "PreToolUse": [
+    "preToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "R=\"$(git rev-parse --show-toplevel)\"; [ -f \"$R/.loki/loki.json\" ] || git -C \"$R\" cat-file -e HEAD:.loki/loki.json 2>/dev/null || [ -z \"$(git -C \"$R\" rev-list -1 --all -- .loki/loki.json 2>/dev/null)\" ] || { printf '%s\\n' 'loki: .loki/loki.json is not on this branch; Loki did not check this' >&2; exit 0; }; loki --root \"$R\" protect --harness cursor || { printf '%s\\n' 'loki: hook command failed' >&2; exit 2; }",
-            "timeout": 30
-          }
-        ]
+        "matcher": "Write|Edit|MultiEdit",
+        "command": "loki protect --harness cursor",
+        "failClosed": true
       },
       {
-        "matcher": "Bash|Shell|run_terminal_cmd",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "R=\"$(git rev-parse --show-toplevel)\"; [ -f \"$R/.loki/loki.json\" ] || git -C \"$R\" cat-file -e HEAD:.loki/loki.json 2>/dev/null || [ -z \"$(git -C \"$R\" rev-list -1 --all -- .loki/loki.json 2>/dev/null)\" ] || { printf '%s\\n' 'loki: .loki/loki.json is not on this branch; Loki did not check this' >&2; exit 0; }; loki --root \"$R\" shell-writes --harness cursor || { printf '%s\\n' 'loki: shell write blocked' >&2; exit 2; }",
-            "timeout": 15
-          }
-        ]
+        "matcher": "Shell|Bash",
+        "command": "loki shell-writes --harness cursor",
+        "failClosed": true
       }
     ],
-    "SessionStart": [
+    "afterFileEdit": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "R=\"$(git rev-parse --show-toplevel)\"; [ -f \"$R/.loki/loki.json\" ] || git -C \"$R\" cat-file -e HEAD:.loki/loki.json 2>/dev/null || [ -z \"$(git -C \"$R\" rev-list -1 --all -- .loki/loki.json 2>/dev/null)\" ] || { printf '%s\\n' 'loki: .loki/loki.json is not on this branch; Loki did not check this' >&2; exit 0; }; loki context --root \"$R\" --event SessionStart || { printf '%s\\n' 'loki: context unavailable' >&2; exit 2; }",
-            "timeout": 5,
-            "additionalContextLimit": 2000
-          }
-        ]
+        "command": "loki hook --harness cursor"
       }
     ],
-    "PostToolUse": [
+    "stop": [
       {
-        "matcher": "Edit|Write|MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "R=\"$(git rev-parse --show-toplevel)\"; [ -f \"$R/.loki/loki.json\" ] || git -C \"$R\" cat-file -e HEAD:.loki/loki.json 2>/dev/null || [ -z \"$(git -C \"$R\" rev-list -1 --all -- .loki/loki.json 2>/dev/null)\" ] || { printf '%s\\n' 'loki: .loki/loki.json is not on this branch; Loki did not check this' >&2; exit 0; }; loki --root \"$R\" hook --harness cursor || { printf '%s\\n' 'loki: hook command failed' >&2; exit 2; }",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "R=\"$(git rev-parse --show-toplevel)\"; [ -f \"$R/.loki/loki.json\" ] || git -C \"$R\" cat-file -e HEAD:.loki/loki.json 2>/dev/null || [ -z \"$(git -C \"$R\" rev-list -1 --all -- .loki/loki.json 2>/dev/null)\" ] || exit 0; loki --root \"$R\" verify --harness cursor || exit 2",
-            "timeout": 60
-          }
-        ]
+        "command": "loki verify"
       }
     ]
   }

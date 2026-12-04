@@ -11,7 +11,9 @@
 //! Exports both context prediction calibration (`val_mean`, `val_std`) and clean-prior centroid
 //! calibration (`clean_centroid`, `prior_mean`, `prior_std`) to `vendor/shape/jepa_weights.json`.
 
-use loki::shape::{CONTEXT_DIM, FEATURE_DIM, FunctionShape, context_vector, extract_shapes, shape_vector};
+use loki::shape::{
+    CONTEXT_DIM, FEATURE_DIM, FunctionShape, context_vector, extract_shapes, shape_vector,
+};
 use serde_json::json;
 use std::path::Path;
 
@@ -26,7 +28,10 @@ const EMA_DECAY: f32 = 0.992;
 struct Rng(u64);
 impl Rng {
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0
     }
     fn uniform(&mut self) -> f32 {
@@ -140,11 +145,16 @@ fn silu_backward(x: &[f32], dy: &[f32]) -> Vec<f32> {
 }
 
 fn collect_clean_samples(dir: &Path, out: &mut Vec<([f32; CONTEXT_DIM], [f32; FEATURE_DIM])>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(name, "target" | "node_modules" | ".git" | "vendor" | "fixtures" | "tests") {
+        if matches!(
+            name,
+            "target" | "node_modules" | ".git" | "vendor" | "fixtures" | "tests"
+        ) {
             continue;
         }
         if path.is_dir() {
@@ -155,7 +165,9 @@ fn collect_clean_samples(dir: &Path, out: &mut Vec<([f32; CONTEXT_DIM], [f32; FE
         if !matches!(ext, "rs" | "py" | "ts" | "tsx" | "js" | "go" | "ex" | "exs") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
         let shapes: Vec<FunctionShape> = extract_shapes(&text);
         if shapes.len() < 2 {
             continue;
@@ -189,7 +201,9 @@ fn compute_stats<const D: usize>(data: &[[f32; D]]) -> ([f32; D], [f32; D]) {
 }
 
 fn norm_vec<const D: usize>(v: &[f32; D], mean: &[f32; D], std: &[f32; D]) -> Vec<f32> {
-    (0..D).map(|i| ((v[i] - mean[i]) / std[i]).clamp(-8.0, 8.0)).collect()
+    (0..D)
+        .map(|i| ((v[i] - mean[i]) / std[i]).clamp(-8.0, 8.0))
+        .collect()
 }
 
 struct JepaNet {
@@ -272,7 +286,11 @@ fn apply_vicreg(net: &mut JepaNet, cache: &[OnlineCache]) {
         let d_z: Vec<f32> = (0..LATENT_DIM)
             .map(|k| {
                 let centered = z_on[k] - mean[k];
-                let var_g = if std[k] < 1.0 { -0.5 * centered / std[k] } else { 0.0 };
+                let var_g = if std[k] < 1.0 {
+                    -0.5 * centered / std[k]
+                } else {
+                    0.0
+                };
                 let bound_g = 0.05 * z_on[k];
                 var_g + bound_g
             })
@@ -286,7 +304,12 @@ fn apply_vicreg(net: &mut JepaNet, cache: &[OnlineCache]) {
 fn train_chunk(
     net: &mut JepaNet,
     chunk: &[([f32; CONTEXT_DIM], [f32; FEATURE_DIM])],
-    stats: (&[f32; CONTEXT_DIM], &[f32; CONTEXT_DIM], &[f32; FEATURE_DIM], &[f32; FEATURE_DIM]),
+    stats: (
+        &[f32; CONTEXT_DIM],
+        &[f32; CONTEXT_DIM],
+        &[f32; FEATURE_DIM],
+        &[f32; FEATURE_DIM],
+    ),
     lr: f32,
     step: usize,
 ) -> f32 {
@@ -307,8 +330,16 @@ fn train_chunk(
         let ta1 = silu(&th1);
         let z_on = net.tgt_l2.forward(&ta1);
         cache.push((t, th1, ta1, z_on));
-        let d_zp: Vec<f32> = z_pred.iter().zip(&z_ema).map(|(p, e)| 2.0 * (p - e)).collect();
-        loss += z_pred.iter().zip(&z_ema).map(|(p, e)| (p - e).powi(2)).sum::<f32>();
+        let d_zp: Vec<f32> = z_pred
+            .iter()
+            .zip(&z_ema)
+            .map(|(p, e)| 2.0 * (p - e))
+            .collect();
+        loss += z_pred
+            .iter()
+            .zip(&z_ema)
+            .map(|(p, e)| (p - e).powi(2))
+            .sum::<f32>();
         let d_pa1 = net.pred_l2.backward(&pa1, &d_zp);
         let d_ph1 = silu_backward(&ph1, &d_pa1);
         let d_zc = net.pred_l1.backward(&zc, &d_ph1);
@@ -325,13 +356,25 @@ fn dist_stats(mut vals: Vec<f32>) -> (f32, f32, f32, f32) {
     vals.sort_by(f32::total_cmp);
     let n = vals.len().max(1);
     let mean = vals.iter().sum::<f32>() / n as f32;
-    let std = (vals.iter().map(|e| (e - mean).powi(2)).sum::<f32>() / n as f32).sqrt().max(1e-4);
-    (mean, std, vals[(n * 95 / 100).min(n - 1)], vals[(n * 99 / 100).min(n - 1)])
+    let std = (vals.iter().map(|e| (e - mean).powi(2)).sum::<f32>() / n as f32)
+        .sqrt()
+        .max(1e-4);
+    (
+        mean,
+        std,
+        vals[(n * 95 / 100).min(n - 1)],
+        vals[(n * 99 / 100).min(n - 1)],
+    )
 }
 
 fn save_weights(
     net: &JepaNet,
-    stats: (&[f32; CONTEXT_DIM], &[f32; CONTEXT_DIM], &[f32; FEATURE_DIM], &[f32; FEATURE_DIM]),
+    stats: (
+        &[f32; CONTEXT_DIM],
+        &[f32; CONTEXT_DIM],
+        &[f32; FEATURE_DIM],
+        &[f32; FEATURE_DIM],
+    ),
     centroid: &[f32],
     ctx_m: (f32, f32, f32, f32),
     prior_m: (f32, f32, f32, f32),
@@ -349,8 +392,11 @@ fn save_weights(
         "prior_mean": prior_m.0, "prior_std": prior_m.1, "prior_p95": prior_m.2, "prior_p99": prior_m.3,
     });
     std::fs::create_dir_all("vendor/shape").expect("mkdir vendor/shape");
-    std::fs::write("vendor/shape/jepa_weights.json", serde_json::to_string(&payload).expect("json"))
-        .expect("write weights");
+    std::fs::write(
+        "vendor/shape/jepa_weights.json",
+        serde_json::to_string(&payload).expect("json"),
+    )
+    .expect("write weights");
     println!("Saved v2 vendor/shape/jepa_weights.json");
 }
 
@@ -364,7 +410,10 @@ fn main() {
     for dir in &args {
         collect_clean_samples(Path::new(dir), &mut raw);
     }
-    println!("Collected {} clean (context, target) function pairs", raw.len());
+    println!(
+        "Collected {} clean (context, target) function pairs",
+        raw.len()
+    );
     let mut rng = Rng(42);
     for i in (1..raw.len()).rev() {
         let j = (rng.next_u64() as usize) % (i + 1);
@@ -385,7 +434,11 @@ fn main() {
             total_loss += train_chunk(&mut net, chunk, stats, cos_lr, step);
         }
         if epoch % 5 == 0 || epoch + 1 == EPOCHS {
-            println!("epoch {:>2}/{EPOCHS}: train_jepa_mse = {:.4}", epoch + 1, total_loss / train_raw.len().max(1) as f32);
+            println!(
+                "epoch {:>2}/{EPOCHS}: train_jepa_mse = {:.4}",
+                epoch + 1,
+                total_loss / train_raw.len().max(1) as f32
+            );
         }
     }
 
@@ -401,12 +454,30 @@ fn main() {
     for (c, t) in val_raw {
         let zp = net.predict(&norm_vec(c, stats.0, stats.1));
         let ze = net.encode_target(&norm_vec(t, stats.2, stats.3));
-        ctx_dists.push(zp.iter().zip(&ze).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt());
-        prior_dists.push(ze.iter().zip(&centroid).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt());
+        ctx_dists.push(
+            zp.iter()
+                .zip(&ze)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                .sqrt(),
+        );
+        prior_dists.push(
+            ze.iter()
+                .zip(&centroid)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                .sqrt(),
+        );
     }
     let ctx_m = dist_stats(ctx_dists);
     let prior_m = dist_stats(prior_dists);
-    println!("Val ctx energy:   mean={:.4}, std={:.4}, p95={:.4}, p99={:.4}", ctx_m.0, ctx_m.1, ctx_m.2, ctx_m.3);
-    println!("Val prior energy: mean={:.4}, std={:.4}, p95={:.4}, p99={:.4}", prior_m.0, prior_m.1, prior_m.2, prior_m.3);
+    println!(
+        "Val ctx energy:   mean={:.4}, std={:.4}, p95={:.4}, p99={:.4}",
+        ctx_m.0, ctx_m.1, ctx_m.2, ctx_m.3
+    );
+    println!(
+        "Val prior energy: mean={:.4}, std={:.4}, p95={:.4}, p99={:.4}",
+        prior_m.0, prior_m.1, prior_m.2, prior_m.3
+    );
     save_weights(&net, stats, &centroid, ctx_m, prior_m);
 }

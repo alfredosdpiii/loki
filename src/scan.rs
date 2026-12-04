@@ -539,7 +539,12 @@ fn parse_sarif_result(tool: &str, item: &str) -> serde_json::Value {
         let rule = crate::telemetry::extract_rule_id(&rest)
             .unwrap_or(tool)
             .to_string();
-        (parts[0].trim().to_string(), line_num.max(1), rule, rest.trim().to_string())
+        (
+            parts[0].trim().to_string(),
+            line_num.max(1),
+            rule,
+            rest.trim().to_string(),
+        )
     } else {
         (
             String::new(),

@@ -32,7 +32,9 @@ static GH_UNPINNED_ACTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
     opt_re(r"(?im)^\s*-?\s*uses:\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@(?:main|master|latest)\b")
 });
 static PY_HTTP_CALL: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    opt_re(r"\b(?:requests|httpx)\.(?:get|post|put|delete|patch|head|request)\s*\(|\burllib\.request\.urlopen\s*\(")
+    opt_re(
+        r"\b(?:requests|httpx)\.(?:get|post|put|delete|patch|head|request)\s*\(|\burllib\.request\.urlopen\s*\(",
+    )
 });
 
 static REACT_DIRECT_USE_EFFECT: LazyLock<Option<Regex>> =
@@ -621,9 +623,18 @@ mod tests {
             ),
         );
         let prod_rules: Vec<&str> = prod_py.iter().map(|f| f.0).collect();
-        assert!(prod_rules.contains(&"loki/http-missing-timeout"), "{prod_rules:?}");
-        assert!(prod_rules.contains(&"loki/unbounded-read"), "{prod_rules:?}");
-        assert!(prod_rules.contains(&"loki/n-plus-one-query"), "{prod_rules:?}");
+        assert!(
+            prod_rules.contains(&"loki/http-missing-timeout"),
+            "{prod_rules:?}"
+        );
+        assert!(
+            prod_rules.contains(&"loki/unbounded-read"),
+            "{prod_rules:?}"
+        );
+        assert!(
+            prod_rules.contains(&"loki/n-plus-one-query"),
+            "{prod_rules:?}"
+        );
 
         let gh = extra_language_rules(
             ".github/workflows/ci.yml",

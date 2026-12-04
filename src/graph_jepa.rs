@@ -163,6 +163,10 @@ pub struct GraphJepaModel {
 }
 
 impl GraphJepaModel {
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "returns Option<Self> for embedded JSON weight loading"
+    )]
     pub fn from_str(raw: &str) -> Option<Self> {
         let v: Value = serde_json::from_str(raw).ok()?;
         let arr = |k: &str| -> Option<Vec<f32>> {

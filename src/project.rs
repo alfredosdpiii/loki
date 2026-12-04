@@ -37,7 +37,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 ///   environment (the first one found decides; a bare system interpreter says nothing about the project);
 /// - `.venv` or `venv` in `cwd`.
 pub fn find_project_python(cwd: &Path, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let set = |key: &str| var(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let set = |key: &str| {
+        var(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
     if let Some(named) = set(LOKI_PROJECT_PYTHON_ENV) {
         return Some(named);
     }
@@ -53,7 +57,10 @@ pub fn find_project_python(cwd: &Path, var: &dyn Fn(&str) -> Option<String>) -> 
 
 /// The `python`/`python3` of the session's `PATH` when it is a virtual or conda environment's.
 fn probe_environment(cwd: &Path, env: &[(String, String)]) -> Option<String> {
-    let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.as_str())?;
+    let path = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())?;
     for command in ["python", "python3"] {
         let Some(executable) = crate::compat::which_in(command, path) else {
             continue;
@@ -62,10 +69,16 @@ fn probe_environment(cwd: &Path, env: &[(String, String)]) -> Option<String> {
             continue;
         };
         let mut lines = stdout.trim().lines();
-        let (found, environment) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
+        let (found, environment) = (
+            lines.next().unwrap_or_default(),
+            lines.next().unwrap_or_default(),
+        );
         let found = found.trim_end_matches('\r');
         // The first one found is what `python` means here, whichever kind it is.
-        if !found.is_empty() && Path::new(found).is_absolute() && environment.trim_end_matches('\r') == "1" {
+        if !found.is_empty()
+            && Path::new(found).is_absolute()
+            && environment.trim_end_matches('\r') == "1"
+        {
             return Some(found.to_string());
         }
         return None;
@@ -101,5 +114,6 @@ fn run_probe(executable: &Path, cwd: &Path, env: &[(String, String)]) -> Option<
         bound,
     )
     .ok()?;
-    out.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }

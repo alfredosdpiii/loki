@@ -15,7 +15,10 @@ pub fn installation_violations(paths: &[PathBuf], agent_uid: i64) -> Vec<String>
     for path in paths {
         let symlink = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
         if symlink || !path.is_file() {
-            findings.push(format!("{}: regular non-symlink file required", path.display()));
+            findings.push(format!(
+                "{}: regular non-symlink file required",
+                path.display()
+            ));
             continue;
         }
         let absolute = absolute(path);
@@ -24,11 +27,17 @@ pub fn installation_violations(paths: &[PathBuf], agent_uid: i64) -> Vec<String>
                 continue;
             };
             if metadata.file_type().is_symlink() {
-                findings.push(format!("{}: symlinked installation ancestor", candidate.display()));
+                findings.push(format!(
+                    "{}: symlinked installation ancestor",
+                    candidate.display()
+                ));
                 break;
             }
             if i64::from(metadata.uid()) == agent_uid || metadata.mode() & 0o022 != 0 {
-                findings.push(format!("{}: agent-owned or group/world writable", candidate.display()));
+                findings.push(format!(
+                    "{}: agent-owned or group/world writable",
+                    candidate.display()
+                ));
                 break;
             }
         }

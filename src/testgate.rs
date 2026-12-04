@@ -393,6 +393,27 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
             &mut blocking,
             &mut warnings,
         )?;
+        if blocking.is_empty()
+            && let Ok(raw_diff) = git_output(root, &["diff", "-U0", "HEAD"], deadline, None)
+        {
+            let added = crate::diffcov::parse_diff_added_lines(&String::from_utf8_lossy(&raw_diff));
+            let cov_opt = std::fs::read_to_string(root.join("coverage.xml"))
+                .ok()
+                .map(|raw| crate::diffcov::parse_cobertura_xml(&raw))
+                .or_else(|| {
+                    std::fs::read_to_string(root.join("lcov.info"))
+                        .ok()
+                        .map(|raw| crate::diffcov::parse_lcov(&raw))
+                });
+            if let Some(cov) = cov_opt {
+                let rep = crate::diffcov::evaluate_diff_coverage(&added, &cov);
+                blocking.extend(crate::diffcov::diff_coverage_violations(
+                    &rep,
+                    crate::diffcov::DEFAULT_MIN_DIFF_LINE_PCT,
+                    crate::diffcov::DEFAULT_MIN_DIFF_BRANCH_PCT,
+                ));
+            }
+        }
         if blocking.is_empty() {
             run_optional_elixir_dialyzer(root, &changed, deadline, &mut blocking);
         }
