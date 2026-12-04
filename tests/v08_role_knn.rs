@@ -95,3 +95,77 @@ fn mondrian_explains_outlier() {
     assert!(note.contains("loki/role-outlier"), "{note}");
     assert!(note.contains("vs peer"), "{note}");
 }
+
+#[test]
+fn embedded_model_abstains_on_typescript() {
+    let model = loki::role_knn::embedded_model().expect("embedded role gallery");
+    let json = model.to_json().expect("serialize embedded model");
+    let roundtrip = RoleKnnModel::from_json(&json).expect("deserialize embedded model");
+
+    let verdict = roundtrip.evaluate(
+        LangFamily::TsJs,
+        ModuleRole::CoreLogic,
+        &[1.0; NODE_DIM],
+        Some("unseen_ts_repo"),
+    );
+    assert!(
+        matches!(verdict, RoleVerdict::Abstain { .. }),
+        "uncalibrated TS must abstain, got {verdict:?}"
+    );
+}
+
+#[test]
+fn written_slop_flags_complex_tests() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(tmp.path())
+        .status()
+        .expect("git init");
+    assert!(init.success());
+    let commit = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ])
+        .current_dir(tmp.path())
+        .status()
+        .expect("git commit");
+    assert!(commit.success());
+    let tests_dir = tmp.path().join("tests");
+    std::fs::create_dir_all(&tests_dir).expect("mkdir tests");
+    let test_file = tests_dir.join("test_complex.py");
+    let code = concat!(
+        "def test_kitchen_sink(a, b, c, d, e, f, g, h, i, j, k):\n",
+        "    total = 0\n",
+        "    if a: total += 1\n",
+        "    if b: total += 1\n",
+        "    if c: total += 1\n",
+        "    if d: total += 1\n",
+        "    if e: total += 1\n",
+        "    if f: total += 1\n",
+        "    if g: total += 1\n",
+        "    if h: total += 1\n",
+        "    if i: total += 1\n",
+        "    if j: total += 1\n",
+        "    if k: total += 1\n",
+        "    return total\n",
+    );
+    std::fs::write(&test_file, code).expect("write test file");
+
+    let notes = loki::slop::written_slop(tmp.path(), &[test_file], loki::proc::Deadline::hook())
+        .expect("written_slop");
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("loki/slop-complexity") && note.contains("test_kitchen_sink")),
+        "expected loki/slop-complexity on test file, got {notes:?}"
+    );
+}

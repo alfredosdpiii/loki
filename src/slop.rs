@@ -1546,11 +1546,12 @@ fn is_fixture_path(path: &str) -> bool {
     directories.iter().any(|d| FIXTURE_DIRECTORIES.contains(d))
 }
 
+fn is_complexity_source_with(path: &str, excludes: &[String]) -> bool {
+    slop_language(path).is_some() && slop_included_with(path, excludes) && !is_fixture_path(path)
+}
+
 fn is_production_source_with(path: &str, excludes: &[String]) -> bool {
-    slop_language(path).is_some()
-        && slop_included_with(path, excludes)
-        && !is_test_path(path)
-        && !is_fixture_path(path)
+    is_complexity_source_with(path, excludes) && !is_test_path(path)
 }
 
 fn count_verbose_lines(
@@ -2362,7 +2363,7 @@ pub fn written_slop_with(
     deadline: Deadline,
 ) -> Result<Vec<String>, CheckError> {
     let root = resolve(root);
-    let names: Vec<String> = targets
+    let complexity_names: Vec<String> = targets
         .iter()
         .filter(|p| p.is_file() && slop_language(&p.to_string_lossy()).is_some())
         .filter_map(|p| {
@@ -2370,13 +2371,21 @@ pub fn written_slop_with(
                 .ok()
                 .map(|r| r.to_string_lossy().into_owned())
         })
-        .filter(|name| is_production_source_with(name, excludes))
+        .filter(|name| is_complexity_source_with(name, excludes))
         .collect();
-    if names.is_empty() {
+    if complexity_names.is_empty() {
         return Ok(vec![]);
     }
-    let (before, after) = load_written_texts(&root, &names, deadline)?;
-    let mut notes = written_complexity_notes(&root, &names, &before, &after, deadline)?;
+    let (before, after) = load_written_texts(&root, &complexity_names, deadline)?;
+    let mut notes = written_complexity_notes(&root, &complexity_names, &before, &after, deadline)?;
+    let prod_names: Vec<String> = complexity_names
+        .into_iter()
+        .filter(|name| !is_test_path(name))
+        .collect();
+    if prod_names.is_empty() {
+        notes.truncate(MAX_VIOLATIONS);
+        return Ok(notes);
+    }
     let repository = match repository_sources(&root, Some(SLOP_WRITE_BUDGET)) {
         Ok(files) => files
             .into_iter()
@@ -2385,8 +2394,8 @@ pub fn written_slop_with(
         Err(CheckError::Value(_)) => return Ok(notes),
         Err(other) => return Err(other),
     };
-    let focus: HashSet<String> = names.iter().cloned().collect();
-    let merged = merge_before_sources(&repository, &names, &before);
+    let focus: HashSet<String> = prod_names.iter().cloned().collect();
+    let merged = merge_before_sources(&repository, &prod_names, &before);
     notes.extend(written_clone_notes(&repository, &merged, &focus)?);
     notes.extend(written_cycle_notes(&repository, &merged, &focus)?);
     notes.truncate(MAX_VIOLATIONS);

@@ -8,7 +8,10 @@
 //! disjoint calibration repositories (`D_cal`) with explicit abstention on sparse strata.
 
 use crate::graph_jepa::{NODE_DIM, NodeMetrics};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::OnceLock;
 
 pub const FEATURE_NAMES: [&str; NODE_DIM] = [
     "fn_count",
@@ -473,4 +476,177 @@ pub fn format_role_explanation(rel_path: &str, verdict: &RoleVerdict) -> Option<
         ),
         rel_path, role_label, score, threshold, peer_desc, deltas
     ))
+}
+
+fn lang_tag(lang: LangFamily) -> &'static str {
+    match lang {
+        LangFamily::Rust => "rs",
+        LangFamily::Python => "py",
+        LangFamily::TsJs => "ts",
+        LangFamily::Other => "other",
+    }
+}
+
+fn parse_lang_tag(tag: &str) -> Option<LangFamily> {
+    match tag {
+        "rs" => Some(LangFamily::Rust),
+        "py" => Some(LangFamily::Python),
+        "ts" => Some(LangFamily::TsJs),
+        "other" => Some(LangFamily::Other),
+        _ => None,
+    }
+}
+
+fn parse_role_tag(tag: &str) -> Option<ModuleRole> {
+    match tag {
+        "facade" => Some(ModuleRole::Facade),
+        "orchestrator" => Some(ModuleRole::Orchestrator),
+        "adapter" => Some(ModuleRole::Adapter),
+        "core" => Some(ModuleRole::CoreLogic),
+        _ => None,
+    }
+}
+
+fn parse_f32_vec(val: &Value) -> Option<[f32; NODE_DIM]> {
+    let arr = val.as_array()?;
+    if arr.len() != NODE_DIM {
+        return None;
+    }
+    let mut out = [0.0f32; NODE_DIM];
+    for (slot, item) in out.iter_mut().zip(arr) {
+        *slot = item.as_f64()? as f32;
+    }
+    Some(out)
+}
+
+fn parse_f64_vec(val: &Value) -> Option<[f64; NODE_DIM]> {
+    let arr = val.as_array()?;
+    if arr.len() != NODE_DIM {
+        return None;
+    }
+    let mut out = [0.0f64; NODE_DIM];
+    for (slot, item) in out.iter_mut().zip(arr) {
+        *slot = item.as_f64()?;
+    }
+    Some(out)
+}
+
+impl RoleKnnModel {
+    /// Serializes the calibrated gallery and Mondrian thresholds to compact JSON.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        let entries: Vec<Value> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let feats: Vec<f64> = e
+                    .features
+                    .iter()
+                    .map(|&v| (f64::from(v) * 10_000.0).round() / 10_000.0)
+                    .collect();
+                json!([e.repo, e.rel_path, lang_tag(e.lang), e.role.label(), feats])
+            })
+            .collect();
+        let quantiles: Vec<Value> = self
+            .quantiles
+            .iter()
+            .map(|(s, &q)| json!([s.lang.map(lang_tag), s.role.label(), q]))
+            .collect();
+        let payload = json!({
+            "min_peers": self.min_peers,
+            "min_repos": self.min_repos,
+            "k": self.k,
+            "median": self.scaler.median,
+            "scale": self.scaler.scale,
+            "quantiles": quantiles,
+            "entries": entries,
+        });
+        serde_json::to_string(&payload)
+    }
+
+    /// Loads a calibrated gallery from JSON and rebuilds scaled peer vectors.
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let val: Value = serde_json::from_str(raw).ok()?;
+        let median = parse_f64_vec(val.get("median")?)?;
+        let scale = parse_f64_vec(val.get("scale")?)?;
+        let scaler = RobustScaler { median, scale };
+        let min_peers = val.get("min_peers")?.as_u64()? as usize;
+        let min_repos = val.get("min_repos")?.as_u64()? as usize;
+        let k = val.get("k")?.as_u64()? as usize;
+
+        let mut entries = Vec::new();
+        for item in val.get("entries")?.as_array()? {
+            let row = item.as_array()?;
+            if row.len() != 5 {
+                return None;
+            }
+            entries.push(GalleryEntry {
+                repo: row[0].as_str()?.to_string(),
+                rel_path: row[1].as_str()?.to_string(),
+                lang: parse_lang_tag(row[2].as_str()?)?,
+                role: parse_role_tag(row[3].as_str()?)?,
+                features: parse_f32_vec(&row[4])?,
+            });
+        }
+
+        let mut quantiles = BTreeMap::new();
+        for item in val.get("quantiles")?.as_array()? {
+            let row = item.as_array()?;
+            if row.len() != 3 {
+                return None;
+            }
+            let lang = match row[0].as_str() {
+                Some(tag) => Some(parse_lang_tag(tag)?),
+                None => None,
+            };
+            let role = parse_role_tag(row[1].as_str()?)?;
+            let threshold = row[2].as_f64()?;
+            quantiles.insert(Stratum { lang, role }, threshold);
+        }
+
+        let scaled_features = entries
+            .iter()
+            .map(|entry| scaler.transform(&entry.features))
+            .collect();
+        Some(Self {
+            entries,
+            scaler,
+            scaled_features,
+            quantiles,
+            min_peers,
+            min_repos,
+            k,
+        })
+    }
+}
+
+const EMBEDDED_GALLERY_JSON: &str = include_str!("role_gallery_data.json");
+
+/// Returns the embedded calibrated role-kNN gallery, parsed lazily once per process.
+pub fn embedded_model() -> Option<&'static RoleKnnModel> {
+    static MODEL: OnceLock<Option<RoleKnnModel>> = OnceLock::new();
+    MODEL
+        .get_or_init(|| RoleKnnModel::from_json(EMBEDDED_GALLERY_JSON))
+        .as_ref()
+}
+
+/// Advisory post-write check comparing a production module against role-matched peers.
+/// Abstains silently (`None`) on test files, small/type-only files, and uncalibrated languages.
+pub fn check_role_outlier(root: &Path, rel_path: &str, source: &str) -> Option<String> {
+    if crate::hook::is_test_path(rel_path) || source.lines().count() < 20 {
+        return None;
+    }
+    let lang = LangFamily::from_path(rel_path);
+    if lang == LangFamily::Other {
+        return None;
+    }
+    let model = embedded_model()?;
+    let graph = crate::graph_jepa::RepoGraph::load_or_update(root, rel_path, source);
+    let metrics = graph.node_metrics(root, rel_path, source);
+    if crate::graph_jepa::is_exempt_module(rel_path, &metrics.dist, metrics.reexport_ratio) {
+        return None;
+    }
+    let role = classify_role(rel_path, &metrics);
+    let repo_name = root.file_name().and_then(|n| n.to_str());
+    let verdict = model.evaluate(lang, role, &metrics.features, repo_name);
+    format_role_explanation(rel_path, &verdict)
 }

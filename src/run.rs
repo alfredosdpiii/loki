@@ -305,6 +305,9 @@ fn collect_written_hygiene(
                 before.as_deref(),
                 &after,
             ));
+            if let Some(outlier) = crate::role_knn::check_role_outlier(root, rel, &after) {
+                notes.push(outlier);
+            }
         }
     }
     partition_hygiene_notes_adaptive(

@@ -94,6 +94,16 @@ fn main() {
     let mut model = RoleKnnModel::fit_gallery(&gallery, 60).with_support_bounds(10, 2);
     model.calibrate_mondrian(&cal, 0.05);
 
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|arg| arg == "--export") {
+        if let Some(out_path) = args.get(pos + 1) {
+            let json = model.to_json().expect("serialize role gallery");
+            std::fs::write(out_path, &json).expect("write role gallery");
+            println!("Exported {} bytes to {out_path}", json.len());
+            return;
+        }
+    }
+
     println!("| Test Repo        | Eval | Covered      | Anomalous    | Abstained    |");
     println!("| ---              | ---: | ---:         | ---:         | ---:         |");
     for (name, path) in [
