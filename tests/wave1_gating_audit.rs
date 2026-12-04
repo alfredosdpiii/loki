@@ -168,7 +168,7 @@ fn tier0_immutability_tier2_thrash_demotion_and_normalized_refusal_keys() {
         "other.py:10: loki/micro-helper-sprawl: added 3 helpers".to_string(),
     ];
     let mut recent_edits = HashMap::new();
-    recent_edits.insert("app.py".to_string(), 2usize);
+    recent_edits.insert("app.py".to_string(), 5usize);
 
     let (mut msgs, mut warns) = (Vec::new(), Vec::new());
     partition_hygiene_notes_adaptive(notes, true, &[], &recent_edits, &mut msgs, &mut warns);

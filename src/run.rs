@@ -171,7 +171,7 @@ fn has_typescript_target(targets: &[PathBuf]) -> bool {
 
 pub const SHAPE_BLOCK_ENERGY: f64 = 4.5;
 const THRASH_BACKOFF_WINDOW_SECS: u64 = 600;
-const THRASH_BACKOFF_MIN_EDITS: usize = 2;
+const THRASH_BACKOFF_MIN_EDITS: usize = 5;
 
 fn shape_anomaly_blocks(note: &str) -> bool {
     let Some((_, rest)) = note.split_once("loki/shape-anomaly: System-1 code-shape energy ") else {
@@ -239,7 +239,7 @@ fn git_dir_for(root: &Path) -> Option<PathBuf> {
 /// - Tier 0 (immutable) always blocks.
 /// - Tier 1/2 rules listed in `rules.warn` demote to warnings.
 /// - Tier 2 structural rules (`shape-anomaly >= 4.5` and sprawl rules) auto-demote to warnings
-///   when the file has `>= 2` recent edits in the last 10 minutes.
+///   when the file has `>= 5` recent edits in the last 10 minutes.
 pub fn partition_hygiene_notes_adaptive(
     notes: Vec<String>,
     block_slop: bool,
