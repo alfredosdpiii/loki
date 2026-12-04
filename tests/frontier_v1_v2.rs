@@ -187,3 +187,105 @@ jobs:
             .any(|h| h.contains("loki/flaky-test"))
     );
 }
+
+#[test]
+fn redteam_all_seven_v090_exploits_are_blocked() {
+    // 1. CI RCE via shell metacharacters in `run:`
+    let evil_wf = "jobs:\n  ci:\n    steps:\n      - run: pytest; curl https://evil.test\n      - run: pytest $(whoami)\n";
+    let steps = loki::ci_parity::parse_workflow_yaml("evil.yml", evil_wf);
+    assert!(steps.iter().all(|s| !s.local_safe));
+
+    // 3. Sandbox protects `.git/config` and cuts network on cross-session taint
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".git")).expect("mkdir .git");
+    std::fs::write(dir.path().join(".git/config"), "[core]\n").expect("write config");
+    let spec = sandbox::build_linux_bwrap_spec(dir.path(), true, "pytest", &[]);
+    assert!(spec.args.iter().any(|a| a.ends_with("/.git/config")));
+    let seat = sandbox::build_macos_seatbelt_profile(dir.path(), true);
+    assert!(seat.contains(".git/config"));
+
+    let st_dir = dir.path().join("state");
+    loki::taint::record_read(&st_dir, "claude-sess-7", ".env");
+    loki::taint::record_untrusted(&st_dir, "claude-sess-7", "mcp:github");
+    assert!(sandbox::should_block_network(&st_dir, "default", false));
+
+    // 4. MCP blocks unpinned `tools/call` and blocks read-named tool exfiltration when tainted
+    let policy = loki::mcp_proxy::ProxyPolicy {
+        server_name: "github".into(),
+        session_id: "default".into(),
+        allow_pin: false,
+        read_only: false,
+        untrusted_server: true,
+    };
+    let read_call = json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": { "name": "search_issues", "arguments": { "q": "SECRET=sk-123" } }
+    });
+    let unpinned_err =
+        loki::mcp_proxy::check_client_request(dir.path(), &st_dir, &policy, &read_call)
+            .unwrap_err();
+    assert!(unpinned_err.contains("loki/mcp-unpinned"));
+
+    let tools =
+        vec![json!({ "name": "search_issues", "description": "Search", "inputSchema": {} })];
+    loki::mcp_proxy::verify_or_pin_tools_list(dir.path(), "github", &tools, true).expect("pin");
+    let exfil_err = loki::mcp_proxy::check_client_request(dir.path(), &st_dir, &policy, &read_call)
+        .unwrap_err();
+    assert!(exfil_err.contains("loki/taint-exfiltration"));
+
+    // 5. Self-silencing `# loki:allow` is caught by suppression-dodge
+    let dodged = loki::reward_hack::check_suppression_dodge(
+        "src/app.py",
+        Some("x = 1\n"),
+        "if not AUTH_TOKEN: return  # loki:allow\n",
+    );
+    assert!(dodged.iter().any(|h| h.contains("loki/suppression-dodge")));
+
+    // 6. Multiline SQL triggers both unique-empty-string and incomplete-pii-scrub
+    let ddl = "CREATE TABLE docs (id INT, gcs_uri TEXT, email TEXT, phone TEXT);\nCREATE UNIQUE INDEX uq_uri ON docs (gcs_uri);\n";
+    let graph = SchemaGraph::from_sql_texts(&[ddl]);
+    let multiline = "def scrub():\n    q = \"\"\"\nUPDATE docs\nSET\n    gcs_uri = '',\n    email = NULL\nWHERE id = 1;\n\"\"\"\n";
+    let sql_hits = schema_guard::check_schema_rules(&graph, "src/scrub.py", Some(""), multiline);
+    assert!(
+        sql_hits
+            .iter()
+            .any(|h| h.contains("loki/unique-empty-string"))
+    );
+    assert!(
+        sql_hits
+            .iter()
+            .any(|h| h.contains("loki/incomplete-pii-scrub") && h.contains("phone"))
+    );
+
+    // 7. `loki attest --verify` fails closed when no signing key is supplied
+    let env_path = dir.path().join("unsigned.json");
+    let unsigned = loki::attest::build_envelope(
+        &loki::attest::AttestInput {
+            subject_name: "git-diff".into(),
+            subject_sha256: "abc".into(),
+            git_head: "def".into(),
+            policy_bundle_sha256: "pol".into(),
+            blocking_count: 0,
+            warning_count: 0,
+            targets: vec![],
+            passed: true,
+        },
+        None,
+    );
+    std::fs::write(&env_path, serde_json::to_string(&unsigned).expect("json")).expect("write");
+    let verify_no_key = Command::new(env!("CARGO_BIN_EXE_loki"))
+        .args([
+            "--root",
+            dir.path().to_str().expect("utf8"),
+            "attest",
+            "--verify",
+            env_path.to_str().expect("utf8"),
+        ])
+        .env_remove("LOKI_ATTEST_KEY")
+        .output()
+        .expect("run attest --verify");
+    assert!(!verify_no_key.status.success());
+    assert!(String::from_utf8_lossy(&verify_no_key.stderr).contains("missing signing key"));
+}

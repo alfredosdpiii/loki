@@ -314,6 +314,13 @@ fn cmd_attest(root: &Path, args: &[String]) -> ExitCode {
             eprintln!("loki attest: invalid JSON in `{verify_path}`");
             return ExitCode::from(2);
         };
+        let allow_unsigned = args.iter().any(|a| a == "--allow-unsigned");
+        if key_bytes.is_none() && !allow_unsigned {
+            eprintln!(
+                "loki attest: FAILED: missing signing key (`--key` or `LOKI_ATTEST_KEY`); pass `--allow-unsigned` to explicitly allow unsigned envelopes"
+            );
+            return ExitCode::from(2);
+        }
         let expected_policy = loki::attest::policy_bundle_sha256(root);
         let (_, expected_subject) = loki::attest::git_subject_digest(root);
         let check_subject = !args.iter().any(|a| a == "--ignore-subject");

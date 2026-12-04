@@ -44,7 +44,7 @@ pub fn build_linux_bwrap_spec(
         "--die-with-parent".into(),
     ];
 
-    for protected in [".loki", ".git/hooks"] {
+    for protected in [".loki", ".git/hooks", ".git/config"] {
         let p = repo_root.join(protected);
         if p.exists() {
             let ps = p.to_string_lossy().into_owned();
@@ -79,18 +79,23 @@ pub fn build_macos_seatbelt_profile(repo_root: &Path, no_net: bool) -> String {
          (allow default)\n\
          (deny file-write*)\n\
          (allow file-write* (subpath \"{root_s}\") (subpath \"/tmp\") (subpath \"/private/tmp\"))\n\
-         (deny file-write* (subpath \"{root_s}/.loki\") (subpath \"{root_s}/.git/hooks\"))\n\
+         (deny file-write* (subpath \"{root_s}/.loki\") (subpath \"{root_s}/.git/hooks\") (literal \"{root_s}/.git/config\"))\n\
          {net_rule}"
     )
 }
 
-/// Resolves whether network should be cut (explicit `--no-net` OR `CONFIDENTIAL && UNTRUSTED` taint).
+/// Resolves whether network should be cut (explicit `--no-net` OR any active `CONFIDENTIAL && UNTRUSTED` session).
 pub fn should_block_network(state_dir: &Path, session_id: &str, force_no_net: bool) -> bool {
     if force_no_net {
         return true;
     }
-    let st = taint::load_session(state_dir, session_id);
-    st.confidential && st.untrusted
+    taint::check_any_active_session_sink(
+        state_dir,
+        session_id,
+        "sandbox-net",
+        taint::PrivilegeTier::Full,
+    )
+    .is_some()
 }
 
 /// Selects the host OS sandbox backend (`bwrap` on Linux, `sandbox-exec` on macOS).

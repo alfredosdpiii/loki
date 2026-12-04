@@ -38,8 +38,12 @@ pub struct WorkflowStep {
     pub local_safe: bool,
 }
 
+const SHELL_META_TOKENS: [&str; 9] = [";", "&&", "||", "|", "$(", "`", ">", "<", "&"];
+
 fn classify_workflow_cmd(workflow_name: &str, cmd: &str, has_services: bool) -> WorkflowStep {
-    let is_remote = has_services || REMOTE_ONLY_CI_MARKERS.iter().any(|m| cmd.contains(m));
+    let has_shell_meta = SHELL_META_TOKENS.iter().any(|m| cmd.contains(m));
+    let is_remote =
+        has_services || has_shell_meta || REMOTE_ONLY_CI_MARKERS.iter().any(|m| cmd.contains(m));
     let is_safe = !is_remote
         && LOCAL_SAFE_CI_PREFIXES
             .iter()
@@ -128,7 +132,10 @@ pub fn run_ci_parity_steps(
             ));
             continue;
         }
-        let argv = vec!["sh".to_string(), "-c".to_string(), step.command.clone()];
+        let argv: Vec<String> = step.command.split_whitespace().map(String::from).collect();
+        if argv.is_empty() {
+            continue;
+        }
         let Ok(timeout) = deadline.capped(45.0).timeout() else {
             not_checked.push(format!("NOT CHECKED CI step `{}`: deadline", step.command));
             continue;

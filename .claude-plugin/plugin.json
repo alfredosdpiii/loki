@@ -1,6 +1,6 @@
 {
   "name": "loki",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Deterministic write-time code quality, anti-slop, security, and pre-PR guardrails for AI coding agents (zero LLM calls).",
   "repository": "https://github.com/alfredosdpiii/loki",
   "license": "MIT",

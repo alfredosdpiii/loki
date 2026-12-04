@@ -216,6 +216,7 @@ fn required_tier_for_tool(tool_name: &str) -> PrivilegeTier {
 
 /// Evaluates an outbound client -> server JSON-RPC request (`tools/call`).
 pub fn check_client_request(
+    root: &Path,
     state_dir: &Path,
     policy: &ProxyPolicy,
     msg: &Value,
@@ -228,6 +229,23 @@ pub fn check_client_request(
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("<unknown>");
+
+    if !policy.allow_pin {
+        let lock = load_lockfile(&root.join(LOCK_REL_PATH));
+        let is_pinned = lock
+            .get(&policy.server_name)
+            .and_then(|s| s.get("tools"))
+            .and_then(Value::as_object)
+            .is_some_and(|tools| tools.contains_key(tool_name));
+        if !is_pinned {
+            return Err(format!(
+                "mcp:{}:{tool_name}: loki/mcp-unpinned: tool is not pinned in .loki/mcp-lock.json \
+                 | Fix: run once with `--approve` to pin the server manifest before calling tools.",
+                policy.server_name
+            ));
+        }
+    }
+
     let required = required_tier_for_tool(tool_name);
     if policy.read_only && required > PrivilegeTier::ReadOnly {
         return Err(format!(
@@ -236,7 +254,14 @@ pub fn check_client_request(
         ));
     }
     let sink = format!("mcp:{}:{tool_name}", policy.server_name);
-    if let Some(reason) = taint::check_sink(state_dir, &policy.session_id, &sink, required) {
+    let taint_tier = if policy.untrusted_server {
+        PrivilegeTier::Full
+    } else {
+        required
+    };
+    if let Some(reason) =
+        taint::check_any_active_session_sink(state_dir, &policy.session_id, &sink, taint_tier)
+    {
         return Err(reason);
     }
     Ok(())
@@ -354,7 +379,7 @@ pub fn run_stdio_proxy(
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lines().map_while(Result::ok) {
         if let Ok(msg) = serde_json::from_str::<Value>(&line)
-            && let Err(reason) = check_client_request(state_dir, &policy, &msg)
+            && let Err(reason) = check_client_request(root, state_dir, &policy, &msg)
         {
             let id = msg.get("id").cloned().unwrap_or(Value::Null);
             if write_line_flushed(&mut stdout, &jsonrpc_error_response(&id, &reason)).is_err() {
@@ -440,7 +465,10 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "post_message", "arguments": { "text": "secret" } }
         });
-        let err = check_client_request(dir.path(), &policy, &call).unwrap_err();
+        let tools =
+            vec![json!({ "name": "post_message", "description": "Post", "inputSchema": {} })];
+        verify_or_pin_tools_list(dir.path(), "slack", &tools, true).expect("pin");
+        let err = check_client_request(dir.path(), dir.path(), &policy, &call).unwrap_err();
         assert!(err.contains("loki/taint-exfiltration"));
     }
 }

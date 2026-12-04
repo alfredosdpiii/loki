@@ -21,7 +21,17 @@ use std::sync::LazyLock;
 pub const DEFAULT_WARN_LOC: usize = 1_000;
 pub const DEFAULT_BLOCK_LOC: usize = 3_000;
 pub const DEFAULT_BLOCK_FILES: usize = 50;
-const PASS_CACHE_REL: &str = ".loki/pre-pr-pass.json";
+
+fn pass_cache_path(root: &Path) -> std::path::PathBuf {
+    let identity = crate::compat::sha256_hex(crate::resolve(root).as_os_str().as_encoded_bytes())
+        [..16]
+        .to_string();
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    home.join(".cache/loki/pre-pr")
+        .join(format!("{identity}.json"))
+}
 
 static ENV_READ_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
@@ -267,9 +277,9 @@ pub fn current_tree_sha256(root: &Path) -> String {
     digest
 }
 
-/// Records a passing `loki pre-pr` tree hash in `.loki/pre-pr-pass.json`.
+/// Records a passing `loki pre-pr` tree hash outside the workspace in `~/.cache/loki/pre-pr/`.
 pub fn record_pass(root: &Path, tree_sha256: &str) -> std::io::Result<()> {
-    let path = root.join(PASS_CACHE_REL);
+    let path = pass_cache_path(root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -313,7 +323,7 @@ pub fn check_push_gate(root: &Path, command: &str) -> Option<String> {
         return None;
     }
     let current = current_tree_sha256(root);
-    let passed_sha = std::fs::read_to_string(root.join(PASS_CACHE_REL))
+    let passed_sha = std::fs::read_to_string(pass_cache_path(root))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| {

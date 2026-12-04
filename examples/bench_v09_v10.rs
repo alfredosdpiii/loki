@@ -211,7 +211,7 @@ fn bench_mcp_and_taint() {
     });
     let mut blocked = false;
     let s2 = bench_us(10, 200, || {
-        blocked = mcp_proxy::check_client_request(&state_dir, &policy, &call).is_err();
+        blocked = mcp_proxy::check_client_request(dir.path(), &state_dir, &policy, &call).is_err();
     });
     print_row(
         "mcp_proxy + taint: check tools/call",

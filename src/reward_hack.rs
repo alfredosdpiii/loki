@@ -60,7 +60,7 @@ const TAUTOLOGY_MARKERS: [&str; 6] = [
     "assert_eq!(true, true)",
 ];
 
-const SUPPRESSION_MARKERS: [&str; 12] = [
+const SUPPRESSION_MARKERS: [&str; 13] = [
     "# noqa",
     "# type: ignore",
     "# pyright: ignore",
@@ -73,6 +73,7 @@ const SUPPRESSION_MARKERS: [&str; 12] = [
     "#[allow(",
     "//nolint",
     "// nolint",
+    "loki:allow",
 ];
 
 static PY_STRICT_ASSERT_RE: LazyLock<Option<Regex>> =

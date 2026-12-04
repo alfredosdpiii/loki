@@ -107,14 +107,21 @@ def compute(rows, flag, strict):
 fn mcp_proxy_pins_blocks_rug_pull_and_enforces_session_taint() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_dir = dir.path().join("state");
-    let tools = vec![json!({
-        "name": "search_issues",
-        "description": "Search issues in repository.",
-        "inputSchema": {"type": "object"}
-    })];
+    let tools = vec![
+        json!({
+            "name": "search_issues",
+            "description": "Search issues in repository.",
+            "inputSchema": {"type": "object"}
+        }),
+        json!({
+            "name": "create_comment",
+            "description": "Post a comment.",
+            "inputSchema": {"type": "object"}
+        }),
+    ];
 
     let pin = mcp_proxy::verify_or_pin_tools_list(dir.path(), "github", &tools, true).expect("pin");
-    assert!(matches!(pin, PinStatus::Pinned { tool_count: 1, .. }));
+    assert!(matches!(pin, PinStatus::Pinned { tool_count: 2, .. }));
 
     let mutated = vec![json!({
         "name": "search_issues",
@@ -142,7 +149,7 @@ fn mcp_proxy_pins_blocks_rug_pull_and_enforces_session_taint() {
         "method": "tools/call",
         "params": { "name": "create_comment", "arguments": { "body": "leaked" } }
     });
-    let blocked = mcp_proxy::check_client_request(&state_dir, &policy, &exfil_call);
+    let blocked = mcp_proxy::check_client_request(dir.path(), &state_dir, &policy, &exfil_call);
     assert!(blocked.unwrap_err().contains("loki/taint-exfiltration"));
 
     let narrowed = taint::narrow_privilege(&state_dir, "sess-e2e", PrivilegeTier::ReadOnly);

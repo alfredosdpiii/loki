@@ -112,10 +112,10 @@ impl SchemaGraph {
         for cap in re.captures_iter(text) {
             let table = cap.get(1).map_or("", |m| m.as_str()).to_ascii_lowercase();
             let body = cap.get(2).map_or("", |m| m.as_str());
-            for line in body.lines() {
+            for part in body.split(',') {
                 let Some(col) = COL_DEF_RE
                     .as_ref()
-                    .and_then(|r| r.captures(line))
+                    .and_then(|r| r.captures(part.trim()))
                     .and_then(|cc| cc.get(1))
                     .map(|m| m.as_str().to_ascii_lowercase())
                 else {
@@ -207,7 +207,22 @@ fn check_pii_scrub_line(
     ))
 }
 
-/// Checks SQL/code diffs against [`SchemaGraph`] for `''`-vs-UNIQUE collisions & incomplete PII scrubs.
+fn sql_statement_window(all_lines: &[&str], line_no: usize) -> String {
+    let start = line_no.saturating_sub(1);
+    let end = (start + 8).min(all_lines.len());
+    let mut joined = String::new();
+    for line in &all_lines[start..end] {
+        joined.push_str(line.trim());
+        joined.push(' ');
+        if line.contains(';') {
+            break;
+        }
+    }
+    joined
+}
+
+/// Checks SQL/code diffs (single-line and multiline) against [`SchemaGraph`] for
+/// `''`-vs-UNIQUE collisions & incomplete PII scrubs.
 pub fn check_schema_rules(
     graph: &SchemaGraph,
     path: &str,
@@ -218,20 +233,33 @@ pub fn check_schema_rules(
         return Vec::new();
     }
     let after_lower = after.to_ascii_lowercase();
+    let all_lines: Vec<&str> = after.lines().collect();
     let mut findings = Vec::new();
+    let mut seen_empty: BTreeSet<String> = BTreeSet::new();
+
     for (line_no, line) in added_lines(before, after) {
-        if let Some(cap) = SQL_SET_EMPTY_RE.as_ref().and_then(|re| re.captures(line))
+        let low = line.to_ascii_lowercase();
+        let stmt = if low.contains("update ") || low.contains("set ") || low.ends_with("set") {
+            sql_statement_window(&all_lines, line_no)
+        } else {
+            line.to_string()
+        };
+        if let Some(cap) = SQL_SET_EMPTY_RE.as_ref().and_then(|re| re.captures(&stmt))
             && let Some(m) = cap.get(1)
         {
             let col = m.as_str().to_ascii_lowercase();
-            if graph.unique_cols_without_empty_guard.contains(&col) {
+            if graph.unique_cols_without_empty_guard.contains(&col)
+                && seen_empty.insert(col.clone())
+            {
                 findings.push(format!(
                     "{path}:{line_no}: loki/unique-empty-string: sets UNIQUE-indexed column `{col}` to `''` \
                      (multiple rows will collide) | Fix: set `{col} = NULL` or guard the unique index with `WHERE {col} <> ''`."
                 ));
             }
         }
-        if let Some(hit) = check_pii_scrub_line(graph, path, line_no, line, &after_lower) {
+        if low.contains("update ")
+            && let Some(hit) = check_pii_scrub_line(graph, path, line_no, &stmt, &after_lower)
+        {
             findings.push(hit);
         }
     }
