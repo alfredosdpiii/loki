@@ -183,7 +183,7 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 12] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 13] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -196,6 +196,7 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 12] = [
     ": loki/duplicate-symbol:",
     ": loki/arch-boundary:",
     ": loki/banned-package:",
+    ": loki/package-cycle:",
 ];
 
 fn is_tier0_note(note: &str) -> bool {
@@ -223,7 +224,7 @@ fn is_tier2_thrash_demoted(note: &str, recent_edits: &HashMap<String, usize>) ->
             .is_some_and(|&count| count >= THRASH_BACKOFF_MIN_EDITS)
 }
 
-fn git_dir_for(root: &Path) -> Option<PathBuf> {
+pub(crate) fn git_dir_for(root: &Path) -> Option<PathBuf> {
     let raw = crate::git::git_output(
         root,
         &["rev-parse", "--absolute-git-dir"],
@@ -297,15 +298,13 @@ fn collect_written_hygiene(
     let mut notes = crate::hygiene::written(root, &relatives, level);
     for rel in &relatives {
         if let Ok(after) = std::fs::read_to_string(root.join(rel)) {
-            let note = match crate::git::head_text(root, rel, crate::proc::Deadline::hook()) {
-                Ok(before) if !before.is_empty() => {
-                    crate::graph_jepa::check_graph_anomaly_diff(root, rel, &before, &after)
-                }
-                _ => crate::graph_jepa::check_graph_anomaly(root, rel, &after),
-            };
-            if let Some(n) = note {
-                notes.push(n);
-            }
+            let before = crate::git::head_text(root, rel, crate::proc::Deadline::hook()).ok();
+            notes.extend(crate::graph_jepa::check_graph_and_package(
+                root,
+                rel,
+                before.as_deref(),
+                &after,
+            ));
         }
     }
     partition_hygiene_notes_adaptive(
@@ -503,6 +502,15 @@ pub fn hook_violations(
         messages = kept;
     }
     if let Some(gd) = git_dir_for(root) {
+        for rel in paths {
+            let (score, flagged_lines) =
+                crate::monotone::score_from_findings(rel, &messages, warnings);
+            if let Some(reg) =
+                crate::monotone::record_and_check_monotone(&gd, rel, score, &flagged_lines)
+            {
+                warnings.push(reg);
+            }
+        }
         crate::telemetry::record_notes_with_stage(&gd, &messages, "hook", "blocked");
         let adv: Vec<String> = warnings
             .iter()

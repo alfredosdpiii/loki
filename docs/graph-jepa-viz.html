@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>How Loki Spots Bad Code Structure (Plain English)</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --panel-2: #171d2b;
+    --border: #252e42;
+    --text: #e6ecf8;
+    --muted: #9aa6be;
+    --cyan: #38bdf8;
+    --violet: #a78bfa;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at 20% 0%, #151c2e 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 24px;
+    line-height: 1.5;
+  }
+  .shell { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+    padding-bottom: 14px; border-bottom: 1px solid var(--border);
+  }
+  .title-block h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+  .title-block p { font-size: 14px; color: var(--muted); margin-top: 4px; max-width: 680px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    padding: 9px 14px; border-radius: 8px; font-size: 13px; font-weight: 500;
+    cursor: pointer; transition: transform .12s ease, border-color .15s ease, background .15s ease;
+  }
+  button:hover { border-color: var(--cyan); background: #1c2436; }
+  button:active { transform: scale(0.97); }
+  button.active {
+    background: rgba(56,189,248,0.16); border-color: var(--cyan); color: #fff;
+    box-shadow: 0 0 0 1px rgba(56,189,248,0.25);
+  }
+  button.ablation-on { background: rgba(52,211,153,0.15); border-color: var(--emerald); color: var(--emerald); }
+  button.ablation-off { background: rgba(251,191,36,0.15); border-color: var(--amber); color: var(--amber); }
+
+  .tldr-banner {
+    background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.25);
+    border-radius: 10px; padding: 12px 16px; font-size: 14px; color: #dbeafe;
+  }
+  .tldr-banner strong { color: #fff; }
+
+  .stage-bar {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+  }
+  .stage-pill {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; display: flex; align-items: center; gap: 10px;
+    transition: border-color .25s ease, background .25s ease, transform .25s ease;
+  }
+  .stage-pill.active {
+    border-color: var(--cyan); background: rgba(56,189,248,0.09); transform: translateY(-1px);
+  }
+  .stage-num {
+    width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+    font-size: 12px; font-weight: 700; background: var(--panel-2); border: 1px solid var(--border);
+    color: var(--muted); flex-shrink: 0;
+  }
+  .stage-pill.active .stage-num { background: var(--cyan); color: #06101b; border-color: var(--cyan); }
+  .stage-pill .s-title { font-size: 13px; font-weight: 600; }
+  .stage-pill .s-sub { font-size: 11.5px; color: var(--muted); }
+
+  .canvas-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; position: relative; overflow: hidden;
+  }
+  svg#pipeline { width: 100%; height: auto; display: block; }
+
+  .bottom-grid {
+    display: grid; grid-template-columns: 1.2fr 1fr 1.15fr; gap: 14px;
+  }
+  @media (max-width: 960px) {
+    .bottom-grid { grid-template-columns: 1fr; }
+    .stage-bar { grid-template-columns: repeat(2, 1fr); }
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+  }
+  .card h3 {
+    font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+    margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;
+  }
+  .metric-row {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 7px 0; border-bottom: 1px dashed rgba(255,255,255,0.07); font-size: 13px;
+  }
+  .metric-row:last-child { border-bottom: none; }
+  .mono { font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace; font-size: 12px; }
+  .verdict-box {
+    border-radius: 10px; padding: 14px; font-size: 13.5px;
+    border: 1px solid var(--border); transition: all .25s ease;
+  }
+  .verdict-pass { background: rgba(52,211,153,0.1); border-color: rgba(52,211,153,0.45); color: #d1fae5; }
+  .verdict-block { background: rgba(251,113,133,0.12); border-color: rgba(251,113,133,0.5); color: #ffe4e6; }
+  .verdict-title { font-weight: 700; font-size: 15px; margin-bottom: 6px; }
+
+  .feat-bars { display: flex; flex-direction: column; gap: 9px; }
+  .bar-item { display: grid; grid-template-columns: 165px 1fr 48px; align-items: center; gap: 8px; font-size: 12.5px; }
+  .bar-track { height: 8px; background: #1b2232; border-radius: 99px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; transition: width .55s cubic-bezier(.22,1,.36,1); }
+
+  .flow-edge { stroke-dasharray: 6 6; animation: dashFlow 1.2s linear infinite; }
+  @keyframes dashFlow { to { stroke-dashoffset: -24; } }
+  .pulse-ring { transform-origin: center; transform-box: fill-box; animation: pulseRing 1.8s ease-out infinite; }
+  @keyframes pulseRing {
+    0% { transform: scale(1); opacity: 0.75; }
+    100% { transform: scale(1.75); opacity: 0; }
+  }
+  .packet { filter: drop-shadow(0 0 6px currentColor); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="title-block">
+      <h1>How Loki Catches Bad Code Structure</h1>
+      <p>Pick an example below, or toggle the smart context check on/off to see how Loki avoids false alarms.</p>
+    </div>
+    <div class="controls">
+      <button id="sc-clean" class="active" onclick="selectScenario('clean')">1. Normal Hub File</button>
+      <button id="sc-sprawl" onclick="selectScenario('sprawl')">2. AI Wrapper Sprawl</button>
+      <button id="sc-cycle" onclick="selectScenario('cycle')">3. Circular Folder Import</button>
+      <button id="btn-ablation" class="ablation-on" onclick="toggleModel()">Smart Check: ON</button>
+      <button id="btn-play" onclick="togglePlay()">Pause</button>
+    </div>
+  </header>
+
+  <div class="tldr-banner">
+    <strong>The 1-sentence idea:</strong> Loki looks at the files <em>around</em> the one you edited, <strong>guesses what a normal human-written file in that spot should look like</strong>, and compares that guess to what was actually written. Close match = stay quiet. Big mismatch = flag it.
+  </div>
+
+  <div class="stage-bar">
+    <div class="stage-pill active" id="st-0">
+      <div class="stage-num">1</div>
+      <div><div class="s-title">Fast Map Update</div><div class="s-sub">Only updates 1 edited file (~1 ms)</div></div>
+    </div>
+    <div class="stage-pill" id="st-1">
+      <div class="stage-num">2</div>
+      <div><div class="s-title">Read the Neighbors</div><div class="s-sub">Imports, callers &amp; same folder</div></div>
+    </div>
+    <div class="stage-pill" id="st-2">
+      <div class="stage-num">3</div>
+      <div><div class="s-title">Guess vs. Reality</div><div class="s-sub">Expected shape vs. actual file</div></div>
+    </div>
+    <div class="stage-pill" id="st-3">
+      <div class="stage-num">4</div>
+      <div><div class="s-title">Pass or Flag</div><div class="s-sub">Blocks sprawl &amp; import loops</div></div>
+    </div>
+  </div>
+
+  <div class="canvas-card">
+    <svg id="pipeline" viewBox="0 0 1200 420" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+        </marker>
+        <marker id="arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+        </marker>
+        <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+        </marker>
+      </defs>
+
+      <!-- Section boxes -->
+      <rect x="14" y="16" width="276" height="388" rx="12" fill="#0e131d" stroke="#222b3d"/>
+      <text x="28" y="40" fill="#9aa6be" font-size="11.5" font-weight="700">1. YOUR CODEBASE MAP</text>
+      <text id="svg-file-label" x="28" y="58" fill="#38bdf8" font-size="12" font-family="monospace">httpx/_client.py</text>
+
+      <rect x="308" y="16" width="540" height="388" rx="12" fill="#0e131d" stroke="#222b3d"/>
+      <text x="324" y="40" fill="#9aa6be" font-size="11.5" font-weight="700">2 &amp; 3. COMPARE NEIGHBORS VS. EDITED FILE</text>
+
+      <rect x="866" y="16" width="320" height="388" rx="12" fill="#0e131d" stroke="#222b3d"/>
+      <text x="882" y="40" fill="#9aa6be" font-size="11.5" font-weight="700">4. HOW SURPRISED IS LOKI?</text>
+
+      <!-- LEFT: Repo Graph -->
+      <g stroke="#334155" stroke-width="1.8" fill="none">
+        <line x1="72" y1="120" x2="146" y2="204" marker-end="url(#arrow-cyan)"/>
+        <line x1="72" y1="210" x2="146" y2="210" marker-end="url(#arrow-cyan)"/>
+        <line x1="176" y1="196" x2="236" y2="128" marker-end="url(#arrow-violet)"/>
+        <line x1="178" y1="210" x2="236" y2="210" marker-end="url(#arrow-violet)"/>
+        <line x1="176" y1="224" x2="236" y2="292" marker-end="url(#arrow-violet)"/>
+        <path id="edge-cycle" d="M 244 106 Q 160 62 154 182" stroke="#fb7185" stroke-width="2.6" stroke-dasharray="5 4" marker-end="url(#arrow-rose)" opacity="0"/>
+      </g>
+
+      <g font-size="10.5" text-anchor="middle">
+        <circle cx="54" cy="116" r="18" fill="#172033" stroke="#38bdf8" stroke-width="1.5"/>
+        <text x="54" y="120" fill="#bae6fd">caller</text>
+        <circle cx="54" cy="210" r="18" fill="#172033" stroke="#38bdf8" stroke-width="1.5"/>
+        <text x="54" y="214" fill="#bae6fd">caller</text>
+        <text x="54" y="248" fill="#8b97b0" font-size="10.5">Who calls it</text>
+
+        <circle cx="158" cy="210" r="26" fill="none" stroke="#34d399" stroke-width="2" class="pulse-ring"/>
+        <circle cx="158" cy="210" r="26" fill="#132a27" stroke="#34d399" stroke-width="2.5"/>
+        <text x="158" y="208" fill="#ecfdf5" font-weight="700" font-size="11">EDITED</text>
+        <text x="158" y="221" fill="#ecfdf5" font-weight="700" font-size="11">FILE</text>
+
+        <circle cx="250" cy="116" r="18" fill="#1f1933" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="250" y="120" fill="#ddd6fe">dep 1</text>
+        <circle cx="250" cy="210" r="18" fill="#1f1933" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="250" y="214" fill="#ddd6fe">dep 2</text>
+        <circle cx="250" cy="304" r="18" fill="#1f1933" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="250" y="308" fill="#ddd6fe">dep 3</text>
+        <text x="250" y="338" fill="#8b97b0" font-size="10.5">What it imports</text>
+
+        <rect x="30" y="332" width="176" height="54" rx="8" fill="#141a28" stroke="#28334a"/>
+        <text x="118" y="352" fill="#cbd5e1" font-size="11">Only this 1 file is re-read</text>
+        <text id="svg-patch-stat" x="118" y="372" fill="#34d399" font-size="11.5" font-weight="600">Updated in ~1.4 ms</text>
+      </g>
+
+      <!-- CENTER: Two plain-English paths -->
+      <path d="M 270 140 C 300 140, 305 120, 336 120" stroke="#38bdf8" stroke-width="2" fill="none" class="flow-edge" marker-end="url(#arrow-cyan)"/>
+      <path d="M 484 120 L 548 120" stroke="#38bdf8" stroke-width="2" fill="none" class="flow-edge" marker-end="url(#arrow-cyan)"/>
+      <path d="M 818 120 C 865 120, 880 150, 932 162" stroke="#38bdf8" stroke-width="2" fill="none" class="flow-edge" marker-end="url(#arrow-cyan)"/>
+
+      <path d="M 184 226 C 245 276, 290 296, 336 296" stroke="#a78bfa" stroke-width="2" fill="none" class="flow-edge" marker-end="url(#arrow-violet)"/>
+      <path d="M 484 296 L 548 296" stroke="#a78bfa" stroke-width="2" fill="none" class="flow-edge" marker-end="url(#arrow-violet)"/>
+      <path d="M 818 296 C 865 296, 880 250, 932 230" stroke="#a78bfa" stroke-width="2" fill="none" class="flow-edge" marker-end="url(#arrow-violet)"/>
+
+      <!-- Top Stream: Neighbors -> Expected -->
+      <rect x="336" y="74" width="148" height="92" rx="10" fill="#131c2e" stroke="#38bdf8" stroke-width="1.6"/>
+      <text x="410" y="99" text-anchor="middle" fill="#38bdf8" font-size="12.5" font-weight="700">Neighbor Context</text>
+      <text x="410" y="119" text-anchor="middle" fill="#cbd5e1" font-size="11">• What it imports</text>
+      <text x="410" y="136" text-anchor="middle" fill="#cbd5e1" font-size="11">• Who calls it</text>
+      <text x="410" y="153" text-anchor="middle" fill="#cbd5e1" font-size="11">• Files in same folder</text>
+
+      <rect x="548" y="74" width="270" height="92" rx="10" fill="#131c2e" stroke="#38bdf8" stroke-width="1.6"/>
+      <text x="683" y="99" text-anchor="middle" fill="#fff" font-size="12.5" font-weight="700">Small Pattern Model (Guess)</text>
+      <text x="683" y="121" text-anchor="middle" fill="#cbd5e1" font-size="11.5">"Given these neighbors, what does a</text>
+      <text x="683" y="138" text-anchor="middle" fill="#cbd5e1" font-size="11.5">normal human file here look like?"</text>
+      <text x="683" y="156" text-anchor="middle" fill="#38bdf8" font-size="11" font-weight="700">→ Expected Fingerprint</text>
+
+      <!-- Bottom Stream: Edited File -> Actual -->
+      <rect x="336" y="250" width="148" height="92" rx="10" fill="#1c162d" stroke="#a78bfa" stroke-width="1.6"/>
+      <text x="410" y="275" text-anchor="middle" fill="#a78bfa" font-size="12.5" font-weight="700">Edited File Stats</text>
+      <text x="410" y="295" text-anchor="middle" fill="#cbd5e1" font-size="11">• Function sizes</text>
+      <text x="410" y="312" text-anchor="middle" fill="#cbd5e1" font-size="11">• Tiny wrapper ratio</text>
+      <text x="410" y="329" text-anchor="middle" fill="#cbd5e1" font-size="11">• Import / export count</text>
+
+      <rect x="548" y="250" width="270" height="92" rx="10" fill="#1c162d" stroke="#a78bfa" stroke-width="1.6"/>
+      <text x="683" y="275" text-anchor="middle" fill="#fff" font-size="12.5" font-weight="700">Actual File Fingerprint</text>
+      <text x="683" y="297" text-anchor="middle" fill="#cbd5e1" font-size="11.5">Turns the edited file's shape &amp; imports</text>
+      <text x="683" y="314" text-anchor="middle" fill="#cbd5e1" font-size="11.5">into the exact same coordinate space</text>
+      <text x="683" y="332" text-anchor="middle" fill="#a78bfa" font-size="11" font-weight="700">→ Actual Fingerprint</text>
+
+      <!-- Center note -->
+      <rect x="434" y="191" width="290" height="34" rx="8" fill="#141a27" stroke="#263147"/>
+      <text x="579" y="212" text-anchor="middle" fill="#9aa6be" font-size="11.5">Trained on 323 clean open-source files (no AI slop labels)</text>
+
+      <!-- RIGHT: Distance comparison -->
+      <rect x="886" y="64" width="280" height="198" rx="10" fill="#111724" stroke="#263147"/>
+      <circle cx="980" cy="164" r="56" fill="rgba(52,211,153,0.08)" stroke="rgba(52,211,153,0.3)" stroke-dasharray="4 4"/>
+      <text x="980" y="99" text-anchor="middle" fill="#34d399" font-size="11">"Normal human code" zone</text>
+
+      <line id="latent-dist-line" x1="972" y1="158" x2="990" y2="170" stroke="#34d399" stroke-width="2.4" stroke-dasharray="4 3"/>
+      <text id="latent-dist-label" x="1032" y="144" fill="#34d399" font-size="11.5" font-weight="700">Close match!</text>
+
+      <circle id="dot-zp" cx="972" cy="158" r="8" fill="#38bdf8" stroke="#fff" stroke-width="1.5"/>
+      <text id="lbl-zp" x="952" y="146" fill="#38bdf8" font-size="11" font-weight="700">Expected</text>
+
+      <circle id="dot-ze" cx="990" cy="170" r="8" fill="#a78bfa" stroke="#fff" stroke-width="1.5"/>
+      <text id="lbl-ze" x="1004" y="186" fill="#a78bfa" font-size="11" font-weight="700">Actual</text>
+
+      <!-- Decision box -->
+      <rect x="886" y="276" width="280" height="112" rx="10" fill="#141b2a" stroke="#2b3750"/>
+      <text x="900" y="299" fill="#9aa6be" font-size="11" font-weight="700">LOKI DECISION</text>
+      <text id="svg-gate-1" x="900" y="322" fill="#cbd5e1" font-size="12">Rule check: 12 imports</text>
+      <text id="svg-gate-2" x="900" y="342" fill="#cbd5e1" font-size="12">Smart check: matches neighbors</text>
+      <text id="svg-verdict" x="900" y="372" fill="#34d399" font-size="13.5" font-weight="700">✓ PASS (No false alarm)</text>
+
+      <!-- Traveling packets -->
+      <circle id="pkt-ctx" r="5.5" fill="#38bdf8" class="packet" cx="336" cy="120"/>
+      <circle id="pkt-tgt" r="5.5" fill="#a78bfa" class="packet" cx="336" cy="296"/>
+    </svg>
+  </div>
+
+  <div class="bottom-grid">
+    <div class="card">
+      <h3><span>What Loki Measured</span><span class="mono" id="feat-file">httpx/_client.py</span></h3>
+      <div class="feat-bars" id="feat-bars"></div>
+    </div>
+
+    <div class="card">
+      <h3><span>Plain-English Breakdown</span><span class="mono" id="mode-tag">Smart Check ON</span></h3>
+      <div class="metric-row"><span>Simple rule triggered?</span><span class="mono" id="m-smell">—</span></div>
+      <div class="metric-row"><span>Neighbor match?</span><span class="mono" id="m-ctx">—</span></div>
+      <div class="metric-row"><span>Circular folder loop?</span><span class="mono" id="m-cycle">—</span></div>
+      <div class="metric-row"><span>Time to check</span><span class="mono" id="m-lat">—</span></div>
+    </div>
+
+    <div class="card">
+      <h3><span>Why Loki Made This Call</span><span class="mono" id="v-rule">PASS</span></h3>
+      <div id="verdict-card" class="verdict-box verdict-pass">
+        <div class="verdict-title" id="v-title">PASS — Normal Hub File</div>
+        <div id="v-desc"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const SCENARIOS = {
+  clean: {
+    file: "httpx/_client.py",
+    patchStat: "Updated in 1.4 ms",
+    simpleRule: "Yes (12 imports)",
+    neighborMatch: "Yes — expected for a client hub",
+    cycle: "No",
+    hasCycle: false,
+    isMismatch: false,
+    alwaysFlag: false,
+    lat: "1.4 ms (276x faster than full scan)",
+    zp: [972, 158],
+    ze: [988, 168],
+    distTextOn: "Close match (0.0σ)",
+    features: [
+      { name: "Files imported (12)", pct: 90, color: "#fbbf24" },
+      { name: "Tiny pass-throughs (0%)", pct: 4, color: "#34d399" },
+      { name: "Tiny functions (12%)", pct: 12, color: "#34d399" },
+      { name: "Files calling this (3)", pct: 38, color: "#38bdf8" },
+    ],
+    gate1: "Simple rule: too many imports (12)",
+    gate2On: "Smart check: matches neighbors",
+    gate2Off: "Smart check: OFF",
+    explainOn: "A dumb import-count rule would complain because this file imports 12 modules. Loki's smart check looks at its neighbors and sees this is a normal top-level client hub — so it stays quiet. (In our tests across 8 OSS repos, this cut false alarms by 67%.)",
+    explainOff: "With the Smart Check turned OFF, Loki falls back to a simple import-count rule and fires a false alarm on a completely normal client file."
+  },
+  sprawl: {
+    file: "src/wrapper_sprawl.ts",
+    patchStat: "Updated in 1.1 ms",
+    simpleRule: "Yes (wrapper sprawl)",
+    neighborMatch: "No — big mismatch (3.8σ away)",
+    cycle: "No",
+    hasCycle: false,
+    isMismatch: true,
+    alwaysFlag: true,
+    lat: "1.1 ms",
+    zp: [964, 162],
+    ze: [1120, 104],
+    distTextOn: "Big mismatch (3.8σ!)",
+    features: [
+      { name: "Pass-through wrappers", pct: 83, color: "#fb7185" },
+      { name: "Tiny 2-line functions", pct: 100, color: "#fb7185" },
+      { name: "Single-use helpers", pct: 100, color: "#fb7185" },
+      { name: "Files calling this (1)", pct: 14, color: "#38bdf8" },
+    ],
+    gate1: "Simple rule: 6 tiny wrappers",
+    gate2On: "Smart check: far from normal (3.8σ)",
+    gate2Off: "Smart check: OFF (caught by rule)",
+    explainOn: "An AI agent tried to dodge file-size rules by splitting logic into 6 tiny 2-line wrapper functions that just forward calls to another file. Both the structural rule and the neighbor check agree this doesn't belong here → Blocked.",
+    explainOff: "Even with the Smart Check OFF, the simple structural rule catches 6 tiny pass-through wrappers and blocks the edit."
+  },
+  cycle: {
+    file: "pkg_a/a.ts → pkg_b/b.ts",
+    patchStat: "Updated in 0.9 ms",
+    simpleRule: "No (file shape is fine)",
+    neighborMatch: "Yes (shape looks normal)",
+    cycle: "YES: pkg_a ↔ pkg_b",
+    hasCycle: true,
+    isMismatch: false,
+    alwaysFlag: true,
+    lat: "0.9 ms",
+    zp: [978, 166],
+    ze: [994, 156],
+    distTextOn: "Shape ok (0.4σ)",
+    features: [
+      { name: "New cross-folder import", pct: 90, color: "#fb7185" },
+      { name: "Creates folder loop", pct: 100, color: "#fb7185" },
+      { name: "Pass-through wrappers", pct: 5, color: "#34d399" },
+      { name: "Tiny functions (20%)", pct: 20, color: "#34d399" },
+    ],
+    gate1: "File shape: looks normal",
+    gate2On: "Folder graph: pkg_a ↔ pkg_b loop!",
+    gate2Off: "Folder graph: pkg_a ↔ pkg_b loop!",
+    explainOn: "The edited file looks clean on its own, so the shape check stays quiet. But Loki also checks the folder-level import graph and catches that pkg_a and pkg_b now import each other in a circle → Flagged as a package cycle.",
+    explainOff: "Folder-cycle detection uses the import graph directly (not the neural model), so it still catches pkg_a ↔ pkg_b immediately."
+  }
+};
+
+let currentKey = "clean";
+let modelEnabled = true;
+let playing = true;
+let phase = 0;
+
+function selectScenario(key) {
+  currentKey = key;
+  document.querySelectorAll(".controls button[id^='sc-']").forEach(b => b.classList.remove("active"));
+  document.getElementById("sc-" + key).classList.add("active");
+  render();
+}
+
+function toggleModel() {
+  modelEnabled = !modelEnabled;
+  const btn = document.getElementById("btn-ablation");
+  btn.textContent = modelEnabled ? "Smart Check: ON" : "Smart Check: OFF (Simple Rules)";
+  btn.className = modelEnabled ? "ablation-on" : "ablation-off";
+  render();
+}
+
+function togglePlay() {
+  playing = !playing;
+  document.getElementById("btn-play").textContent = playing ? "Pause" : "Play";
+}
+
+function render() {
+  const s = SCENARIOS[currentKey];
+  document.getElementById("svg-file-label").textContent = s.file;
+  document.getElementById("feat-file").textContent = s.file;
+  document.getElementById("svg-patch-stat").textContent = s.patchStat;
+  document.getElementById("edge-cycle").setAttribute("opacity", s.hasCycle ? "1" : "0");
+
+  const dotZp = document.getElementById("dot-zp");
+  const dotZe = document.getElementById("dot-ze");
+  const distLine = document.getElementById("latent-dist-line");
+  dotZp.setAttribute("cx", s.zp[0]); dotZp.setAttribute("cy", s.zp[1]);
+  dotZe.setAttribute("cx", s.ze[0]); dotZe.setAttribute("cy", s.ze[1]);
+  document.getElementById("lbl-zp").setAttribute("x", s.zp[0] - 24);
+  document.getElementById("lbl-zp").setAttribute("y", s.zp[1] - 12);
+  document.getElementById("lbl-ze").setAttribute("x", s.ze[0] + 12);
+  document.getElementById("lbl-ze").setAttribute("y", s.ze[1] + 16);
+  distLine.setAttribute("x1", s.zp[0]); distLine.setAttribute("y1", s.zp[1]);
+  distLine.setAttribute("x2", s.ze[0]); distLine.setAttribute("y2", s.ze[1]);
+
+  const distColor = s.isMismatch ? "#fb7185" : "#34d399";
+  distLine.setAttribute("stroke", modelEnabled ? distColor : "#64748b");
+  const distLbl = document.getElementById("latent-dist-label");
+  distLbl.textContent = modelEnabled ? s.distTextOn : "Smart check skipped";
+  distLbl.setAttribute("fill", modelEnabled ? distColor : "#fbbf24");
+
+  document.getElementById("feat-bars").innerHTML = s.features.map(f => `
+    <div class="bar-item">
+      <span>${f.name}</span>
+      <div class="bar-track"><div class="bar-fill" style="width:${f.pct}%;background:${f.color}"></div></div>
+      <span class="mono" style="text-align:right;color:#9aa6be">${f.pct}%</span>
+    </div>
+  `).join("");
+
+  document.getElementById("mode-tag").textContent = modelEnabled ? "Smart Check ON" : "Simple Rules Only";
+  document.getElementById("m-smell").textContent = s.simpleRule;
+  document.getElementById("m-ctx").textContent = modelEnabled ? s.neighborMatch : "Turned off";
+  document.getElementById("m-cycle").textContent = s.cycle;
+  document.getElementById("m-lat").textContent = s.lat;
+
+  const flagged = s.alwaysFlag || (!modelEnabled && currentKey === "clean");
+  document.getElementById("svg-gate-1").textContent = s.gate1;
+  document.getElementById("svg-gate-2").textContent = modelEnabled ? s.gate2On : s.gate2Off;
+
+  const svgVerdict = document.getElementById("svg-verdict");
+  const card = document.getElementById("verdict-card");
+  const vTitle = document.getElementById("v-title");
+  const vDesc = document.getElementById("v-desc");
+  const vRule = document.getElementById("v-rule");
+
+  if (flagged) {
+    const rule = s.hasCycle ? "loki/package-cycle" : "loki/graph-anomaly";
+    svgVerdict.textContent = s.hasCycle ? "✗ FLAGGED (Folder Loop)" : (!modelEnabled && currentKey === "clean") ? "✗ FALSE ALARM (Rule Only)" : "✗ FLAGGED (AI Sprawl)";
+    svgVerdict.setAttribute("fill", "#fb7185");
+    card.className = "verdict-box verdict-block";
+    vTitle.textContent = (!modelEnabled && currentKey === "clean")
+      ? "FALSE ALARM — Blocked a Normal File"
+      : s.hasCycle ? "BLOCKED — Circular Folder Dependency" : "BLOCKED — AI Wrapper Sprawl";
+    vRule.textContent = rule;
+  } else {
+    svgVerdict.textContent = "✓ PASS (False alarm avoided)";
+    svgVerdict.setAttribute("fill", "#34d399");
+    card.className = "verdict-box verdict-pass";
+    vTitle.textContent = "PASS — Stays Quiet (No False Alarm)";
+    vRule.textContent = "CLEAN";
+  }
+  vDesc.textContent = modelEnabled ? s.explainOn : s.explainOff;
+}
+
+const CTX_WAYPOINTS = [[270,140], [336,120], [484,120], [548,120], [818,120], [932,162]];
+const TGT_WAYPOINTS = [[184,226], [336,296], [484,296], [548,296], [818,296], [932,230]];
+
+function samplePolyline(pts, t) {
+  const scaled = t * (pts.length - 1);
+  const idx = Math.min(Math.floor(scaled), pts.length - 2);
+  const frac = scaled - idx;
+  const [x1, y1] = pts[idx];
+  const [x2, y2] = pts[idx + 1];
+  return [x1 + (x2 - x1) * frac, y1 + (y2 - y1) * frac];
+}
+
+function tick() {
+  if (playing) {
+    phase = (phase + 0.0055) % 1;
+    const [cx, cy] = samplePolyline(CTX_WAYPOINTS, phase);
+    const [tx, ty] = samplePolyline(TGT_WAYPOINTS, phase);
+    const pktCtx = document.getElementById("pkt-ctx");
+    const pktTgt = document.getElementById("pkt-tgt");
+    pktCtx.setAttribute("cx", cx.toFixed(1));
+    pktCtx.setAttribute("cy", cy.toFixed(1));
+    pktCtx.setAttribute("opacity", modelEnabled ? "1" : "0.18");
+    pktTgt.setAttribute("cx", tx.toFixed(1));
+    pktTgt.setAttribute("cy", ty.toFixed(1));
+
+    const stage = Math.min(3, Math.floor(phase * 4));
+    for (let i = 0; i < 4; i++) {
+      document.getElementById("st-" + i).classList.toggle("active", i === stage);
+    }
+  }
+  requestAnimationFrame(tick);
+}
+
+render();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

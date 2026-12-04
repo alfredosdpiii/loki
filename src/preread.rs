@@ -305,18 +305,10 @@ fn reuse_summary(root: &Path, relative: &str, lang: &str) -> Option<String> {
 
 /// Builds a concise `<= 2`-line structural context brief for `file_path`, deduplicated per
 /// `(session_id, file_path)` via `.loki/read-context-seen.json`.
+/// Always emits an untrusted-data warning when a read file contains hidden/bidi Unicode.
 pub fn read_context(root: &Path, file_path: &Path, session_id: Option<&str>) -> Option<String> {
     let relative = normalize_relative(root, file_path)?;
-    if is_test_or_ignored(&relative) {
-        return None;
-    }
-    let lang = language_family(&relative)?;
-    let sid = session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
-
-    if check_and_mark_seen(root, sid, &relative) {
+    if relative.starts_with(".git/") || relative.contains("/.git/") {
         return None;
     }
 
@@ -326,8 +318,27 @@ pub fn read_context(root: &Path, file_path: &Path, session_id: Option<&str>) -> 
         return None;
     }
     let text = std::fs::read_to_string(&abs_path).ok()?;
+    let trojan_warn = crate::trojan::read_trojan_warning(&relative, &text);
+
+    if is_test_or_ignored(&relative) {
+        return trojan_warn.map(|w| truncate_chars(&w, MAX_LINE_CHARS));
+    }
+    let Some(lang) = language_family(&relative) else {
+        return trojan_warn.map(|w| truncate_chars(&w, MAX_LINE_CHARS));
+    };
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    if check_and_mark_seen(root, sid, &relative) {
+        return trojan_warn.map(|w| truncate_chars(&w, MAX_LINE_CHARS));
+    }
 
     let mut lines = Vec::new();
+    if let Some(warn) = trojan_warn {
+        lines.push(truncate_chars(&warn, MAX_LINE_CHARS));
+    }
     let mut line1_parts = Vec::new();
     if let Some(cc) = cc_summary(&text) {
         line1_parts.push(cc);

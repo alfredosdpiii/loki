@@ -275,6 +275,11 @@ const EMBEDDED_GRAPH_WEIGHTS: &str = include_str!("../vendor/shape/graph_jepa_we
 static DEFAULT_MODEL: LazyLock<Option<GraphJepaModel>> =
     LazyLock::new(|| GraphJepaModel::from_str(EMBEDDED_GRAPH_WEIGHTS));
 
+/// Returns the embedded default Graph-JEPA model (`vendor/shape/graph_jepa_weights.json`).
+pub fn default_model() -> Option<&'static GraphJepaModel> {
+    DEFAULT_MODEL.as_ref()
+}
+
 pub fn load_model(root: &Path) -> Option<GraphJepaModel> {
     let repo_weights = root.join("vendor/shape/graph_jepa_weights.json");
     if repo_weights.is_file() {
@@ -339,7 +344,7 @@ pub fn is_exempt_module(rel_path: &str, dist: &FileShapeDistribution, reexport_r
         || is_barrel
         || dist.fn_count == 0
         || (reexport_ratio >= 0.5 && dist.fn_count <= 2)
-        || (dist.fn_count <= 3 && dist.type_defs >= 1)
+        || (dist.fn_count <= 1 && dist.type_defs >= 1)
 }
 
 fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
@@ -1087,6 +1092,12 @@ impl RepoGraph {
         Ok(())
     }
 
+    pub fn load_cache_any_age(root: &Path) -> Option<Self> {
+        let cache = root.join(".loki").join("graph.json");
+        let raw = std::fs::read_to_string(&cache).ok()?;
+        Self::from_json_str(&raw)
+    }
+
     pub fn load_cache(root: &Path) -> Option<Self> {
         let cache = root.join(".loki").join("graph.json");
         let meta = std::fs::metadata(&cache).ok()?;
@@ -1099,6 +1110,79 @@ impl RepoGraph {
         }
         let raw = std::fs::read_to_string(&cache).ok()?;
         Self::from_json_str(&raw)
+    }
+
+    /// Incrementally patches only `rel_path`'s outgoing edges, exported symbols, refs,
+    /// 16-D features, and affected target `in_edges` deltas in-place (`O(deg)` vs full rebuild).
+    pub fn update_file(&mut self, root: &Path, rel_path: &str, text: &str) {
+        let new_out = resolve_internal_edges(root, rel_path, text);
+        let new_exports = extract_exported_symbols(rel_path, text);
+
+        let (old_out, existing_in) = self
+            .nodes
+            .get(rel_path)
+            .map(|n| (n.out_edges.clone(), n.in_edges.clone()))
+            .unwrap_or_default();
+
+        let old_set: HashSet<&str> = old_out.iter().map(String::as_str).collect();
+        let new_set: HashSet<&str> = new_out.iter().map(String::as_str).collect();
+
+        for removed in old_set.difference(&new_set) {
+            if let Some(target) = self.nodes.get_mut(*removed) {
+                target.in_edges.retain(|src| src != rel_path);
+            }
+        }
+        for added in new_set.difference(&old_set) {
+            if let Some(target) = self.nodes.get_mut(*added)
+                && !target.in_edges.iter().any(|src| src == rel_path)
+            {
+                target.in_edges.push(rel_path.to_string());
+            }
+        }
+
+        let metrics = self.node_metrics(root, rel_path, text);
+        let mut vocab: HashSet<String> = new_exports.iter().cloned().collect();
+        for (other_rel, node) in &self.nodes {
+            if other_rel != rel_path {
+                for sym in &node.exports {
+                    vocab.insert(sym.clone());
+                }
+            }
+        }
+        let lines = py::splitlines(text, false);
+        let refs = collect_identifier_refs(&lines, &vocab);
+
+        self.nodes.insert(
+            rel_path.to_string(),
+            CachedNode {
+                features: metrics.features,
+                out_edges: new_out,
+                in_edges: existing_in,
+                exports: new_exports,
+                refs,
+            },
+        );
+
+        let all_vecs: Vec<[f32; NODE_DIM]> = self.nodes.values().map(|n| n.features).collect();
+        self.repo_mean = mean_feature_vec(&all_vecs, &[0.0; NODE_DIM]);
+    }
+
+    /// Loads `.loki/graph.json` when present and patches `rel_path` incrementally, falling back
+    /// to a full `RepoGraph::build` only on cold start.
+    pub fn load_or_update(root: &Path, rel_path: &str, text: &str) -> Self {
+        let mut graph = if let Some(mut cached) = Self::load_cache_any_age(root) {
+            cached.update_file(root, rel_path, text);
+            cached
+        } else {
+            Self::build(root)
+        };
+        if !graph.nodes.contains_key(rel_path) {
+            graph.update_file(root, rel_path, text);
+        }
+        if root.join(".loki").is_dir() {
+            let _ = graph.save_cache(root);
+        }
+        graph
     }
 
     /// Loads `.loki/graph.json` when fresh (<120s TTL), otherwise builds and persists when `.loki/` exists.
@@ -1229,7 +1313,7 @@ fn is_passthrough_sprawl(m: &NodeMetrics) -> bool {
         && m.in_edges.len() <= 3
 }
 
-fn directional_smell(m: &NodeMetrics, ctx_z: Option<f64>) -> Option<&'static str> {
+fn directional_smell(m: &NodeMetrics, model_z: Option<f64>) -> Option<&'static str> {
     if is_passthrough_sprawl(m) {
         return Some("pass-through wrapper sprawl");
     }
@@ -1238,7 +1322,7 @@ fn directional_smell(m: &NodeMetrics, ctx_z: Option<f64>) -> Option<&'static str
     }
     let out_deg = m.out_edges.len();
     let fan_ratio = f64::from(m.features[8]);
-    if out_deg >= 5 && fan_ratio >= 0.75 && ctx_z.is_none_or(|z| z >= 2.5) {
+    if out_deg >= 5 && fan_ratio >= 0.75 && model_z.is_none_or(|z| z >= 2.0) {
         return Some("architectural import drift");
     }
     None
@@ -1264,6 +1348,101 @@ fn heuristic_energy(m: &NodeMetrics) -> f64 {
     score
 }
 
+/// Per-module 4-way ablation breakdown comparing rules alone, rules+context, rules+prior,
+/// and the full Graph-JEPA model (plus ungated raw model z-scores).
+#[derive(Debug, Clone)]
+pub struct ScoreBreakdown {
+    pub rel_path: String,
+    pub exempt: bool,
+    pub in_edges: usize,
+    pub out_edges: usize,
+    pub heuristic_smell: Option<&'static str>,
+    pub model_smell: Option<&'static str>,
+    pub heuristic_energy: f64,
+    pub ctx_z: Option<f64>,
+    pub prior_z: Option<f64>,
+    pub rules_only_flagged: bool,
+    pub rules_plus_ctx_flagged: bool,
+    pub rules_plus_prior_flagged: bool,
+    pub full_model_flagged: bool,
+    pub raw_ctx_flagged: bool,
+    pub raw_prior_flagged: bool,
+}
+
+/// Evaluates a single module across all 4 ablation variants (`rules_only`, `rules+ctx`,
+/// `rules+prior`, `full_model`) without altering production scoring behavior.
+pub fn score_module_ablation(
+    root: &Path,
+    graph: &RepoGraph,
+    rel_path: &str,
+    text: &str,
+    model: Option<&GraphJepaModel>,
+) -> ScoreBreakdown {
+    let metrics = graph.node_metrics(root, rel_path, text);
+    let exempt = is_exempt_module(rel_path, &metrics.dist, metrics.reexport_ratio);
+    if exempt {
+        return ScoreBreakdown {
+            rel_path: rel_path.to_string(),
+            exempt: true,
+            in_edges: metrics.in_edges.len(),
+            out_edges: metrics.out_edges.len(),
+            heuristic_smell: None,
+            model_smell: None,
+            heuristic_energy: 0.0,
+            ctx_z: None,
+            prior_z: None,
+            rules_only_flagged: false,
+            rules_plus_ctx_flagged: false,
+            rules_plus_prior_flagged: false,
+            full_model_flagged: false,
+            raw_ctx_flagged: false,
+            raw_prior_flagged: false,
+        };
+    }
+
+    let heur_e = heuristic_energy(&metrics);
+    let heuristic_smell = directional_smell(&metrics, None);
+    let (ctx_z, prior_z) = match model {
+        Some(m) => {
+            let ctx = graph.context_vector(rel_path, &metrics.out_edges);
+            let (cz, pz) = m.score(&ctx, &metrics.features);
+            (Some(cz), Some(pz))
+        }
+        None => (None, None),
+    };
+    let cz = ctx_z.unwrap_or(0.0);
+    let pz = prior_z.unwrap_or(0.0);
+    let combined_z = model.map(|_| cz.max(pz));
+    let model_smell = directional_smell(&metrics, combined_z);
+    let ctx_smell = directional_smell(&metrics, ctx_z);
+    let prior_smell = directional_smell(&metrics, prior_z);
+
+    let rules_only_flagged = heuristic_smell.is_some() && heur_e >= GRAPH_ANOMALY_THRESHOLD;
+    let rules_plus_ctx_flagged = ctx_smell.is_some() && heur_e.max(cz) >= GRAPH_ANOMALY_THRESHOLD;
+    let rules_plus_prior_flagged =
+        prior_smell.is_some() && heur_e.max(pz) >= GRAPH_ANOMALY_THRESHOLD;
+    let full_model_flagged =
+        model_smell.is_some() && heur_e.max(cz).max(pz) >= GRAPH_ANOMALY_THRESHOLD;
+
+    ScoreBreakdown {
+        rel_path: rel_path.to_string(),
+        exempt: false,
+        in_edges: metrics.in_edges.len(),
+        out_edges: metrics.out_edges.len(),
+        heuristic_smell,
+        model_smell,
+        heuristic_energy: heur_e,
+        ctx_z,
+        prior_z,
+        rules_only_flagged,
+        rules_plus_ctx_flagged,
+        rules_plus_prior_flagged,
+        full_model_flagged,
+        raw_ctx_flagged: ctx_z.is_some_and(|z| z >= GRAPH_ANOMALY_THRESHOLD),
+        raw_prior_flagged: prior_z.is_some_and(|z| z >= GRAPH_ANOMALY_THRESHOLD),
+    }
+}
+
 /// Scores a single module against `graph` and optional `model`, returning `(energy, smell, metrics)`.
 pub fn score_module(
     root: &Path,
@@ -1279,7 +1458,7 @@ pub fn score_module(
     let ctx = graph.context_vector(rel_path, &metrics.out_edges);
     if let Some(m) = model {
         let (ctx_z, prior_z) = m.score(&ctx, &metrics.features);
-        let smell = directional_smell(&metrics, Some(ctx_z));
+        let smell = directional_smell(&metrics, Some(ctx_z.max(prior_z)));
         if smell.is_none() {
             return (0.0, None, metrics);
         }
@@ -1306,14 +1485,114 @@ fn format_anomaly(rel_path: &str, smell: &str, energy: f64, m: &NodeMetrics) -> 
     )
 }
 
+fn reconstruct_package_path<'a>(
+    parent: &HashMap<&'a str, Option<&'a str>>,
+    mut cursor: &'a str,
+    goal: &'a str,
+) -> Vec<&'a str> {
+    let mut path = vec![goal, cursor];
+    while let Some(Some(prev)) = parent.get(cursor) {
+        path.push(prev);
+        cursor = prev;
+    }
+    path.reverse();
+    path
+}
+
+fn find_package_path<'a>(
+    pkg_edges: &HashMap<&'a str, BTreeSet<&'a str>>,
+    start: &'a str,
+    goal: &'a str,
+) -> Option<Vec<&'a str>> {
+    use std::collections::VecDeque;
+    let mut queue = VecDeque::from([start]);
+    let mut parent: HashMap<&'a str, Option<&'a str>> = HashMap::from([(start, None)]);
+
+    while let Some(curr) = queue.pop_front() {
+        let Some(neighbors) = pkg_edges.get(curr) else {
+            continue;
+        };
+        for &next in neighbors {
+            if next == goal {
+                return Some(reconstruct_package_path(&parent, curr, goal));
+            }
+            if !parent.contains_key(next) {
+                parent.insert(next, Some(curr));
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+/// Multi-scale (package/directory-level) erosion check: detects newly introduced cross-package
+/// dependency cycles (`pkg_a -> pkg_b -> ... -> pkg_a`) and emits `loki/package-cycle`.
+pub fn check_package_erosion(
+    graph: &RepoGraph,
+    rel_path: &str,
+    before_out: &[String],
+    after_out: &[String],
+) -> Option<String> {
+    let my_pkg = parent_dir(rel_path);
+    if my_pkg.is_empty() {
+        return None;
+    }
+
+    let before_pkgs: HashSet<&str> = before_out
+        .iter()
+        .map(|t| parent_dir(t))
+        .filter(|&p| !p.is_empty() && p != my_pkg)
+        .collect();
+    let new_target_pkgs: BTreeSet<&str> = after_out
+        .iter()
+        .map(|t| parent_dir(t))
+        .filter(|&p| !p.is_empty() && p != my_pkg && !before_pkgs.contains(p))
+        .collect();
+    if new_target_pkgs.is_empty() {
+        return None;
+    }
+
+    let mut pkg_edges: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for (node_rel, node) in &graph.nodes {
+        if node_rel == rel_path {
+            continue;
+        }
+        let src_pkg = parent_dir(node_rel);
+        if src_pkg.is_empty() {
+            continue;
+        }
+        for target in &node.out_edges {
+            let dst_pkg = parent_dir(target);
+            if !dst_pkg.is_empty() && dst_pkg != src_pkg {
+                pkg_edges.entry(src_pkg).or_default().insert(dst_pkg);
+            }
+        }
+    }
+
+    for target_pkg in new_target_pkgs {
+        if let Some(return_path) = find_package_path(&pkg_edges, target_pkg, my_pkg) {
+            let mut cycle = Vec::with_capacity(return_path.len() + 1);
+            cycle.push(my_pkg);
+            cycle.extend(return_path);
+            let chain = cycle.join(" -> ");
+            return Some(format!(
+                concat!(
+                    "{}:1: loki/package-cycle: cross-package dependency cycle ",
+                    "introduced ({}) — break the cycle by extracting shared ",
+                    "types or inverting the dependency"
+                ),
+                rel_path, chain
+            ));
+        }
+    }
+    None
+}
+
 /// Checks `rel_path` (under `root`) for cross-file/call-graph anomalies (`loki/graph-anomaly`).
 pub fn check_graph_anomaly(root: &Path, rel_path: &str, text: &str) -> Option<String> {
-    let graph = RepoGraph::load_or_build(root);
-    let local_model = load_model(root);
-    let model = local_model.as_ref().or(DEFAULT_MODEL.as_ref());
-    let (energy, smell, metrics) = score_module(root, &graph, rel_path, text, model);
-    let smell = smell?;
-    (energy >= GRAPH_ANOMALY_THRESHOLD).then(|| format_anomaly(rel_path, smell, energy, &metrics))
+    check_graph_and_package(root, rel_path, None, text)
+        .into_iter()
+        .find(|n| n.contains("loki/graph-anomaly:"))
 }
 
 /// Diff-gated variant: emits `loki/graph-anomaly` only when `after >= 3.0` and `after >= before + 1.0`.
@@ -1323,14 +1602,46 @@ pub fn check_graph_anomaly_diff(
     before: &str,
     after: &str,
 ) -> Option<String> {
-    let graph = RepoGraph::load_or_build(root);
+    check_graph_and_package(root, rel_path, Some(before), after)
+        .into_iter()
+        .find(|n| n.contains("loki/graph-anomaly:"))
+}
+
+/// Runs both incremental module-level Graph-JEPA and package-level cycle erosion checks in a
+/// single `.loki/graph.json` patch pass.
+pub fn check_graph_and_package(
+    root: &Path,
+    rel_path: &str,
+    before: Option<&str>,
+    after: &str,
+) -> Vec<String> {
+    let graph = RepoGraph::load_or_update(root, rel_path, after);
     let local_model = load_model(root);
     let model = local_model.as_ref().or(DEFAULT_MODEL.as_ref());
-    let (before_e, _, _) = score_module(root, &graph, rel_path, before, model);
+    let mut notes = Vec::new();
+
     let (after_e, smell, metrics) = score_module(root, &graph, rel_path, after, model);
-    let smell = smell?;
-    (after_e >= GRAPH_ANOMALY_THRESHOLD && after_e >= before_e + 1.0)
-        .then(|| format_anomaly(rel_path, smell, after_e, &metrics))
+    let emit_anomaly = match before.filter(|b| !b.is_empty()) {
+        Some(prev) => {
+            let (before_e, _, _) = score_module(root, &graph, rel_path, prev, model);
+            after_e >= GRAPH_ANOMALY_THRESHOLD && after_e >= before_e + 1.0
+        }
+        None => after_e >= GRAPH_ANOMALY_THRESHOLD,
+    };
+    if emit_anomaly && let Some(smell) = smell {
+        notes.push(format_anomaly(rel_path, smell, after_e, &metrics));
+    }
+
+    let before_out = before
+        .filter(|b| !b.is_empty())
+        .map(|b| resolve_internal_edges(root, rel_path, b))
+        .unwrap_or_default();
+    if let Some(cycle_note) =
+        check_package_erosion(&graph, rel_path, &before_out, &metrics.out_edges)
+    {
+        notes.push(cycle_note);
+    }
+    notes
 }
 
 /// Extracts clean non-test, non-barrel `(48-D context, 16-D target)` training pairs from `root`.

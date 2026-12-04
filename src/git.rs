@@ -649,6 +649,8 @@ pub fn protected_change_violations(
         ".loki/symbols.json",
         ".loki/graph.json",
         ".loki/read-context-seen.json",
+        ".loki/pkg-cache.json",
+        ".loki/analyzer-cache.json",
     ];
     Ok(changes
         .iter()

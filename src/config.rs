@@ -23,7 +23,7 @@ const KEYS: [&str; 13] = [
 ];
 
 /// Tier-0 immutable rules that must always block and can never be demoted via `rules.warn`.
-pub const IMMUTABLE_RULES: [&str; 12] = [
+pub const IMMUTABLE_RULES: [&str; 15] = [
     "loki/secret",
     "loki/conflict-marker",
     "loki/gh-actions-injection",
@@ -36,6 +36,9 @@ pub const IMMUTABLE_RULES: [&str; 12] = [
     "loki/sobelow-high",
     "loki/security",
     "loki/path-escape",
+    "loki/trojan-unicode",
+    "loki/cuckoo-config",
+    "loki/slopsquatting",
 ];
 
 const IMMUTABLE_PREFIXES: [&str; 9] = [

@@ -50,7 +50,18 @@ pub struct Mutant {
 pub enum MutantOutcome {
     Killed,
     Survived,
+    Invalid,
+    Inconclusive,
     Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunVerdict {
+    Passed,
+    AssertionFailure,
+    ZeroTests,
+    CompileOrImportError,
+    RunnerError,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,6 +70,8 @@ pub struct MutationSummary {
     pub warnings: Vec<String>,
     pub killed: usize,
     pub survived: usize,
+    pub invalid: usize,
+    pub inconclusive: usize,
     pub skipped: usize,
 }
 
@@ -112,9 +125,39 @@ pub fn diff_added_lines(
     added
 }
 
+/// Returns true when `line` is a likely equivalent-mutant hotspot (logging, printing,
+/// tracing, formatting, debug assertions, or explicit `loki: no-mutate` annotations).
+pub fn is_likely_equivalent_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    const EQUIVALENT_MARKERS: [&str; 21] = [
+        "loki: no-mutate",
+        "log.",
+        "logger.",
+        "logging.",
+        "tracing::",
+        "println!",
+        "eprintln!",
+        "print(",
+        "console.",
+        "Logger.",
+        "IO.puts",
+        "IO.inspect",
+        "format!(",
+        "write!(",
+        "writeln!(",
+        "fmt::",
+        "assert",
+        "debug_assert!",
+        "dbg!",
+        "cfg!(",
+        "__main__",
+    ];
+    EQUIVALENT_MARKERS.iter().any(|m| trimmed.contains(m))
+}
+
 fn should_skip_line(line: &str, lang: Lang) -> bool {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.contains("loki: no-mutate") {
+    if trimmed.is_empty() || is_likely_equivalent_line(trimmed) {
         return true;
     }
     let comment_prefixes: &[&str] = match lang {
@@ -146,24 +189,9 @@ fn should_skip_line(line: &str, lang: Lang) -> bool {
         "if let ",
         "while let ",
     ];
-    const SKIP_MARKERS: [&str; 12] = [
-        "log.",
-        "logger.",
-        "tracing::",
-        "println!",
-        "eprintln!",
-        "console.",
-        "Logger.",
-        "assert",
-        "debug_assert!",
-        "dbg!",
-        "cfg!(",
-        "__main__",
-    ];
     (lang == Lang::Rust && trimmed.starts_with("const "))
         || comment_prefixes.iter().any(|p| trimmed.starts_with(p))
         || DECL_PREFIXES.iter().any(|p| trimmed.starts_with(p))
-        || SKIP_MARKERS.iter().any(|m| trimmed.contains(m))
 }
 
 /// Returns a per-byte mask marking executable code (`true`) outside string literals and comments.
@@ -527,17 +555,31 @@ fn apply_mutant_text(text: &str, mutant: &Mutant) -> Option<String> {
     Some(lines.concat())
 }
 
-/// RAII `/tmp/loki-mut-*` symlink-mirror shadow workspace.
-/// Materializes only the ancestor directories of the mutated file and symlinks all sibling entries.
+const READONLY_CACHE_DIRS: [&str; 11] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "_build",
+    "deps",
+    ".pytest_cache",
+    "__pycache__",
+    ".ruff_cache",
+    ".mypy_cache",
+];
+
+/// RAII `/tmp/loki-mut-*` isolated shadow workspace.
+/// Copies writable repository files so tests that update sibling snapshots or fixtures
+/// cannot modify the developer's checkout, while symlinking heavy dependency/build caches.
 pub struct ShadowWorkspace {
     _tempdir: tempfile::TempDir,
     root: PathBuf,
 }
 
 impl ShadowWorkspace {
+    /// Creates an isolated copy of `repo_root` with `rel_file` replaced by `mutated_text`.
     pub fn new(repo_root: &Path, rel_file: &str, mutated_text: &str) -> std::io::Result<Self> {
-        let tempdir = tempfile::Builder::new().prefix("loki-mut-").tempdir()?;
-        let shadow_root = tempdir.path().to_path_buf();
         let parts: Vec<&str> = rel_file.split('/').filter(|p| !p.is_empty()).collect();
         if parts.is_empty() {
             return Err(std::io::Error::new(
@@ -545,7 +587,20 @@ impl ShadowWorkspace {
                 "empty relative path",
             ));
         }
-        materialize_chain(repo_root, &shadow_root, &parts, mutated_text)?;
+        let ws = Self::new_baseline(repo_root)?;
+        let target = ws.root.join(rel_file);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target, mutated_text)?;
+        Ok(ws)
+    }
+
+    /// Creates an isolated copy of `repo_root` without modifying any file (for baseline runs).
+    pub fn new_baseline(repo_root: &Path) -> std::io::Result<Self> {
+        let tempdir = tempfile::Builder::new().prefix("loki-mut-").tempdir()?;
+        let shadow_root = tempdir.path().to_path_buf();
+        copy_isolated_tree(repo_root, &shadow_root)?;
         Ok(Self {
             _tempdir: tempdir,
             root: shadow_root,
@@ -557,38 +612,32 @@ impl ShadowWorkspace {
     }
 }
 
-fn materialize_chain(
-    src_dir: &Path,
-    dst_dir: &Path,
-    remaining: &[&str],
-    mutated_text: &str,
-) -> std::io::Result<()> {
+fn copy_isolated_tree(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst_dir)?;
-    let Some((&target, rest)) = remaining.split_first() else {
-        return Ok(());
-    };
-
     for entry in std::fs::read_dir(src_dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name.to_string_lossy() == target {
+        let name_str = name.to_string_lossy();
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(&name);
+
+        if READONLY_CACHE_DIRS.contains(&name_str.as_ref()) {
+            let link_target = std::fs::canonicalize(&src_path).unwrap_or(src_path);
+            std::os::unix::fs::symlink(link_target, dst_path)?;
             continue;
         }
-        let link_target = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
-        std::os::unix::fs::symlink(link_target, dst_dir.join(&name))?;
-    }
 
-    if rest.is_empty() {
-        std::fs::write(dst_dir.join(target), mutated_text)?;
-        Ok(())
-    } else {
-        materialize_chain(
-            &src_dir.join(target),
-            &dst_dir.join(target),
-            rest,
-            mutated_text,
-        )
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_isolated_tree(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        } else if file_type.is_symlink() {
+            let target = std::fs::read_link(&src_path)?;
+            std::os::unix::fs::symlink(target, dst_path)?;
+        }
     }
+    Ok(())
 }
 
 fn file_stem_lower(path: &str) -> String {
@@ -765,6 +814,166 @@ fn build_mutant_command(
     }
 }
 
+fn classify_python_run(code: i32, combined: &str) -> RunVerdict {
+    if code == 5 || combined.contains("collected 0 items") || combined.contains("no tests ran") {
+        return RunVerdict::ZeroTests;
+    }
+    let has_collection_err = combined.contains("ERROR collecting")
+        || combined.contains("ModuleNotFoundError")
+        || combined.contains("ImportError")
+        || combined.contains("SyntaxError")
+        || combined.contains("IndentationError");
+    if matches!(code, 2..=4) || (has_collection_err && !combined.contains("FAILED ")) {
+        return RunVerdict::CompileOrImportError;
+    }
+    if code == 0 {
+        return RunVerdict::Passed;
+    }
+    if code == 1 {
+        return RunVerdict::AssertionFailure;
+    }
+    RunVerdict::RunnerError
+}
+
+fn classify_ts_js_run(code: i32, combined: &str) -> RunVerdict {
+    if combined.contains("No test files found") || combined.contains("no tests found") {
+        return RunVerdict::ZeroTests;
+    }
+    let has_compile_err = combined.contains("Cannot find module")
+        || combined.contains("ERR_MODULE_NOT_FOUND")
+        || combined.contains("SyntaxError")
+        || combined.contains("Transform failed");
+    if has_compile_err {
+        return RunVerdict::CompileOrImportError;
+    }
+    if code == 0 {
+        return RunVerdict::Passed;
+    }
+    RunVerdict::AssertionFailure
+}
+
+fn classify_rust_run(code: i32, combined: &str) -> RunVerdict {
+    if combined.contains("error[E") || combined.contains("could not compile") {
+        return RunVerdict::CompileOrImportError;
+    }
+    let zero_only = combined.contains("running 0 tests")
+        && !combined.contains("test result: FAILED")
+        && !combined.contains("1 passed")
+        && !combined.contains("2 passed");
+    if zero_only && !combined.contains("passed; 0 failed") {
+        return RunVerdict::ZeroTests;
+    }
+    if code == 0 {
+        if combined.contains("running 0 tests") && combined.contains("0 passed; 0 failed") {
+            return RunVerdict::ZeroTests;
+        }
+        return RunVerdict::Passed;
+    }
+    if combined.contains("test result: FAILED") || combined.contains("FAILED") {
+        return RunVerdict::AssertionFailure;
+    }
+    RunVerdict::RunnerError
+}
+
+fn classify_elixir_run(code: i32, combined: &str) -> RunVerdict {
+    if combined.contains("CompileError") || combined.contains("SyntaxError") {
+        return RunVerdict::CompileOrImportError;
+    }
+    if combined.contains("0 tests, 0 failures") {
+        return RunVerdict::ZeroTests;
+    }
+    if code == 0 {
+        return RunVerdict::Passed;
+    }
+    RunVerdict::AssertionFailure
+}
+
+/// Classifies a test runner's exit code and combined output into a structured [`RunVerdict`],
+/// separating genuine assertion failures from zero-test runs and compile/import errors.
+pub fn classify_test_run(lang: Lang, code: i32, stdout: &str, stderr: &str) -> RunVerdict {
+    let combined = format!("{stdout}\n{stderr}");
+    match lang {
+        Lang::Python => classify_python_run(code, &combined),
+        Lang::TsJs => classify_ts_js_run(code, &combined),
+        Lang::Rust => classify_rust_run(code, &combined),
+        Lang::Elixir => classify_elixir_run(code, &combined),
+    }
+}
+
+fn run_in_shadow(
+    root: &Path,
+    shadow_root: &Path,
+    rel_file: &str,
+    lang: Lang,
+    tests: &[String],
+    deadline: Deadline,
+) -> Result<RunVerdict, (MutantOutcome, String)> {
+    let (cmd, env_owned) = build_mutant_command(root, shadow_root, rel_file, lang, tests, deadline)
+        .map_err(|warn| (MutantOutcome::Skipped, warn))?;
+    let timeout = deadline
+        .capped(PER_MUTANT_TIMEOUT_SECS)
+        .timeout()
+        .map_err(|_| {
+            (
+                MutantOutcome::Skipped,
+                "NOT CHECKED mutation: budget exhausted".to_string(),
+            )
+        })?;
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    match proc::run(&cmd, shadow_root, None, &env_refs, timeout) {
+        Ok(out) => {
+            let stdout = proc::text(&out.stdout);
+            let stderr = proc::text(&out.stderr);
+            Ok(classify_test_run(lang, out.code, &stdout, &stderr))
+        }
+        Err(RunError::Timeout { .. }) => Err((
+            MutantOutcome::Inconclusive,
+            format!("NOT CHECKED mutation: {rel_file} timed out (inconclusive)"),
+        )),
+        Err(err) => Err((
+            MutantOutcome::Skipped,
+            format!("NOT CHECKED mutation: {err}"),
+        )),
+    }
+}
+
+fn run_isolated_baseline(
+    root: &Path,
+    rel_file: &str,
+    lang: Lang,
+    tests: &[String],
+    deadline: Deadline,
+) -> Result<(), (MutantOutcome, String)> {
+    let shadow = ShadowWorkspace::new_baseline(root).map_err(|err| {
+        (
+            MutantOutcome::Skipped,
+            format!("NOT CHECKED mutation: shadow workspace failed: {err}"),
+        )
+    })?;
+    let verdict = run_in_shadow(root, shadow.path(), rel_file, lang, tests, deadline)?;
+    match verdict {
+        RunVerdict::Passed => Ok(()),
+        RunVerdict::ZeroTests => Err((
+            MutantOutcome::Invalid,
+            format!("NOT CHECKED mutation: {rel_file} collected 0 tests in isolated baseline"),
+        )),
+        RunVerdict::CompileOrImportError => Err((
+            MutantOutcome::Invalid,
+            format!(
+                "NOT CHECKED mutation: {rel_file} failed to import/compile in isolated baseline"
+            ),
+        )),
+        RunVerdict::AssertionFailure | RunVerdict::RunnerError => Err((
+            MutantOutcome::Inconclusive,
+            format!("NOT CHECKED mutation: {rel_file} baseline failed in isolated workspace"),
+        )),
+    }
+}
+
 fn run_single_mutant(
     root: &Path,
     mutant: &Mutant,
@@ -786,28 +995,29 @@ fn run_single_mutant(
             );
         }
     };
-    let (cmd, env_owned) =
-        match build_mutant_command(root, shadow.path(), &mutant.file, lang, tests, deadline) {
-            Ok(pair) => pair,
-            Err(warn) => return (MutantOutcome::Skipped, Some(warn)),
-        };
-    let Ok(timeout) = deadline.capped(PER_MUTANT_TIMEOUT_SECS).timeout() else {
-        return (
-            MutantOutcome::Skipped,
-            Some("NOT CHECKED mutation: budget exhausted".into()),
-        );
-    };
-    let env_refs: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    match proc::run(&cmd, shadow.path(), None, &env_refs, timeout) {
-        Ok(out) if out.code == 0 => (MutantOutcome::Survived, None),
-        Ok(_) | Err(RunError::Timeout { .. }) => (MutantOutcome::Killed, None),
-        Err(err) => (
-            MutantOutcome::Skipped,
-            Some(format!("NOT CHECKED mutation: {err}")),
+    let loc = format!("{}:{}", mutant.file, mutant.line);
+    match run_in_shadow(root, shadow.path(), &mutant.file, lang, tests, deadline) {
+        Ok(RunVerdict::Passed) => (MutantOutcome::Survived, None),
+        Ok(RunVerdict::AssertionFailure) => (MutantOutcome::Killed, None),
+        Ok(RunVerdict::ZeroTests) => (
+            MutantOutcome::Invalid,
+            Some(format!(
+                "NOT CHECKED mutation: {loc} collected 0 tests (invalid mutant run)"
+            )),
         ),
+        Ok(RunVerdict::CompileOrImportError) => (
+            MutantOutcome::Invalid,
+            Some(format!(
+                "NOT CHECKED mutation: {loc} failed to compile/import (invalid mutant)"
+            )),
+        ),
+        Ok(RunVerdict::RunnerError) => (
+            MutantOutcome::Inconclusive,
+            Some(format!(
+                "NOT CHECKED mutation: {loc} runner error (inconclusive)"
+            )),
+        ),
+        Err((outcome, warn)) => (outcome, Some(warn)),
     }
 }
 
@@ -820,6 +1030,75 @@ fn mutation_enabled(config: &Config) -> bool {
         .and_then(|m| m.get("enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+fn describe_operator_flip(mutant: &Mutant) -> (&'static str, &'static str) {
+    let pairs: &[(&str, &str)] = match mutant.operator {
+        Operator::BoundaryFlip => &[(">=", ">"), ("<=", "<"), (" > ", " >= "), (" < ", " <= ")],
+        Operator::EqualityFlip => &[("===", "!=="), ("!==", "==="), ("==", "!="), ("!=", "==")],
+        Operator::LogicalFlip => &[
+            ("&&", "||"),
+            ("||", "&&"),
+            (" and ", " or "),
+            (" or ", " and "),
+        ],
+        Operator::BoolReturnFlip => &[
+            ("True", "False"),
+            ("False", "True"),
+            ("true", "false"),
+            ("false", "true"),
+        ],
+        Operator::BranchPolarity => {
+            return (
+                "branch condition",
+                "add a test exercising both branch outcomes",
+            );
+        }
+    };
+    for &(from, to) in pairs {
+        if mutant.before_line.contains(from) && mutant.after_line.contains(to) {
+            return match mutant.operator {
+                Operator::BoundaryFlip => (from.trim(), to.trim()),
+                Operator::EqualityFlip => (from, to),
+                Operator::LogicalFlip => (from.trim(), to.trim()),
+                Operator::BoolReturnFlip => (from, to),
+                Operator::BranchPolarity => unreachable!(),
+            };
+        }
+    }
+    ("operator", "inverted")
+}
+
+/// Formats a concise 1-line killer-test hint naming the exact surviving diff mutation.
+pub fn killer_test_hint(mutant: &Mutant, test_files: &[String]) -> String {
+    let test_suffix = test_files
+        .first()
+        .map(|t| format!(" {t}"))
+        .unwrap_or_default();
+    let loc = format!("{}:{}", mutant.file, mutant.line);
+    if mutant.operator == Operator::BranchPolarity {
+        let advice = "add a test exercising both branch outcomes";
+        return format!("negating branch condition at {loc} survived{test_suffix} — {advice}");
+    }
+    let (from, to) = describe_operator_flip(mutant);
+    let advice = match mutant.operator {
+        Operator::BoundaryFlip => "add a boundary assertion",
+        Operator::EqualityFlip => "assert both equal and unequal cases",
+        Operator::LogicalFlip => "test each sub-condition independently",
+        Operator::BoolReturnFlip => "assert the exact boolean return value",
+        Operator::BranchPolarity => unreachable!(),
+    };
+    format!("flipping {from} to {to} at {loc} survived{test_suffix} — {advice}")
+}
+
+fn record_non_decisive(summary: &mut MutationSummary, outcome: MutantOutcome) {
+    match outcome {
+        MutantOutcome::Invalid => summary.invalid += 1,
+        MutantOutcome::Inconclusive => summary.inconclusive += 1,
+        MutantOutcome::Skipped | MutantOutcome::Killed | MutantOutcome::Survived => {
+            summary.skipped += 1;
+        }
+    }
 }
 
 /// Runs diff-scoped micro-mutation testing on `prod_changed` files after baseline tests pass.
@@ -858,8 +1137,9 @@ pub fn verify_diff_mutations(
         return summary;
     }
 
-    let mut per_file: BTreeMap<String, (usize, Vec<usize>)> = BTreeMap::new();
+    let mut per_file: BTreeMap<String, (usize, Vec<usize>, Option<String>)> = BTreeMap::new();
     let mut seen_warnings: BTreeSet<String> = BTreeSet::new();
+    let mut baseline_cache: BTreeMap<String, Result<(), (MutantOutcome, String)>> = BTreeMap::new();
 
     for mutant in &selected {
         if budget.timeout().is_err() {
@@ -886,6 +1166,18 @@ pub fn verify_diff_mutations(
             summary.skipped += 1;
             continue;
         }
+
+        let baseline = baseline_cache
+            .entry(mutant.file.clone())
+            .or_insert_with(|| run_isolated_baseline(root, &mutant.file, lang, &tests, budget));
+        if let Err((outcome, warn)) = baseline {
+            if seen_warnings.insert(warn.clone()) {
+                summary.warnings.push(warn.clone());
+            }
+            record_non_decisive(&mut summary, *outcome);
+            continue;
+        }
+
         let Some(mutated_text) = originals
             .get(&mutant.file)
             .and_then(|orig| apply_mutant_text(orig, mutant))
@@ -907,17 +1199,17 @@ pub fn verify_diff_mutations(
             }
             MutantOutcome::Survived => {
                 summary.survived += 1;
-                per_file
-                    .entry(mutant.file.clone())
-                    .or_default()
-                    .1
-                    .push(mutant.line);
+                let entry = per_file.entry(mutant.file.clone()).or_default();
+                entry.1.push(mutant.line);
+                if entry.2.is_none() {
+                    entry.2 = Some(killer_test_hint(mutant, &tests));
+                }
             }
-            MutantOutcome::Skipped => summary.skipped += 1,
+            other => record_non_decisive(&mut summary, other),
         }
     }
 
-    for (file, (killed, survived_lines)) in per_file {
+    for (file, (killed, survived_lines, hint)) in per_file {
         if survived_lines.is_empty() {
             continue;
         }
@@ -927,9 +1219,14 @@ pub fn verify_diff_mutations(
             .map(usize::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        let detail = hint.unwrap_or_else(|| "strengthen assertions on changed branches".into());
+        let survived_count = survived_lines.len();
         let msg = format!(
-            "loki/weak-test-mutation: {file}: {}/{total} diff mutants survived (lines {line_list}) — strengthen assertions on changed branches",
-            survived_lines.len()
+            concat!(
+                "loki/weak-test-mutation: {}: {}/{} diff mutants ",
+                "survived (lines {}) — {}"
+            ),
+            file, survived_count, total, line_list, detail
         );
         if killed == 0 {
             summary.blocking.push(msg);

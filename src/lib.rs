@@ -13,6 +13,7 @@ pub mod apply;
 pub mod arch;
 pub mod auto_setup;
 pub mod autofix;
+pub mod cache;
 pub mod child;
 pub mod color;
 pub mod compat;
@@ -36,6 +37,7 @@ pub mod jepa;
 pub mod jsrules;
 pub mod langrules;
 pub mod learned;
+pub mod monotone;
 pub mod mutate;
 pub mod nits;
 pub mod preread;
@@ -59,6 +61,7 @@ pub mod telemetry;
 pub mod testgate;
 pub mod text;
 pub mod thrash;
+pub mod trojan;
 pub mod typescript;
 
 use config::Config;
@@ -798,7 +801,17 @@ fn preview_hygiene(
     warnings: &mut Vec<String>,
 ) {
     let mut symbol_notes = Vec::new();
+    let git_dir = run::git_dir_for(root);
     for (name, before, after) in changes {
+        violations.extend(trojan::check_invisible_unicode(name, after));
+        violations.extend(trojan::check_cuckoo_config(name, before, after));
+        violations.extend(trojan::check_slopsquatting(root, name, before, after));
+        if let Some(ref gd) = git_dir {
+            let flagged = monotone::load_flagged_lines(gd, name);
+            if !flagged.is_empty() {
+                warnings.extend(monotone::check_edit_fidelity(name, before, after, &flagged));
+            }
+        }
         for finding in arch::check_architecture(config, name, before, after) {
             violations.push(format!(
                 "{name}:{}: {}: {}",
