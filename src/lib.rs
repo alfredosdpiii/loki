@@ -83,6 +83,7 @@ pub mod text;
 pub mod thrash;
 pub mod trojan;
 pub mod typescript;
+pub mod wl_hash;
 
 use config::Config;
 use regex::Regex;

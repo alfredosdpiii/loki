@@ -310,6 +310,7 @@ fn collect_written_hygiene(
             }
             notes.extend(crate::fn_shape_model::check_fn_shape_outliers(rel, &after));
             notes.extend(crate::squint_jepa::check_squint_anomalies(rel, &after));
+            notes.extend(crate::wl_hash::find_intra_file_clones(rel, &after));
         }
     }
     partition_hygiene_notes_adaptive(

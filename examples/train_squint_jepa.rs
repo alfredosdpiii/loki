@@ -651,11 +651,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("flask", "/tmp/squint_corpus/flask"),
         ("httpx", "/tmp/squint_corpus/httpx"),
         ("hono", "/tmp/squint_corpus/hono"),
-        ("kysely", "/tmp/squint_corpus/kysely"),
+        ("valibot", "/tmp/squint_corpus/valibot"),
     ];
     let cal_repos = [
         ("starlette", "/tmp/squint_corpus/starlette"),
-        ("valibot", "/tmp/squint_corpus/valibot"),
+        ("kysely", "/tmp/squint_corpus/kysely"),
         ("elysia", "/tmp/squint_corpus/elysia"),
     ];
 

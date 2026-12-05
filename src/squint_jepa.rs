@@ -9,6 +9,7 @@
 //! Scoring uses the span predictor residual (never distance to a single origin/centroid),
 //! calibrated per language via Mondrian conformal quantiles with explicit abstention.
 
+use crate::fn_shape_model::SizeBucket;
 use crate::py;
 use crate::role_knn::LangFamily;
 use crate::shape::extract_function_bodies;
@@ -469,6 +470,7 @@ pub struct SquintJepaModel {
     pub ema_encoder: SquintEncoder,
     pub predictor: SquintPredictor,
     pub cal_scores: BTreeMap<LangFamily, Vec<f64>>,
+    pub cal_strata: BTreeMap<(LangFamily, SizeBucket), Vec<f64>>,
     pub alpha: f64,
 }
 
@@ -483,6 +485,7 @@ impl SquintJepaModel {
             ema_encoder,
             predictor,
             cal_scores: BTreeMap::new(),
+            cal_strata: BTreeMap::new(),
             alpha: 0.05,
         }
     }
@@ -515,7 +518,7 @@ impl SquintJepaModel {
         Some(total / spans.len() as f64)
     }
 
-    /// Calibrates Mondrian conformal residual arrays per language on disjoint human functions.
+    /// Calibrates Mondrian conformal residual arrays per `(language, size)` and per language.
     pub fn calibrate_mondrian(
         &mut self,
         cal_items: &[(LangFamily, Vec<[f32; LINE_CHANNELS]>)],
@@ -523,9 +526,12 @@ impl SquintJepaModel {
     ) {
         self.alpha = alpha.clamp(0.001, 0.5);
         let mut grouped: BTreeMap<LangFamily, Vec<f64>> = BTreeMap::new();
+        let mut strata: BTreeMap<(LangFamily, SizeBucket), Vec<f64>> = BTreeMap::new();
         for (lang, profile) in cal_items {
             if let Some(residual) = self.span_residual(profile) {
                 grouped.entry(*lang).or_default().push(residual);
+                let bucket = SizeBucket::from_sloc(profile.len());
+                strata.entry((*lang, bucket)).or_default().push(residual);
             }
         }
         for scores in grouped.values_mut() {
@@ -534,10 +540,27 @@ impl SquintJepaModel {
                 *scores = downsample_sorted(scores, 256);
             }
         }
+        for scores in strata.values_mut() {
+            scores.sort_by(f64::total_cmp);
+            if scores.len() > 256 {
+                *scores = downsample_sorted(scores, 256);
+            }
+        }
         self.cal_scores = grouped;
+        self.cal_strata = strata;
     }
 
-    /// Evaluates a function body against its language's Mondrian calibration stratum.
+    fn lookup_cal_scores(&self, lang: LangFamily, line_count: usize) -> Option<&Vec<f64>> {
+        let bucket = SizeBucket::from_sloc(line_count);
+        if let Some(fine) = self.cal_strata.get(&(lang, bucket))
+            && fine.len() >= MIN_CAL_SAMPLES
+        {
+            return Some(fine);
+        }
+        self.cal_scores.get(&lang)
+    }
+
+    /// Evaluates a function body against its `(lang, size)` Mondrian calibration stratum.
     pub fn evaluate(&self, lang: LangFamily, body: &[&str]) -> SquintVerdict {
         let profile = extract_line_profile(body);
         let Some(residual) = self.span_residual(&profile) else {
@@ -546,7 +569,7 @@ impl SquintJepaModel {
                 cal_count: 0,
             };
         };
-        let Some(sorted_cal) = self.cal_scores.get(&lang) else {
+        let Some(sorted_cal) = self.lookup_cal_scores(lang, body.len()) else {
             return SquintVerdict::Abstain {
                 residual: Some(residual),
                 cal_count: 0,
@@ -591,12 +614,22 @@ impl SquintJepaModel {
                 .collect();
             cal_map.insert(lang_key(*lang).to_string(), json!(rounded));
         }
+        let mut strata_map = serde_json::Map::new();
+        for ((lang, bucket), scores) in &self.cal_strata {
+            let rounded: Vec<f64> = scores
+                .iter()
+                .map(|val| (val * 10_000.0).round() / 10_000.0)
+                .collect();
+            let key = format!("{}:{}", lang_key(*lang), bucket.label());
+            strata_map.insert(key, json!(rounded));
+        }
         let payload = json!({
             "alpha": self.alpha,
             "ctx_encoder": self.ctx_encoder.to_json(),
             "ema_encoder": self.ema_encoder.to_json(),
             "predictor": self.predictor.to_json(),
             "cal_scores": cal_map,
+            "cal_strata": strata_map,
         });
         serde_json::to_string(&payload)
     }
@@ -615,11 +648,22 @@ impl SquintJepaModel {
                 cal_scores.insert(lang, scores);
             }
         }
+        let mut cal_strata = BTreeMap::new();
+        if let Some(strata_obj) = parsed.get("cal_strata").and_then(Value::as_object) {
+            for (key, vals) in strata_obj {
+                let (lang_str, size_str) = key.split_once(':')?;
+                let lang = lang_from_key(lang_str)?;
+                let bucket = size_from_key(size_str)?;
+                let scores: Vec<f64> = vals.as_array()?.iter().filter_map(Value::as_f64).collect();
+                cal_strata.insert((lang, bucket), scores);
+            }
+        }
         Some(Self {
             ctx_encoder,
             ema_encoder,
             predictor,
             cal_scores,
+            cal_strata,
             alpha,
         })
     }
@@ -775,6 +819,15 @@ fn lang_from_key(key: &str) -> Option<LangFamily> {
         "python" => Some(LangFamily::Python),
         "tsjs" => Some(LangFamily::TsJs),
         "other" => Some(LangFamily::Other),
+        _ => None,
+    }
+}
+
+fn size_from_key(key: &str) -> Option<SizeBucket> {
+    match key {
+        "small" => Some(SizeBucket::Small),
+        "medium" => Some(SizeBucket::Medium),
+        "large" => Some(SizeBucket::Large),
         _ => None,
     }
 }

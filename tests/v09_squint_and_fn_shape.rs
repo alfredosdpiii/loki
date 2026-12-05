@@ -184,3 +184,40 @@ fn shape_extracts_async_ts_functions() {
         .collect();
     assert_eq!(names, vec!["handleWebhook", "helperSync"]);
 }
+
+#[test]
+fn wl_hash_flags_clones() {
+    let cloned_py = concat!(
+        "def process_orders(orders, limit):\n",
+        "    total = 0\n",
+        "    for order in orders:\n",
+        "        if order > limit:\n",
+        "            total += order\n",
+        "        else:\n",
+        "            total += 1\n",
+        "    if total < 0:\n",
+        "        return 0\n",
+        "    result = total * 2\n",
+        "    return result\n",
+        "\n",
+        "def compute_invoices(invoices, cap):\n",
+        "    acc = 0\n",
+        "    for inv in invoices:\n",
+        "        if inv > cap:\n",
+        "            acc += inv\n",
+        "        else:\n",
+        "            acc += 1\n",
+        "    if acc < 0:\n",
+        "        return 0\n",
+        "    final_val = acc * 2\n",
+        "    return final_val\n",
+    );
+    let notes = loki::wl_hash::find_intra_file_clones("src/billing.py", cloned_py);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("loki/wl-structural-clone")),
+        "expected wl-structural-clone advisory, got {notes:?}"
+    );
+    assert!(loki::wl_hash::find_intra_file_clones("tests/test_billing.py", cloned_py).is_empty());
+}
