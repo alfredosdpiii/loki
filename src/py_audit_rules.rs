@@ -501,6 +501,49 @@ fn check_self_passthrough(
     ))
 }
 
+fn check_lambda_dispatch_table(
+    path: &str,
+    line_no: usize,
+    line: &str,
+    all_lines: &[&str],
+) -> Option<String> {
+    let brace_pos = line.find('{')?;
+    if !line[..brace_pos].contains('=') {
+        return None;
+    }
+    let idx = line_no.checked_sub(1)?;
+    let limit = (idx + 24).min(all_lines.len());
+    let mut depth = 0i32;
+    let mut lambdas = 0usize;
+
+    for (offset, raw) in all_lines[idx..limit].iter().enumerate() {
+        let slice = if offset == 0 { &raw[brace_pos..] } else { raw };
+        lambdas += slice.matches("lambda ").count() + slice.matches("lambda:").count();
+        for ch in slice.bytes() {
+            if ch == b'{' {
+                depth += 1;
+            } else if ch == b'}' {
+                depth -= 1;
+            }
+        }
+        if depth <= 0 {
+            break;
+        }
+    }
+    if lambdas < 3 {
+        return None;
+    }
+
+    Some(format!(
+        concat!(
+            "{}:{}: loki/py-lambda-dispatch-table: ",
+            "dict of {} lambdas hides branches from complexity checks ",
+            "| Fix: use a clear `match`/`if` chain or named helper functions.",
+        ),
+        path, line_no, lambdas,
+    ))
+}
+
 /// Runs the anti-gaming and security/hang audit rules on one added Python line.
 pub fn check_py_audit_line(
     path: &str,
@@ -518,6 +561,7 @@ pub fn check_py_audit_line(
     hits.extend(check_mtime_in_hash(path, line_no, line, all_lines));
     hits.extend(check_wide_tuple_literal_return(path, line_no, line));
     hits.extend(check_self_passthrough(path, line_no, line, all_lines));
+    hits.extend(check_lambda_dispatch_table(path, line_no, line, all_lines));
     hits
 }
 
@@ -668,5 +712,22 @@ class Parser:
 ";
         let clean = check_backend_footguns("parser.py", Some(""), good);
         assert!(clean.is_empty(), "unexpected: {clean:?}");
+    }
+
+    #[test]
+    fn lambda_dispatch_table_check() {
+        let bad = "\
+SCALAR_CHECKS = {
+    'int': lambda v: isinstance(v, int) and not isinstance(v, bool),
+    'float': lambda v: isinstance(v, (int, float)),
+    'bool': lambda v: isinstance(v, bool),
+}
+";
+        let hits = check_backend_footguns("values.py", Some(""), bad);
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("loki/py-lambda-dispatch-table")),
+            "expected py-lambda-dispatch-table finding, got {hits:?}"
+        );
     }
 }

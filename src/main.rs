@@ -52,7 +52,7 @@ const USAGES: &[(&str, &str)] = &[
     ),
     (
         "init",
-        "usage: loki init [-h] [--force] [--dir DIR] [--managed-dir MANAGED_DIR]\n                 [--shell-guard] [--minimal]",
+        "usage: loki init [-h] [--force] [--dir DIR] [--managed-dir MANAGED_DIR]\n                 [--shell-guard] [--minimal] [--host HOST]",
     ),
     (
         "verify-installation",
@@ -99,7 +99,7 @@ const HELP_OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "init",
-        "  -h, --help            show this help message and exit\n  --force\n  --dir DIR\n  --managed-dir MANAGED_DIR\n  --shell-guard\n  --minimal\n",
+        "  -h, --help            show this help message and exit\n  --force\n  --dir DIR\n  --managed-dir MANAGED_DIR\n  --shell-guard\n  --minimal\n  --host HOST\n",
     ),
     (
         "verify-installation",
@@ -210,6 +210,7 @@ const OPTION_SPECS: &[(&str, &[(&str, Kind)])] = &[
             ("--managed-dir", Kind::Value),
             ("--shell-guard", Kind::Flag),
             ("--minimal", Kind::Flag),
+            ("--host", Kind::Value),
         ],
     ),
     (
@@ -1095,6 +1096,8 @@ fn audit(args: &Args) -> ExitCode {
 }
 
 fn init(args: &Args) -> ExitCode {
+    let dir = args.get("--dir").unwrap_or(".");
+    let force = args.has("--force");
     let result = if args.has("--minimal") {
         if args.has("--shell-guard") || args.get("--managed-dir").is_some() {
             Err(CheckError::Value(
@@ -1102,12 +1105,14 @@ fn init(args: &Args) -> ExitCode {
                     .into(),
             ))
         } else {
-            loki::scan::install_minimal(args.get("--dir").unwrap_or("."), args.has("--force"))
+            loki::scan::install_minimal(dir, force)
         }
+    } else if let Some(host) = args.get("--host") {
+        loki::init::install_target_for_host(dir, host, force).map_err(CheckError::Value)
     } else {
         loki::init::init(
-            args.get("--dir").unwrap_or("."),
-            args.has("--force"),
+            dir,
+            force,
             args.has("--shell-guard"),
             args.get("--managed-dir"),
         )

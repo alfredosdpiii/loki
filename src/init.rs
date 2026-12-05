@@ -555,6 +555,87 @@ fn install_linter_configs(target: &Path) -> Result<(), InitError> {
     Ok(())
 }
 
+fn install_single_host_hook(target: &Path, host: &str) -> Result<(), InitError> {
+    match host {
+        "claude" => {
+            let dest = target.join(".claude/settings.json");
+            let existing = read_json_object(&dest)?;
+            write_json(
+                &dest,
+                merge_hook_config(existing, &template(CLAUDE_SETTINGS))?,
+            )
+        }
+        "codex" => {
+            let dest = target.join(".codex/hooks.json");
+            let existing = read_json_object(&dest)?;
+            write_json(&dest, merge_hook_config(existing, &template(CODEX_HOOKS))?)?;
+            enable_codex_hooks(target)
+        }
+        "cursor" => {
+            let dest = target.join(".cursor/hooks.json");
+            let existing = read_json_object(&dest)?;
+            write_json(&dest, merge_hook_config(existing, &template(CURSOR_HOOKS))?)
+        }
+        "windsurf" => {
+            let dest = target.join(".windsurf/hooks.json");
+            let existing = read_json_object(&dest)?;
+            write_json(
+                &dest,
+                merge_hook_config(existing, &template(WINDSURF_HOOKS))?,
+            )
+        }
+        "opencode" => {
+            let dest = target.join(".opencode/hooks.json");
+            let existing = read_json_object(&dest)?;
+            write_json(
+                &dest,
+                merge_hook_config(existing, &template(OPENCODE_HOOKS))?,
+            )
+        }
+        "agy" => install_agy_hooks(target),
+        "factory" => {
+            let factory = target.join(".factory/hooks.json");
+            let mut hooks = read_json_object(&factory)?;
+            merge_factory_hooks(&mut hooks, &template(FACTORY_HOOKS))?;
+            write_json(&factory, hooks)
+        }
+        "pi" | "omp" => install_shims(target),
+        other => Err(format!(
+            "unknown --host `{other}` (expected claude, codex, cursor, windsurf, opencode, agy, factory, pi, or omp)"
+        )),
+    }
+}
+
+/// Installs `.loki/` core assets plus ONLY one host's hooks, skipping TypeScript oxlint
+/// plugins when no `package.json` or `tsconfig.json` is present.
+pub fn install_target_for_host(target: &str, host: &str, force: bool) -> Result<(), InitError> {
+    let target = expand_target(target);
+    mkdir(&target)?;
+    let has_js = target.join("package.json").is_file() || target.join("tsconfig.json").is_file();
+    if has_js {
+        install_vendored_assets(&target, force)?;
+        install_oxlint_config(&target)?;
+    } else {
+        copy_owned_tree(
+            &CODEHYGIENE,
+            "vendor/codehygiene/",
+            &target.join(".loki/vendor/codehygiene"),
+            force,
+        )?;
+        let config_path = target.join(".loki/loki.json");
+        if !config_path.exists() {
+            write(&config_path, TEMPLATE)?;
+        }
+        write(
+            &target.join(".loki/.version"),
+            format!("{}\n", crate::VERSION).as_bytes(),
+        )?;
+    }
+    install_single_host_hook(&target, host)?;
+    println!("Installed loki guardrails for host `{host}`.");
+    Ok(())
+}
+
 /// `install_target`: everything `init` installs without `--minimal`.
 pub fn install_target(target: &str, force: bool) -> Result<(), InitError> {
     let target = expand_target(target);
