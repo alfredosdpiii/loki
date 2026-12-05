@@ -62,7 +62,7 @@ static TIMEOUT_NONE_PARAM_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\btimeout\s*(?::[^=,)]*)?=\s*None\b").ok());
 
 static SELF_CALL_RETURN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"^return\s+self\.([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$").ok()
+    Regex::new(r"^return\s+(?:await\s+)?self\.([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$").ok()
 });
 
 fn indent_width(line: &str) -> usize {
@@ -378,6 +378,45 @@ fn extract_param_ident(segment: &str) -> Option<String> {
     Some(ident.to_string())
 }
 
+fn extract_call_arg_ident(segment: &str) -> Option<String> {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ident = if let Some((key, val)) = trimmed.split_once('=') {
+        let k = key.trim();
+        let v = val.trim();
+        if k != v {
+            return None;
+        }
+        k
+    } else {
+        trimmed.trim_start_matches('*').trim()
+    };
+    let valid = !ident.is_empty() && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then(|| ident.to_string())
+}
+
+fn parse_call_arg_idents(raw_args: &str) -> Option<Vec<String>> {
+    let mut idents = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+
+    for (pos, ch) in raw_args.char_indices() {
+        match ch {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                idents.push(extract_call_arg_ident(&raw_args[start..pos])?);
+                start = pos + 1;
+            }
+            _ => {}
+        }
+    }
+    idents.push(extract_call_arg_ident(&raw_args[start..])?);
+    Some(idents)
+}
+
 fn check_self_passthrough(
     path: &str,
     line_no: usize,
@@ -442,7 +481,7 @@ fn check_self_passthrough(
     if callee == fn_name {
         return None;
     }
-    let call_args = parse_param_names(ret_cap.get(2)?.as_str());
+    let call_args = parse_call_arg_idents(ret_cap.get(2)?.as_str())?;
     if call_args != params {
         return None;
     }
@@ -594,11 +633,20 @@ class Runner:
         self, name: str, args: list, kwargs: dict, frame: object, variant: str
     ):
         return self.call(name, args, kwargs, frame, variant)
+
+    async def call_async(self, name: str, args: list):
+        return await self.run_async(name, args)
+
+    def call_kw(self, name: str, args: list):
+        return self.call(name=name, args=args)
 ";
         let hits = check_backend_footguns("runner.py", Some(""), bad);
-        assert!(
-            hits.iter().any(|h| h.contains("loki/py-self-passthrough")),
-            "expected py-self-passthrough finding, got {hits:?}"
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.contains("loki/py-self-passthrough"))
+                .count(),
+            3,
+            "expected 3 py-self-passthrough findings, got {hits:?}"
         );
 
         let good = "\
@@ -611,6 +659,12 @@ class Parser:
 
     def run_strict(self, name: str, args: list):
         return self.call(name, args, strict=True)
+
+    def override_consts(self, a: int, b: int):
+        return self.bar(a=1, b=2)
+
+    def transform_args(self, a: int, b: int):
+        return self.bar(a + 1, b)
 ";
         let clean = check_backend_footguns("parser.py", Some(""), good);
         assert!(clean.is_empty(), "unexpected: {clean:?}");
