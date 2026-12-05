@@ -14,7 +14,7 @@ use crate::git::git_output;
 use crate::proc::{self, Deadline};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -42,6 +42,21 @@ static ENV_READ_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static ROUTE_DEF_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"(?:@app|@router|router)\.(?:get|post|put|patch|delete)\(\s*["']([^"']+)["']"#)
         .ok()
+});
+static CONST_ASSIGN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:export\s+)?const\s+)?",
+        r"([A-Z][A-Z0-9_]{2,})(?:\s*:\s*[^=]+)?\s*=\s*([^#;/\n]+)",
+    ))
+    .ok()
+});
+
+static BREAKING_STATUS_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:status_code\s*=\s*(?:400|409|422)\b|\bHTTP_(?:400|409|422)\b|",
+        r"StatusCode::(?:BAD_REQUEST|CONFLICT|UNPROCESSABLE_ENTITY))",
+    ))
+    .ok()
 });
 
 /// Configuration for one `loki pre-pr` run.
@@ -226,8 +241,194 @@ fn check_manifest_parity(
     }
 }
 
+fn clean_const_literal(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches([';', ','])
+        .trim()
+        .trim_matches(['"', '\''])
+        .to_string()
+}
+
+fn is_trivial_const_literal(val: &str) -> bool {
+    val.is_empty()
+        || matches!(
+            val,
+            "0" | "1" | "true" | "false" | "True" | "False" | "None" | "null"
+        )
+}
+
+fn extract_changed_constants(diff_u0: &str) -> Vec<(String, String, String)> {
+    let Some(re) = CONST_ASSIGN_RE.as_ref() else {
+        return Vec::new();
+    };
+    let mut current_file = String::new();
+    let mut removed: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut added: BTreeMap<(String, String), String> = BTreeMap::new();
+
+    for line in diff_u0.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            current_file = path.to_string();
+            continue;
+        }
+        if current_file.ends_with(".md")
+            || current_file.ends_with(".lock")
+            || crate::testgate::is_test_path(&current_file)
+        {
+            continue;
+        }
+        let (is_add, body) = if let Some(rest) = line.strip_prefix('+')
+            && !line.starts_with("+++")
+        {
+            (true, rest)
+        } else if let Some(rest) = line.strip_prefix('-')
+            && !line.starts_with("---")
+        {
+            (false, rest)
+        } else {
+            continue;
+        };
+        let Some(cap) = re.captures(body.trim()) else {
+            continue;
+        };
+        let name = cap[1].to_string();
+        let val = clean_const_literal(&cap[2]);
+        if is_add {
+            added.insert((current_file.clone(), name), val);
+        } else {
+            removed.insert((current_file.clone(), name), val);
+        }
+    }
+
+    let mut changed = Vec::new();
+    for ((file, name), old_val) in removed {
+        let Some(new_val) = added.get(&(file, name.clone())) else {
+            continue;
+        };
+        if old_val != *new_val && !is_trivial_const_literal(&old_val) {
+            changed.push((name, old_val, new_val.clone()));
+        }
+    }
+    changed
+}
+
+fn collect_untouched_docs(root: &Path, changed_files: &[String]) -> Vec<(String, String)> {
+    let mut candidates: Vec<String> = vec![
+        "README.md".into(),
+        ".env.example".into(),
+        "CHANGELOG.md".into(),
+        "CHANGELOG-API.md".into(),
+    ];
+    if let Ok(entries) = std::fs::read_dir(root.join("docs")) {
+        for entry in entries.flatten().take(40) {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md")
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                candidates.push(format!("docs/{name}"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for rel in candidates {
+        if changed_files.iter().any(|c| c == &rel) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(root.join(&rel)) {
+            out.push((rel, text));
+        }
+    }
+    out
+}
+
+fn check_stale_constant_docs(
+    root: &Path,
+    changed_files: &[String],
+    changed_constants: &[(String, String, String)],
+) -> Vec<String> {
+    if changed_constants.is_empty() {
+        return Vec::new();
+    }
+    let untouched_docs = collect_untouched_docs(root, changed_files);
+    let mut warnings = Vec::new();
+    for (name, old_val, new_val) in changed_constants {
+        for (doc_rel, doc_text) in &untouched_docs {
+            if !doc_text.contains(name.as_str()) || doc_text.contains(new_val.as_str()) {
+                continue;
+            }
+            let msg = format!(
+                concat!(
+                    "loki/stale-constant-doc: constant `{}` changed ",
+                    "(`{}` -> `{}`) but `{}` still references it ",
+                    "| Fix: update `{}` if the documented value changed.",
+                ),
+                name, old_val, new_val, doc_rel, doc_rel,
+            );
+            warnings.push(msg);
+        }
+    }
+    warnings
+}
+
+fn parse_numeric_const(val: &str) -> Option<f64> {
+    val.replace('_', "").parse::<f64>().ok()
+}
+
+fn check_changelog_breaking_mismatch(
+    diff_u0: &str,
+    changed_constants: &[(String, String, String)],
+) -> Option<String> {
+    let mut current_file = String::new();
+    let mut tagged_non_breaking = false;
+    let mut added_client_error = false;
+    let status_re = BREAKING_STATUS_RE.as_ref()?;
+
+    for line in diff_u0.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            current_file = path.to_string();
+            continue;
+        }
+        let Some(added) = line.strip_prefix('+') else {
+            continue;
+        };
+        if line.starts_with("+++") {
+            continue;
+        }
+        if current_file.contains("CHANGELOG") && added.to_ascii_lowercase().contains("non-breaking")
+        {
+            tagged_non_breaking = true;
+        }
+        if !current_file.ends_with(".md")
+            && !crate::testgate::is_test_path(&current_file)
+            && status_re.is_match(added)
+        {
+            added_client_error = true;
+        }
+    }
+    if !tagged_non_breaking {
+        return None;
+    }
+    let tightened_limit = changed_constants.iter().any(|(name, old_v, new_v)| {
+        let is_limit = ["TTL", "LIFE", "LIMIT", "MAX_", "TIMEOUT"]
+            .iter()
+            .any(|tok| name.contains(tok));
+        is_limit
+            && parse_numeric_const(old_v)
+                .zip(parse_numeric_const(new_v))
+                .is_some_and(|(old_n, new_n)| new_n < old_n)
+    });
+    if !added_client_error && !tightened_limit {
+        return None;
+    }
+    Some(
+        "loki/changelog-breaking-mismatch: CHANGELOG tags this change as `Non-breaking` \
+         while the diff adds a 400/409/422 error or tightens a TTL/limit constant \
+         | Fix: re-evaluate compatibility tag."
+            .to_string(),
+    )
+}
+
 /// Checks env-var documentation/deploy wiring, API changelog updates, hashed requirements parity,
-/// and Cloud Run deploy-spec application.
+/// changed-constant stale docs, breaking-change tags, and Cloud Run deploy-spec application.
 pub fn check_wiring_and_manifests(
     root: &Path,
     changed_files: &[String],
@@ -260,6 +461,17 @@ pub fn check_wiring_and_manifests(
             sample.join(", ")
         ));
     }
+
+    let changed_constants = extract_changed_constants(diff_u0);
+    warnings.extend(check_stale_constant_docs(
+        root,
+        changed_files,
+        &changed_constants,
+    ));
+    warnings.extend(check_changelog_breaking_mismatch(
+        diff_u0,
+        &changed_constants,
+    ));
 
     check_manifest_parity(
         root,
@@ -540,5 +752,47 @@ jobs:
         assert!(steps[0].local_safe);
         assert!(steps[1].local_safe);
         assert!(!steps[2].local_safe);
+    }
+
+    #[test]
+    fn stale_const_and_breaking_tag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("docs")).expect("mkdir docs");
+        std::fs::write(
+            dir.path().join("README.md"),
+            "UPLOAD_URL_LIFE defaults to 900 seconds.\n",
+        )
+        .expect("write readme");
+        std::fs::write(
+            dir.path().join("docs/CHANGELOG-API.md"),
+            "## 2026-12-05 (Non-breaking)\n",
+        )
+        .expect("write changelog");
+
+        let diff = "\
++++ b/aqua/main.py
+-UPLOAD_URL_LIFE = 900
++UPLOAD_URL_LIFE = 300
++raise HTTPException(status_code=409, detail='conflict')
++++ b/docs/CHANGELOG-API.md
++## 2026-12-05 (Non-breaking)
+";
+        let changed = vec![
+            "aqua/main.py".to_string(),
+            "docs/CHANGELOG-API.md".to_string(),
+        ];
+        let (_blocking, warnings) = check_wiring_and_manifests(dir.path(), &changed, diff);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("loki/stale-constant-doc") && w.contains("UPLOAD_URL_LIFE")),
+            "expected stale-constant-doc warning, got {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("loki/changelog-breaking-mismatch")),
+            "expected changelog-breaking-mismatch warning, got {warnings:?}"
+        );
     }
 }

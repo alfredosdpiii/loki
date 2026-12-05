@@ -6,6 +6,7 @@
 //! - Test quality: `loki/flaky-test`, `loki/mock-theater`.
 
 use crate::py;
+use crate::py_pr_rules;
 use crate::testgate;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -293,9 +294,13 @@ pub fn check_backend_footguns(path: &str, before: Option<&str>, after: &str) -> 
             findings.extend(check_python_footguns(
                 path, line_no, line, after, &all_lines,
             ));
+            findings.extend(py_pr_rules::check_py_pr_line(
+                path, line_no, line, after, &all_lines,
+            ));
         }
     }
     findings.extend(check_react_frontend_footguns(path, before, after, &added));
+    findings.extend(py_pr_rules::check_doc_count_mismatch(path, after, &added));
     findings
 }
 

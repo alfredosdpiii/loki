@@ -57,6 +57,7 @@ pub mod preread;
 pub mod proc;
 pub mod project;
 pub mod py;
+pub mod py_pr_rules;
 pub mod pyast;
 pub mod pyjson;
 pub mod ratchet;
