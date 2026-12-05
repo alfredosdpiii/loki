@@ -15,6 +15,7 @@ pub mod attest;
 pub mod auto_setup;
 pub mod autofix;
 pub mod cache;
+pub mod cc_gauge;
 pub mod child;
 pub mod ci_parity;
 pub mod color;

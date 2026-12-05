@@ -1,0 +1,440 @@
+//! Gauge-invariant complexity (`loki/cc-gauge`, `<2 ms`, pure Rust).
+//!
+//! Per-function McCabe `CC <= 10` is additive across call boundaries, so AI agents
+//! trivially shave CC by extracting single-caller helpers with wide parameter lists.
+//!
+//! `cc_gauge` makes complexity invariant under wide single-caller slicing:
+//! - `cut(g) = params + tuple_return_arity + 2 * flag_params`
+//! - A callee `g` is *transparent* when `in_degree(g) == 1` within the file, `g` is not
+//!   a test/dunder/public entrypoint, and (`cut(g) > 3` or `sloc(g) <= 6`).
+//! - Effective complexity: `cc*(f) = cc(f) + sum_{g transparent} (cc*(g) - 1)`.
+//! - Flat single-subject dispatch (`if kind == ...:` / `match`) is discounted to
+//!   `1 + max_arm_cc` so clean AST evaluators stay legal without helper shredding.
+
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+const TRANSPARENT_CUT_THRESHOLD: usize = 3;
+const TRANSPARENT_MICRO_SLOC: usize = 6;
+pub const DEFAULT_GAUGE_CC_LIMIT: usize = 12;
+
+static PY_DEF_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").ok());
+
+static CALL_IDENT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").ok());
+
+static FLAT_EQ_BRANCH_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^(?:el)?if\s+([A-Za-z_][A-Za-z0-9_.]*)\s*(?:==|in)\s*").ok());
+
+static BRANCH_TOKEN_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b(?:if|elif|for|while|except|and|or)\b").ok());
+
+#[derive(Debug, Clone)]
+pub struct GaugeFn {
+    pub name: String,
+    pub line: usize,
+    pub sloc: usize,
+    pub raw_cc: usize,
+    pub dispatch_adjusted_cc: usize,
+    pub cut: usize,
+    pub in_degree: usize,
+    pub transparent: bool,
+    pub effective_cc: usize,
+    pub folded_callees: Vec<String>,
+}
+
+struct ParsedFn {
+    name: String,
+    line: usize,
+    sloc: usize,
+    raw_cc: usize,
+    dispatch_adjusted_cc: usize,
+    cut: usize,
+    callees: BTreeSet<String>,
+}
+
+fn indent_width(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count()
+}
+
+fn classify_param_segment(seg: &str) -> (usize, usize) {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "*" {
+        return (0, 0);
+    }
+    let head = trimmed.split('=').next().unwrap_or(trimmed);
+    let base = head.split(':').next().unwrap_or(head);
+    let ident = base.trim().trim_start_matches('*').trim();
+
+    if ident.is_empty() || ident == "self" || ident == "cls" {
+        return (0, 0);
+    }
+    let is_flag = trimmed.contains(": bool")
+        || trimmed.contains("= True")
+        || trimmed.contains("= False")
+        || trimmed.contains("=True")
+        || trimmed.contains("=False")
+        || trimmed.contains("= None")
+        || trimmed.contains("=None");
+    (1, usize::from(is_flag))
+}
+
+fn count_tuple_return_arity(ret_part: &str) -> usize {
+    let Some(pos) = ret_part.find("tuple[").or_else(|| ret_part.find("Tuple[")) else {
+        return 0;
+    };
+    let mut depth = 0usize;
+    let mut commas = 0usize;
+    for ch in ret_part[pos + 6..].bytes() {
+        match ch {
+            b'[' => depth += 1,
+            b']' if depth == 0 => break,
+            b']' => depth -= 1,
+            b',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    if commas > 0 { commas + 1 } else { 0 }
+}
+
+fn count_cut(header: &str) -> usize {
+    let Some(open) = header.find('(') else {
+        return 0;
+    };
+    let Some(close) = header.rfind(')') else {
+        return 0;
+    };
+    let raw_params = &header[open + 1..close];
+    let mut params = 0usize;
+    let mut flags = 0usize;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+
+    for (pos, ch) in raw_params.char_indices() {
+        match ch {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let (p, f) = classify_param_segment(&raw_params[start..pos]);
+                params += p;
+                flags += f;
+                start = pos + 1;
+            }
+            _ => {}
+        }
+    }
+    let (p, f) = classify_param_segment(&raw_params[start..]);
+    params += p;
+    flags += f;
+
+    let tuple_arity = count_tuple_return_arity(&header[close + 1..]);
+    params + tuple_arity + 2 * flags
+}
+
+fn measure_body_cc(body_lines: &[&str]) -> (usize, usize) {
+    let mut raw_cc = 1usize;
+    let mut subject_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut case_arms = 0usize;
+
+    for raw in body_lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let code = trimmed.split('#').next().unwrap_or(trimmed);
+        if let Some(re) = BRANCH_TOKEN_RE.as_ref() {
+            raw_cc += re.find_iter(code).count();
+        }
+        if code.starts_with("case ") && code.ends_with(':') {
+            case_arms += 1;
+        }
+        let subj = FLAT_EQ_BRANCH_RE
+            .as_ref()
+            .and_then(|re| re.captures(code))
+            .and_then(|cap| cap.get(1));
+        if let Some(m) = subj {
+            *subject_counts.entry(m.as_str().to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let max_flat_if = subject_counts.values().copied().max().unwrap_or(0);
+    let flat_dispatch = max_flat_if.max(case_arms);
+    let adjusted = if flat_dispatch >= 4 {
+        raw_cc.saturating_sub(flat_dispatch - 1).max(1)
+    } else {
+        raw_cc
+    };
+    (raw_cc, adjusted)
+}
+
+fn collect_callees(body: &[&str], self_name: &str) -> BTreeSet<String> {
+    let mut callees = BTreeSet::new();
+    let Some(call_re) = CALL_IDENT_RE.as_ref() else {
+        return callees;
+    };
+    for line in body {
+        let code = line.split('#').next().unwrap_or(line);
+        for cap in call_re.captures_iter(code) {
+            let callee = &cap[1];
+            if callee != self_name {
+                callees.insert(callee.to_string());
+            }
+        }
+    }
+    callees
+}
+
+fn parse_py_functions(source: &str) -> Vec<ParsedFn> {
+    let Some(def_re) = PY_DEF_RE.as_ref() else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let Some(cap) = def_re.captures(raw.trim()) else {
+            continue;
+        };
+        let name = cap[1].to_string();
+        let def_indent = indent_width(raw);
+
+        let mut header = String::new();
+        let mut body_start = idx + 1;
+        let header_end = (idx + 8).min(lines.len());
+        for (pos, line) in lines.iter().enumerate().take(header_end).skip(idx) {
+            header.push_str(line.trim());
+            header.push(' ');
+            body_start = pos + 1;
+            if line.trim().ends_with(':') {
+                break;
+            }
+        }
+
+        let mut end_idx = body_start;
+        while end_idx < lines.len() {
+            let line = lines[end_idx];
+            let lt = line.trim();
+            if !lt.is_empty() && !lt.starts_with('#') && indent_width(line) <= def_indent {
+                break;
+            }
+            end_idx += 1;
+        }
+
+        let body = &lines[body_start..end_idx];
+        let sloc = body
+            .iter()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+            .count();
+        let (raw_cc, dispatch_adjusted_cc) = measure_body_cc(body);
+
+        out.push(ParsedFn {
+            callees: collect_callees(body, &name),
+            name,
+            line: idx + 1,
+            sloc,
+            raw_cc,
+            dispatch_adjusted_cc,
+            cut: count_cut(&header),
+        });
+    }
+    out
+}
+
+fn is_anchored_name(name: &str) -> bool {
+    name == "main" || name.starts_with("test_") || (name.starts_with("__") && name.ends_with("__"))
+}
+
+fn fold_cc(
+    idx: usize,
+    fns: &[ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    transparent: &[bool],
+    visiting: &mut Vec<bool>,
+    folded: &mut Vec<String>,
+) -> usize {
+    if visiting[idx] {
+        return fns[idx].dispatch_adjusted_cc;
+    }
+    visiting[idx] = true;
+    let mut total = fns[idx].dispatch_adjusted_cc;
+    for callee_name in &fns[idx].callees {
+        let Some(&c_idx) = name_to_idx.get(callee_name) else {
+            continue;
+        };
+        if !transparent[c_idx] || visiting[c_idx] {
+            continue;
+        }
+        let child_cc = fold_cc(c_idx, fns, name_to_idx, transparent, visiting, folded);
+        total += child_cc.saturating_sub(1);
+        folded.push(fns[c_idx].name.clone());
+    }
+    visiting[idx] = false;
+    total
+}
+
+/// Computes gauge-invariant complexity for every Python function in `source`.
+pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
+    let fns = parse_py_functions(source);
+    if fns.is_empty() {
+        return Vec::new();
+    }
+
+    let mut name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, f) in fns.iter().enumerate() {
+        name_to_idx.entry(f.name.clone()).or_insert(i);
+    }
+
+    let mut in_degree = vec![0usize; fns.len()];
+    for f in &fns {
+        for callee in &f.callees {
+            if let Some(&c_idx) = name_to_idx.get(callee) {
+                in_degree[c_idx] += 1;
+            }
+        }
+    }
+
+    let transparent: Vec<bool> = fns
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            in_degree[i] == 1
+                && !is_anchored_name(&f.name)
+                && (f.cut > TRANSPARENT_CUT_THRESHOLD || f.sloc <= TRANSPARENT_MICRO_SLOC)
+        })
+        .collect();
+
+    let mut results = Vec::with_capacity(fns.len());
+    for (i, f) in fns.iter().enumerate() {
+        let mut visiting = vec![false; fns.len()];
+        let mut folded = Vec::new();
+        let effective_cc = fold_cc(
+            i,
+            &fns,
+            &name_to_idx,
+            &transparent,
+            &mut visiting,
+            &mut folded,
+        );
+        results.push(GaugeFn {
+            name: f.name.clone(),
+            line: f.line,
+            sloc: f.sloc,
+            raw_cc: f.raw_cc,
+            dispatch_adjusted_cc: f.dispatch_adjusted_cc,
+            cut: f.cut,
+            in_degree: in_degree[i],
+            transparent: transparent[i],
+            effective_cc,
+            folded_callees: folded,
+        });
+    }
+    results
+}
+
+/// Advisory check flagging functions that appear under CC limit only because they sliced
+/// complexity into wide or micro single-caller helpers.
+pub fn check_cc_gauge(path: &str, source: &str, limit: usize) -> Vec<String> {
+    if !path.ends_with(".py") || crate::testgate::is_test_path(path) {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for f in analyze_python_gauge(source) {
+        if f.transparent
+            || f.folded_callees.is_empty()
+            || f.dispatch_adjusted_cc > limit
+            || f.effective_cc <= limit
+        {
+            continue;
+        }
+        let msg = format!(
+            concat!(
+                "{}:{}: loki/cc-gauge: `{}` has raw CC {} but gauge-invariant CC* {} ",
+                "after folding {} single-caller helper(s) ({}) ",
+                "| Fix: simplify branching or extract a reusable/narrow-cut (<=3) abstraction.",
+            ),
+            path,
+            f.line,
+            f.name,
+            f.dispatch_adjusted_cc,
+            f.effective_cc,
+            f.folded_callees.len(),
+            f.folded_callees.join(", "),
+        );
+        findings.push(msg);
+    }
+    findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_shave_vs_flat_dispatch() {
+        let shaved = "\
+def orchestrate(a, b, c, d, flag=False):
+    if a:
+        x = _part_one(a, b, c, d, flag=flag)
+    if b:
+        y = _part_two(a, b, c, d, flag=flag)
+    if c:
+        return x + y
+    return 0
+
+def _part_one(a, b, c, d, flag=False):
+    if a and b:
+        return c
+    if d or flag:
+        return a
+    if c and d:
+        return b
+    return 0
+
+def _part_two(a, b, c, d, flag=False):
+    if a or b:
+        return d
+    if c and flag:
+        return a
+    if b and d:
+        return c
+    return 0
+";
+        let hits = check_cc_gauge("app.py", shaved, DEFAULT_GAUGE_CC_LIMIT);
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("loki/cc-gauge") && h.contains("orchestrate")),
+            "expected cc-gauge finding, got {hits:?}"
+        );
+
+        let flat_eval = "\
+def evaluate(node):
+    if node.kind == 'a':
+        return 1
+    elif node.kind == 'b':
+        return 2
+    elif node.kind == 'c':
+        return 3
+    elif node.kind == 'd':
+        return 4
+    elif node.kind == 'e':
+        return 5
+    elif node.kind == 'f':
+        return 6
+    return 0
+";
+        let report = analyze_python_gauge(flat_eval);
+        assert_eq!(report.len(), 1);
+        assert!(
+            report[0].dispatch_adjusted_cc <= 3,
+            "flat dispatch should be discounted, got {}",
+            report[0].dispatch_adjusted_cc
+        );
+    }
+}
