@@ -140,6 +140,34 @@ static MD_HEADING_COUNT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static MD_ORDERED_ITEM_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\d+[.)]\s+\S").ok());
 
+static TUPLE_RETURN_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"->\s*(?:tuple|Tuple)\[").ok());
+
+static GETATTR_DISPATCH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\bgetattr\s*\(\s*self\s*,\s*(?:[A-Z_][A-Z0-9_]*\s*[\[.]|[a-z_][a-z0-9_]*\s*\))")
+        .ok()
+});
+
+const BUG_EXCEPTION_NAMES: [&str; 4] = [
+    "AttributeError",
+    "NameError",
+    "UnboundLocalError",
+    "RecursionError",
+];
+
+const DOMAIN_EXCEPTION_NAMES: [&str; 10] = [
+    "OSError",
+    "IOError",
+    "ValueError",
+    "KeyError",
+    "JSONDecodeError",
+    "TOMLDecodeError",
+    "UnicodeError",
+    "UnicodeDecodeError",
+    "TimeoutError",
+    "CacheError",
+];
+
 fn indent_width(line: &str) -> usize {
     line.bytes()
         .take_while(|b| *b == b' ' || *b == b'\t')
@@ -494,7 +522,149 @@ fn check_count_is_not_none(path: &str, line_no: usize, line: &str) -> Option<Str
     ))
 }
 
-/// Runs the 8 Python PR-review footgun checks on a single added Python line.
+fn tuple_return_shape(inner: &str) -> (usize, bool) {
+    let mut depth = 0usize;
+    let mut elements = 1usize;
+    let mut has_nested_tuple = false;
+    let bytes = inner.as_bytes();
+
+    for (pos, &ch) in bytes.iter().enumerate() {
+        match ch {
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => elements += 1,
+            _ => {}
+        }
+        let rest = &inner[pos..];
+        if rest.starts_with("tuple[") || rest.starts_with("Tuple[") {
+            has_nested_tuple = true;
+        }
+    }
+    (elements, has_nested_tuple)
+}
+
+fn extract_bracket_inner(text: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    for (pos, ch) in text.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' if depth == 0 => return Some(&text[..pos]),
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn check_wide_tuple_return(path: &str, line_no: usize, line: &str) -> Option<String> {
+    let mat = TUPLE_RETURN_RE.as_ref()?.find(line)?;
+    let inner = extract_bracket_inner(&line[mat.end()..])?;
+    let (elements, has_nested) = tuple_return_shape(inner);
+    if elements < 4 && !has_nested {
+        return None;
+    }
+
+    Some(format!(
+        concat!(
+            "{}:{}: loki/wide-tuple-return: ",
+            "returning a wide/nested `tuple[...]` ({} fields) obscures field meaning ",
+            "| Fix: return a `@dataclass` or `NamedTuple` with named fields.",
+        ),
+        path, line_no, elements,
+    ))
+}
+
+fn check_bug_exception_masked(path: &str, line_no: usize, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let is_exc_tuple = trimmed.starts_with("except (")
+        || trimmed.contains("except (")
+        || (trimmed.contains("Error") && trimmed.contains('('));
+    if !is_exc_tuple {
+        return None;
+    }
+
+    let bug_exc = BUG_EXCEPTION_NAMES
+        .iter()
+        .copied()
+        .find(|tok| line.contains(tok))?;
+    let has_domain_exc = DOMAIN_EXCEPTION_NAMES.iter().any(|tok| line.contains(tok));
+    if !has_domain_exc {
+        return None;
+    }
+
+    Some(format!(
+        concat!(
+            "{}:{}: loki/py-bug-exception-masked: ",
+            "catching `{}` alongside domain/IO errors masks real programming bugs ",
+            "| Fix: catch only expected domain/IO exceptions and let `{}` surface.",
+        ),
+        path, line_no, bug_exc, bug_exc,
+    ))
+}
+
+fn count_one_line_return_methods(all_lines: &[&str], line_no: usize) -> usize {
+    let Some(idx) = line_no.checked_sub(1) else {
+        return 0;
+    };
+    let start = idx.saturating_sub(25);
+    let end = (idx + 60).min(all_lines.len());
+    let mut count = 0usize;
+
+    for pos in start..end {
+        let trimmed = all_lines[pos].trim();
+        if !trimmed.starts_with("def ") || !trimmed.contains("(self") {
+            continue;
+        }
+        let def_indent = indent_width(all_lines[pos]);
+        let mut body_lines = 0usize;
+        let mut is_return = false;
+
+        for next in all_lines.iter().take(end).skip(pos + 1) {
+            let nt = next.trim();
+            if nt.is_empty() || nt.starts_with('#') {
+                continue;
+            }
+            if indent_width(next) <= def_indent {
+                break;
+            }
+            body_lines += 1;
+            is_return = body_lines == 1 && nt.starts_with("return ");
+            if body_lines > 1 {
+                break;
+            }
+        }
+        if body_lines == 1 && is_return {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn check_getattr_dispatch_smell(
+    path: &str,
+    line_no: usize,
+    line: &str,
+    all_lines: &[&str],
+) -> Option<String> {
+    if !GETATTR_DISPATCH_RE.as_ref()?.is_match(line) {
+        return None;
+    }
+    let tiny_methods = count_one_line_return_methods(all_lines, line_no);
+    if tiny_methods < 3 {
+        return None;
+    }
+
+    Some(format!(
+        concat!(
+            "{}:{}: loki/getattr-dispatch-smell: ",
+            "`getattr(self, ...)` dispatches over {} one-line methods, hiding branches ",
+            "| Fix: use a `match` statement or direct callable dict.",
+        ),
+        path, line_no, tiny_methods,
+    ))
+}
+
+/// Runs the Python PR-review footgun checks on a single added Python line.
 pub fn check_py_pr_line(
     path: &str,
     line_no: usize,
@@ -513,6 +683,9 @@ pub fn check_py_pr_line(
     ));
     hits.extend(check_schema_default_true(path, line_no, line, all_lines));
     hits.extend(check_count_is_not_none(path, line_no, line));
+    hits.extend(check_wide_tuple_return(path, line_no, line));
+    hits.extend(check_bug_exception_masked(path, line_no, line));
+    hits.extend(check_getattr_dispatch_smell(path, line_no, line, all_lines));
     hits
 }
 
@@ -841,5 +1014,62 @@ def refuse(conn):
 ";
         let md_clean = check_backend_footguns("docs/API_OUTCOME_CODES.md", Some(""), md_good);
         assert!(md_clean.is_empty(), "unexpected: {md_clean:?}");
+    }
+
+    #[test]
+    fn wide_tuple_and_bug_exc_checks() {
+        let bad = "\
+def execute_task() -> tuple[tuple[bool, bool, dict], list | None, bool | None, str | None]:
+    try:
+        return load_cache()
+    except (OSError, ValueError, AttributeError, RecursionError) as err:
+        raise CacheError(str(err)) from err
+";
+        let hits = check_backend_footguns("runner.py", Some(""), bad);
+        assert!(
+            hits.iter().any(|h| h.contains("loki/wide-tuple-return")),
+            "expected wide-tuple-return, got {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("loki/py-bug-exception-masked")),
+            "expected py-bug-exception-masked, got {hits:?}"
+        );
+
+        let good = "\
+def execute_task() -> tuple[bool, str]:
+    try:
+        return load_cache()
+    except (OSError, ValueError) as err:
+        raise CacheError(str(err)) from err
+";
+        let clean = check_backend_footguns("runner.py", Some(""), good);
+        assert!(clean.is_empty(), "unexpected: {clean:?}");
+    }
+
+    #[test]
+    fn getattr_dispatch_check() {
+        let bad = "\
+EVALUATORS = {'literal': 'literal', 'string': 'string', 'ref': 'reference'}
+
+class Evaluator:
+    def evaluate(self, expr):
+        return getattr(self, EVALUATORS[expr.kind])(expr)
+
+    def literal(self, expr):
+        return expr.value
+
+    def string(self, expr):
+        return self.ctx.interpolate(expr.name)
+
+    def reference(self, expr):
+        return self.ctx.resolve(expr.name)
+";
+        let hits = check_backend_footguns("runtime.py", Some(""), bad);
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("loki/getattr-dispatch-smell")),
+            "expected getattr-dispatch-smell, got {hits:?}"
+        );
     }
 }
