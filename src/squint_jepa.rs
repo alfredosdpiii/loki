@@ -851,6 +851,23 @@ pub fn embedded_squint_jepa() -> Option<&'static SquintJepaModel> {
         .as_ref()
 }
 
+/// Returns non-negative scaled excess above the language's Mondrian conformal quantile
+/// (`0.0` when covered, abstained, or shorter than `MIN_SPAN_LINES`).
+pub fn squint_excess_z(lang: LangFamily, body: &[&str]) -> f64 {
+    if lang == LangFamily::Other || body.len() < MIN_SPAN_LINES {
+        return 0.0;
+    }
+    let Some(model) = embedded_squint_jepa() else {
+        return 0.0;
+    };
+    match model.evaluate(lang, body) {
+        SquintVerdict::Anomalous {
+            residual, quantile, ..
+        } => ((residual - quantile) / quantile.max(0.1)).max(0.0) * 3.0,
+        SquintVerdict::Covered { .. } | SquintVerdict::Abstain { .. } => 0.0,
+    }
+}
+
 /// Advisory line-silhouette anomaly check: emits at most one `loki/squint-anomaly` note per file
 /// for the most surprising production function span (`p <= 0.02`) vs same-language human OSS.
 pub fn check_squint_anomalies(rel_path: &str, text: &str) -> Vec<String> {

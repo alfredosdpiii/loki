@@ -166,3 +166,21 @@ fn embedded_advisories_flag_slop() {
     assert!(loki::fn_shape_model::check_fn_shape_outliers("src/event.go", slop_py).is_empty());
     assert!(loki::squint_jepa::check_squint_anomalies("src/event.go", slop_py).is_empty());
 }
+
+#[test]
+fn shape_extracts_async_ts_functions() {
+    let ts_code = concat!(
+        "export async function handleWebhook(req: string): Promise<string> {\n",
+        "  if (!req) { return 'bad'; }\n",
+        "  return req;\n",
+        "}\n",
+        "async function helperSync(x: number): Promise<number> {\n",
+        "  return x + 1;\n",
+        "}\n",
+    );
+    let names: Vec<String> = extract_shapes(ts_code)
+        .into_iter()
+        .map(|shape| shape.name)
+        .collect();
+    assert_eq!(names, vec!["handleWebhook", "helperSync"]);
+}

@@ -119,7 +119,7 @@ pub struct ShapeJudgment {
 }
 
 fn fn_header(trimmed: &str) -> Option<(String, usize)> {
-    const PREFIXES: [&str; 11] = [
+    const PREFIXES: [&str; 15] = [
         "pub async fn ",
         "pub(crate) fn ",
         "pub fn ",
@@ -129,7 +129,11 @@ fn fn_header(trimmed: &str) -> Option<(String, usize)> {
         "def ",
         "defp ",
         "func ",
+        "export default async function ",
+        "export default function ",
+        "export async function ",
         "export function ",
+        "async function ",
         "function ",
     ];
     let rest = PREFIXES.iter().find_map(|p| trimmed.strip_prefix(p))?;
@@ -447,14 +451,17 @@ fn median(values: &mut [f64]) -> f64 {
     values[values.len() / 2]
 }
 
-fn judge_shapes(shapes: &[FunctionShape], include_color: bool) -> Vec<ShapeJudgment> {
-    let scored: Vec<(FunctionShape, f64, f64, Vec<String>)> = shapes
+fn judge_bodies(
+    bodies: &[(FunctionShape, &[&str])],
+    lang: crate::role_knn::LangFamily,
+    include_color: bool,
+) -> Vec<ShapeJudgment> {
+    let scored: Vec<(FunctionShape, f64, f64, Vec<String>)> = bodies
         .iter()
-        .enumerate()
-        .map(|(i, s)| {
+        .map(|(s, body)| {
             let (base_e, axes) = score_shape_with_color(s, include_color);
-            let jepa_z = if shapes.len() >= 2 && s.sloc >= 10 {
-                crate::jepa::score_jepa(&context_vector(shapes, i), &shape_vector(s))
+            let jepa_z = if s.sloc >= 10 {
+                crate::squint_jepa::squint_excess_z(lang, body)
             } else {
                 0.0
             };
@@ -480,17 +487,21 @@ fn judge_shapes(shapes: &[FunctionShape], include_color: bool) -> Vec<ShapeJudgm
         .collect()
 }
 
-/// Scores every function in `text` with real Code-JEPA latent energy + one-sided clean-manifold
-/// structural energy against the file's median function shape.
+/// Scores every function in `text` with one-sided clean-manifold structural energy against the
+/// file's median function shape.
 pub fn judge_file(text: &str) -> Vec<ShapeJudgment> {
-    let shapes = extract_shapes(text);
-    judge_shapes(&shapes, true)
+    let lines = py::splitlines(text, false);
+    let bodies = extract_function_bodies(&lines);
+    judge_bodies(&bodies, crate::role_knn::LangFamily::Other, true)
 }
 
-/// Scores every function in `text`, exempting test files from the Sandi Metz `color` axis.
+/// Scores every function in `text` with Squint-JEPA line-profile surprise + one-sided
+/// clean-manifold structural energy, exempting test files from the Sandi Metz `color` axis.
 pub fn judge_file_for_path(relative: &str, text: &str) -> Vec<ShapeJudgment> {
-    let shapes = extract_shapes(text);
-    judge_shapes(&shapes, !crate::hook::is_test_path(relative))
+    let lines = py::splitlines(text, false);
+    let bodies = extract_function_bodies(&lines);
+    let lang = crate::role_knn::LangFamily::from_path(relative);
+    judge_bodies(&bodies, lang, !crate::hook::is_test_path(relative))
 }
 
 fn find_branch_cluster(body: &[&str], start_line: usize) -> Option<(usize, usize, usize)> {
@@ -738,17 +749,24 @@ pub fn refactor_hotspot_hint(
 
 /// Returns net-new System-1 code-shape anomaly notes for a `before -> after` diff.
 pub fn check_shape_anomalies(relative: &str, before: &str, after: &str) -> Vec<String> {
-    let include_color = !crate::hook::is_test_path(relative);
     let old_energies: std::collections::HashMap<String, f64> =
-        judge_shapes(&extract_shapes(before), include_color)
+        judge_file_for_path(relative, before)
             .into_iter()
             .map(|j| (j.shape.name, j.energy))
             .collect();
     let after_lines = py::splitlines(after, false);
     let spans = extract_shape_spans(&after_lines);
-    let shapes: Vec<FunctionShape> = spans.iter().map(|(s, _, _)| s.clone()).collect();
+    let bodies: Vec<(FunctionShape, &[&str])> = spans
+        .iter()
+        .map(|(s, start, end)| (s.clone(), &after_lines[*start..*end]))
+        .collect();
+    let lang = crate::role_knn::LangFamily::from_path(relative);
+    let include_color = !crate::hook::is_test_path(relative);
     let mut notes = Vec::new();
-    for (j, (_, start, end)) in judge_shapes(&shapes, include_color).into_iter().zip(&spans) {
+    for (j, (_, start, end)) in judge_bodies(&bodies, lang, include_color)
+        .into_iter()
+        .zip(&spans)
+    {
         let prev = old_energies.get(&j.shape.name).copied().unwrap_or(0.0);
         let regressed = j.energy >= ANOMALY_ENERGY_THRESHOLD
             && j.energy >= prev + 1.0

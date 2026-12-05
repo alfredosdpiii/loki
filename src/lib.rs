@@ -42,7 +42,6 @@ pub mod imports;
 pub mod infra_rules;
 pub mod init;
 pub mod installation;
-pub mod jepa;
 pub mod jsrules;
 pub mod langrules;
 pub mod learned;
