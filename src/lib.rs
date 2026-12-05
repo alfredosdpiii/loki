@@ -86,6 +86,7 @@ pub mod text;
 pub mod thrash;
 pub mod trojan;
 pub mod typescript;
+pub mod witness_probe;
 pub mod wl_hash;
 
 use config::Config;
