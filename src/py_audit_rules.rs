@@ -61,6 +61,10 @@ static SUBPROCESS_CALL_RE: LazyLock<Option<Regex>> =
 static TIMEOUT_NONE_PARAM_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\btimeout\s*(?::[^=,)]*)?=\s*None\b").ok());
 
+static SELF_CALL_RETURN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^return\s+self\.([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$").ok()
+});
+
 fn indent_width(line: &str) -> usize {
     line.bytes()
         .take_while(|b| *b == b' ' || *b == b'\t')
@@ -343,6 +347,121 @@ fn check_wide_tuple_literal_return(path: &str, line_no: usize, line: &str) -> Op
     ))
 }
 
+fn parse_param_names(raw_params: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+
+    for (pos, ch) in raw_params.char_indices() {
+        match ch {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                names.extend(extract_param_ident(&raw_params[start..pos]));
+                start = pos + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = extract_param_ident(&raw_params[start..]) {
+        names.push(name);
+    }
+    names
+}
+
+fn extract_param_ident(segment: &str) -> Option<String> {
+    let head = segment.split('=').next()?.split(':').next()?.trim();
+    let ident = head.trim_start_matches('*').trim();
+    if ident.is_empty() || ident == "/" || ident == "self" {
+        return None;
+    }
+    Some(ident.to_string())
+}
+
+fn check_self_passthrough(
+    path: &str,
+    line_no: usize,
+    line: &str,
+    all_lines: &[&str],
+) -> Option<String> {
+    let trimmed = line.trim();
+    let cap = PY_DEF_RE.as_ref()?.captures(trimmed)?;
+    let fn_name = cap.get(1)?.as_str();
+    if fn_name.starts_with("__") && fn_name.ends_with("__") {
+        return None;
+    }
+
+    let idx = line_no.checked_sub(1)?;
+    let def_indent = indent_width(line);
+    if def_indent == 0 {
+        return None;
+    }
+
+    let mut header = String::new();
+    let mut body_start = idx + 1;
+    let header_limit = (idx + 8).min(all_lines.len());
+    for (pos, raw) in all_lines.iter().enumerate().take(header_limit).skip(idx) {
+        header.push_str(raw.trim());
+        header.push(' ');
+        body_start = pos + 1;
+        if raw.trim().ends_with(':') {
+            break;
+        }
+    }
+
+    let open = header.find('(')?;
+    let close = header.rfind(')')?;
+    let params_raw = &header[open + 1..close];
+    if !params_raw.trim_start().starts_with("self") {
+        return None;
+    }
+    let params = parse_param_names(params_raw);
+    if params.len() < 2 {
+        return None;
+    }
+
+    let mut body_lines: Vec<&str> = Vec::new();
+    let body_limit = (body_start + 8).min(all_lines.len());
+    for raw in all_lines.iter().take(body_limit).skip(body_start) {
+        let bt = raw.trim();
+        if bt.is_empty() || bt.starts_with('#') {
+            continue;
+        }
+        if indent_width(raw) <= def_indent {
+            break;
+        }
+        body_lines.push(bt);
+        if body_lines.len() > 1 {
+            return None;
+        }
+    }
+
+    let single = *body_lines.first()?;
+    let ret_cap = SELF_CALL_RETURN_RE.as_ref()?.captures(single)?;
+    let callee = ret_cap.get(1)?.as_str();
+    if callee == fn_name {
+        return None;
+    }
+    let call_args = parse_param_names(ret_cap.get(2)?.as_str());
+    if call_args != params {
+        return None;
+    }
+
+    Some(format!(
+        concat!(
+            "{}:{}: loki/py-self-passthrough: ",
+            "`{}` forwards the exact same {} arguments verbatim to `self.{}` ",
+            "| Fix: call `self.{}` directly instead of adding a pass-through wrapper.",
+        ),
+        path,
+        line_no,
+        fn_name,
+        params.len(),
+        callee,
+        callee,
+    ))
+}
+
 /// Runs the anti-gaming and security/hang audit rules on one added Python line.
 pub fn check_py_audit_line(
     path: &str,
@@ -359,6 +478,7 @@ pub fn check_py_audit_line(
     hits.extend(check_unbounded_while_io(path, line_no, line, all_lines));
     hits.extend(check_mtime_in_hash(path, line_no, line, all_lines));
     hits.extend(check_wide_tuple_literal_return(path, line_no, line));
+    hits.extend(check_self_passthrough(path, line_no, line, all_lines));
     hits
 }
 
@@ -464,5 +584,35 @@ def value_key(item):
             hits.iter().any(|h| h.contains("loki/wide-tuple-return")),
             "expected wide-tuple-return finding, got {hits:?}"
         );
+    }
+
+    #[test]
+    fn self_passthrough_check() {
+        let bad = "\
+class Runner:
+    def call_task(
+        self, name: str, args: list, kwargs: dict, frame: object, variant: str
+    ):
+        return self.call(name, args, kwargs, frame, variant)
+";
+        let hits = check_backend_footguns("runner.py", Some(""), bad);
+        assert!(
+            hits.iter().any(|h| h.contains("loki/py-self-passthrough")),
+            "expected py-self-passthrough finding, got {hits:?}"
+        );
+
+        let good = "\
+def parse_pipeline(text: str):
+    return Parser(text).parse_file()
+
+class Parser:
+    def peek(self, k: int = 0):
+        return self.lx.peek(k)
+
+    def run_strict(self, name: str, args: list):
+        return self.call(name, args, strict=True)
+";
+        let clean = check_backend_footguns("parser.py", Some(""), good);
+        assert!(clean.is_empty(), "unexpected: {clean:?}");
     }
 }
