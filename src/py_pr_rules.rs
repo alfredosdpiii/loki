@@ -144,8 +144,15 @@ static TUPLE_RETURN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"->\s*(?:tuple|Tuple)\[").ok());
 
 static GETATTR_DISPATCH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"\bgetattr\s*\(\s*self\s*,\s*(?:[A-Z_][A-Z0-9_]*\s*[\[.]|[a-z_][a-z0-9_]*\s*\))")
-        .ok()
+    Regex::new(concat!(
+        r"\bgetattr\s*\(\s*self\s*,\s*",
+        r#"(?:[A-Z_][A-Z0-9_]*\s*[\[.]|[a-z_][a-z0-9_]*\s*\)|f?["'][^"']*["']\s*\+|f["'])"#,
+    ))
+    .ok()
+});
+
+static GETATTR_DYNAMIC_STR_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"\bgetattr\s*\(\s*self\s*,\s*(?:f["']|["'][^"']*["']\s*\+)"#).ok()
 });
 
 const BUG_EXCEPTION_NAMES: [&str; 5] = [
@@ -647,6 +654,19 @@ fn check_getattr_dispatch_smell(
     line: &str,
     all_lines: &[&str],
 ) -> Option<String> {
+    if GETATTR_DYNAMIC_STR_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(line))
+    {
+        return Some(format!(
+            concat!(
+                "{}:{}: loki/getattr-dispatch-smell: ",
+                "dynamic string `getattr(self, ...)` dispatch breaks static type checking ",
+                "| Fix: use a `match` statement over AST/node types.",
+            ),
+            path, line_no,
+        ));
+    }
     if !GETATTR_DISPATCH_RE.as_ref()?.is_match(line) {
         return None;
     }

@@ -65,6 +65,10 @@ static SELF_CALL_RETURN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^return\s+(?:await\s+)?self\.([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$").ok()
 });
 
+static ISINSTANCE_SILENT_ZERO_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"\bif\s+isinstance\s*\([^\n]+\)\s+else\s+(?:0(?:\.0)?\b|''|"")"#).ok()
+});
+
 fn indent_width(line: &str) -> usize {
     line.bytes()
         .take_while(|b| *b == b' ' || *b == b'\t')
@@ -544,6 +548,20 @@ fn check_lambda_dispatch_table(
     ))
 }
 
+fn check_isinstance_silent_zero(path: &str, line_no: usize, line: &str) -> Option<String> {
+    if !ISINSTANCE_SILENT_ZERO_RE.as_ref()?.is_match(line) {
+        return None;
+    }
+    Some(format!(
+        concat!(
+            "{}:{}: loki/py-isinstance-silent-zero: ",
+            "`if isinstance(...) else 0/\"\"` turns type-narrowing bugs into silent zero values ",
+            "| Fix: raise `TypeError` or assert the narrowed type instead of falling back silently.",
+        ),
+        path, line_no,
+    ))
+}
+
 /// Runs the anti-gaming and security/hang audit rules on one added Python line.
 pub fn check_py_audit_line(
     path: &str,
@@ -562,6 +580,7 @@ pub fn check_py_audit_line(
     hits.extend(check_wide_tuple_literal_return(path, line_no, line));
     hits.extend(check_self_passthrough(path, line_no, line, all_lines));
     hits.extend(check_lambda_dispatch_table(path, line_no, line, all_lines));
+    hits.extend(check_isinstance_silent_zero(path, line_no, line));
     hits
 }
 
@@ -728,6 +747,29 @@ SCALAR_CHECKS = {
             hits.iter()
                 .any(|h| h.contains("loki/py-lambda-dispatch-table")),
             "expected py-lambda-dispatch-table finding, got {hits:?}"
+        );
+    }
+
+    #[test]
+    fn dynamic_getattr_and_zero() {
+        let bad = "\
+class Interp:
+    def exec(self, stmt):
+        return getattr(self, 'exec_' + type(stmt).__name__.lower())(stmt)
+
+def parse_num(tok):
+    return tok.value if isinstance(tok.value, (int, float)) else 0
+";
+        let hits = check_backend_footguns("interp.py", Some(""), bad);
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("loki/getattr-dispatch-smell")),
+            "expected getattr-dispatch-smell, got {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("loki/py-isinstance-silent-zero")),
+            "expected py-isinstance-silent-zero, got {hits:?}"
         );
     }
 }
