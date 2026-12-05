@@ -16,7 +16,10 @@ const FAILURE_TAIL_LINES: usize = 20;
 
 pub(crate) fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.contains("/test")
+    lower.contains("/test/")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+        || lower.contains("/test_")
         || lower.starts_with("test/")
         || lower.starts_with("tests/")
         || lower.starts_with("test_")

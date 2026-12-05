@@ -136,6 +136,7 @@ fn count_external_code_refs(
     word: &str,
     own_start_1: usize,
     own_end_1: usize,
+    strip_slash_comment: bool,
 ) -> (usize, usize) {
     let mut total = 0usize;
     let mut direct_calls = 0usize;
@@ -144,7 +145,11 @@ fn count_external_code_refs(
         if ln >= own_start_1 && ln <= own_end_1 {
             continue;
         }
-        let code_part = raw.split("//").next().unwrap_or(raw);
+        let code_part = if strip_slash_comment {
+            raw.split("//").next().unwrap_or(raw)
+        } else {
+            raw
+        };
         let code_part = code_part.split('#').next().unwrap_or(code_part);
         let (refs, calls) = count_word_occurrences(code_part, word);
         total += refs;
@@ -248,9 +253,10 @@ fn classify_new_fn(
     out: &mut Vec<DeadCodeFinding>,
     micro_helpers: &mut Vec<(usize, String)>,
 ) {
+    let strip_slash = !relative.ends_with(".py");
     let (external_refs, direct_calls) =
-        count_external_code_refs(after_lines, &f.name, f.line, f.end_line);
-    if external_refs == 0 {
+        count_external_code_refs(after_lines, &f.name, f.line, f.end_line, strip_slash);
+    if external_refs == 0 && !relative.ends_with(".go") {
         out.push(DeadCodeFinding {
             line: f.line,
             rule: "loki/unwired-function",

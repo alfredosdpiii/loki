@@ -316,8 +316,22 @@ fn check_mtime_in_hash(
 fn count_top_level_commas(expr: &str) -> usize {
     let mut depth = 0usize;
     let mut commas = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
     for ch in expr.bytes() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
         match ch {
+            b'\'' | b'"' => quote = Some(ch),
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => commas += 1,
@@ -505,16 +519,41 @@ fn check_self_passthrough(
     ))
 }
 
+fn brace_delta_outside_strings(slice: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for ch in slice.bytes() {
+        if let Some(q) = quote {
+            escaped = !escaped && ch == b'\\';
+            if !escaped && ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            b'\'' | b'"' => quote = Some(ch),
+            b'{' => delta += 1,
+            b'}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
 fn check_lambda_dispatch_table(
     path: &str,
     line_no: usize,
     line: &str,
     all_lines: &[&str],
 ) -> Option<String> {
-    let brace_pos = line.find('{')?;
-    if !line[..brace_pos].contains('=') {
+    let eq_pos = line.find('=')?;
+    let after_eq = line[eq_pos + 1..].trim_start();
+    if !after_eq.starts_with('{') {
         return None;
     }
+    let brace_pos = line.len() - after_eq.len();
     let idx = line_no.checked_sub(1)?;
     let limit = (idx + 24).min(all_lines.len());
     let mut depth = 0i32;
@@ -523,13 +562,7 @@ fn check_lambda_dispatch_table(
     for (offset, raw) in all_lines[idx..limit].iter().enumerate() {
         let slice = if offset == 0 { &raw[brace_pos..] } else { raw };
         lambdas += slice.matches("lambda ").count() + slice.matches("lambda:").count();
-        for ch in slice.bytes() {
-            if ch == b'{' {
-                depth += 1;
-            } else if ch == b'}' {
-                depth -= 1;
-            }
-        }
+        depth += brace_delta_outside_strings(slice);
         if depth <= 0 {
             break;
         }
@@ -771,5 +804,38 @@ def parse_num(tok):
                 .any(|h| h.contains("loki/py-isinstance-silent-zero")),
             "expected py-isinstance-silent-zero, got {hits:?}"
         );
+    }
+
+    #[test]
+    fn fable_redteam_zero_false_positives() {
+        let sql_and_optional = "\
+def query(max_count: int | None = None, raw: str = '1'):
+    if max_count is not None:
+        pass
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = 0
+    if isinstance(val, (TypeError, ValueError)):
+        pass
+    opener = '{'
+    a = sorted([1], key=lambda x: x)
+    b = sorted([2], key=lambda x: x)
+    c = sorted([3], key=lambda x: x)
+    return 'SELECT a, b, c, d FROM t'
+";
+        let hits = check_backend_footguns("capital/generate_config.py", Some(""), sql_and_optional);
+        assert!(hits.is_empty(), "unexpected FP: {hits:?}");
+
+        let floor_div = "\
+def _per_page(cfg):
+    return cfg.size
+
+def pages(n, cfg):
+    return n // _per_page(cfg)
+";
+        let dead = crate::deadcode::check_dead_and_wrappers("app/views.py", "", floor_div);
+        assert!(dead.is_empty(), "unexpected deadcode FP: {dead:?}");
+        assert!(!crate::testgate::is_test_path("app/testimonials/views.py"));
     }
 }

@@ -155,12 +155,11 @@ static GETATTR_DYNAMIC_STR_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"\bgetattr\s*\(\s*self\s*,\s*(?:f["']|["'][^"']*["']\s*\+)"#).ok()
 });
 
-const BUG_EXCEPTION_NAMES: [&str; 5] = [
+const BUG_EXCEPTION_NAMES: [&str; 4] = [
     "AttributeError",
     "NameError",
     "UnboundLocalError",
     "RecursionError",
-    "TypeError",
 ];
 
 const DOMAIN_EXCEPTION_NAMES: [&str; 10] = [
@@ -371,6 +370,13 @@ fn is_literal_float_arg(arg: &str) -> bool {
         .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '_'))
 }
 
+fn has_word_token(haystack: &str, tokens: &[&str]) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| tokens.contains(&part))
+}
+
 fn check_float_nonfinite(
     path: &str,
     line_no: usize,
@@ -384,11 +390,8 @@ fn check_float_nonfinite(
     }
 
     let scope = enclosing_py_def(all_lines, line_no)?;
-    let fn_lower = scope.name.to_ascii_lowercase();
-    let path_lower = path.to_ascii_lowercase();
-    let relevant = FLOAT_CONTEXT_TOKENS
-        .iter()
-        .any(|tok| fn_lower.contains(tok) || path_lower.contains(tok));
+    let relevant = has_word_token(scope.name, &FLOAT_CONTEXT_TOKENS)
+        || has_word_token(path, &FLOAT_CONTEXT_TOKENS);
     if !relevant {
         return None;
     }
@@ -467,13 +470,10 @@ fn check_kwarg_flag_bypass(
         return None;
     }
 
-    let path_lower = path.to_ascii_lowercase();
     let dispatch_risk = STAR_DISPATCH_RE
         .as_ref()
         .is_some_and(|re| re.is_match(after))
-        || DISPATCH_PATH_TOKENS
-            .iter()
-            .any(|tok| path_lower.contains(tok));
+        || has_word_token(path, &DISPATCH_PATH_TOKENS);
     if !dispatch_risk {
         return None;
     }
@@ -519,9 +519,32 @@ fn check_schema_default_true(
     ))
 }
 
-fn check_count_is_not_none(path: &str, line_no: usize, line: &str) -> Option<String> {
+fn check_count_is_not_none(
+    path: &str,
+    line_no: usize,
+    line: &str,
+    all_lines: &[&str],
+) -> Option<String> {
     let cap = COUNT_NOT_NONE_RE.as_ref()?.captures(line)?;
     let var = cap.get(1)?.as_str();
+    let leaf = var.rsplit('.').next().unwrap_or(var);
+    if leaf.starts_with("max_")
+        || leaf.starts_with("min_")
+        || leaf.starts_with("limit_")
+        || leaf.starts_with("expected_")
+    {
+        return None;
+    }
+    if let Some(scope) = enclosing_py_def(all_lines, line_no) {
+        let header = all_lines[scope.def_idx..(scope.def_idx + 5).min(all_lines.len())].join(" ");
+        let optional_param = header.contains(&format!("{leaf}: int | None"))
+            || header.contains(&format!("{leaf}: Optional[int]"))
+            || header.contains(&format!("{leaf}=None"))
+            || header.contains(&format!("{leaf} = None"));
+        if optional_param {
+            return None;
+        }
+    }
 
     Some(format!(
         "{path}:{line_no}: loki/py-count-is-not-none: \
@@ -586,7 +609,7 @@ fn check_bug_exception_masked(path: &str, line_no: usize, line: &str) -> Option<
     let trimmed = line.trim();
     let is_exc_tuple = trimmed.starts_with("except (")
         || trimmed.contains("except (")
-        || (trimmed.contains("Error") && trimmed.contains('('));
+        || (trimmed.contains("ERRORS") && trimmed.contains('='));
     if !is_exc_tuple {
         return None;
     }
@@ -703,7 +726,7 @@ pub fn check_py_pr_line(
         path, line_no, line, after, all_lines,
     ));
     hits.extend(check_schema_default_true(path, line_no, line, all_lines));
-    hits.extend(check_count_is_not_none(path, line_no, line));
+    hits.extend(check_count_is_not_none(path, line_no, line, all_lines));
     hits.extend(check_wide_tuple_return(path, line_no, line));
     hits.extend(check_bug_exception_masked(path, line_no, line));
     hits.extend(check_getattr_dispatch_smell(path, line_no, line, all_lines));
