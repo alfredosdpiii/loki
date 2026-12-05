@@ -148,11 +148,12 @@ static GETATTR_DISPATCH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         .ok()
 });
 
-const BUG_EXCEPTION_NAMES: [&str; 4] = [
+const BUG_EXCEPTION_NAMES: [&str; 5] = [
     "AttributeError",
     "NameError",
     "UnboundLocalError",
     "RecursionError",
+    "TypeError",
 ];
 
 const DOMAIN_EXCEPTION_NAMES: [&str; 10] = [
@@ -686,6 +687,9 @@ pub fn check_py_pr_line(
     hits.extend(check_wide_tuple_return(path, line_no, line));
     hits.extend(check_bug_exception_masked(path, line_no, line));
     hits.extend(check_getattr_dispatch_smell(path, line_no, line, all_lines));
+    hits.extend(crate::py_audit_rules::check_py_audit_line(
+        path, line_no, line, after, all_lines,
+    ));
     hits
 }
 
