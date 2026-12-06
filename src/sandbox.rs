@@ -98,6 +98,85 @@ pub fn should_block_network(state_dir: &Path, session_id: &str, force_no_net: bo
     .is_some()
 }
 
+/// Builds a strict read-only, network/PID/IPC-isolated Linux `bwrap` spec for witness probes.
+pub fn build_linux_readonly_probe_spec(
+    repo_root: &Path,
+    cmd: &str,
+    cmd_args: &[String],
+) -> SandboxSpec {
+    let root_s = repo_root.to_string_lossy();
+    let static_prefix: [&str; 22] = [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--ro-bind",
+        &root_s,
+        &root_s,
+        "--chdir",
+        "/tmp",
+        "--unshare-all",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/local/bin:/usr/bin:/bin",
+        "--die-with-parent",
+        "--",
+        cmd,
+    ];
+
+    let mut args: Vec<String> = static_prefix.iter().map(|s| (*s).to_string()).collect();
+    args.extend(cmd_args.iter().cloned());
+
+    SandboxSpec {
+        backend: "bwrap-ro",
+        program: "bwrap".to_string(),
+        args,
+        network_blocked: true,
+    }
+}
+
+/// Builds a strict read-only, network-denied macOS Seatbelt profile for witness probes.
+pub fn build_macos_readonly_probe_profile() -> String {
+    "(version 1)\n\
+     (allow default)\n\
+     (deny file-write*)\n\
+     (allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\"))\n\
+     (deny network-outbound)\n"
+        .to_string()
+}
+
+/// Selects a strict read-only probe sandbox (`bwrap --unshare-all --clearenv` or Seatbelt).
+pub fn resolve_readonly_probe_spec(
+    repo_root: &Path,
+    cmd: &str,
+    cmd_args: &[String],
+) -> Result<SandboxSpec, String> {
+    if cfg!(target_os = "linux") {
+        if crate::proc::which("bwrap").is_none() {
+            return Err("bwrap not found on PATH".to_string());
+        }
+        return Ok(build_linux_readonly_probe_spec(repo_root, cmd, cmd_args));
+    }
+    if cfg!(target_os = "macos") {
+        let profile = build_macos_readonly_probe_profile();
+        let mut args = vec!["-p".to_string(), profile, cmd.to_string()];
+        args.extend(cmd_args.iter().cloned());
+        return Ok(SandboxSpec {
+            backend: "seatbelt-ro",
+            program: "/usr/bin/sandbox-exec".to_string(),
+            args,
+            network_blocked: true,
+        });
+    }
+    Err("unsupported OS for read-only probe sandbox".to_string())
+}
+
 /// Selects the host OS sandbox backend (`bwrap` on Linux, `sandbox-exec` on macOS).
 pub fn resolve_sandbox_spec(
     repo_root: &Path,

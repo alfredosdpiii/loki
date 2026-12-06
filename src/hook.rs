@@ -1121,7 +1121,7 @@ pub fn ruff_new_violations(
     Ok(ruff_delta(&raw, &pairs, deadline, &ruff)?)
 }
 
-/// Best-effort silent auto-fix for self-healing Python codes (`I001`, `F401`, `RUF100`).
+/// Best-effort silent auto-fix for side-effect-free Python import sorting (`I001`).
 pub fn self_heal_python_files(root: &Path, targets: &[PathBuf], deadline: Deadline) {
     let py_files: Vec<String> = targets
         .iter()

@@ -1,22 +1,24 @@
-//! Finding settlement: deduplicate contested sites, drop self-healing codes, and cap blocking batches.
+//! Finding settlement: deduplicate contested sites, preserve Tier-0/witness blockers,
+//! drop safe self-healing codes (`I001`), and cap heuristic blocking batches.
 //!
-//! Each `(file, line)` site keeps a single highest-rank verdict (`loki/witness` > external linter >
-//! `loki/*` heuristic), preventing contradictory repair instructions on the same line. Codes in
-//! [`SELF_HEALING`] (`I001`, `F401`, `RUF100`) are auto-fixed via `ruff --fix` rather than bounced
-//! back to the agent, and after [`MAX_ROUNDS`] only executed witnesses continue to block.
+//! Tier-0 security/immutable rules and executed witnesses (`loki/witness`) are never
+//! truncated by [`ROUND_BUDGET`], never demoted by [`MAX_ROUNDS`], and never overwritten
+//! by lower-rank findings on the same line. Contested-site losers are moved to `advisory`
+//! rather than deleted.
 
 use std::collections::BTreeMap;
 
+use crate::config;
 use crate::witness_probe::WITNESS_RULE;
 
-/// Maximum blocking findings surfaced in a single settlement round.
+/// Maximum non-Tier-0 blocking findings surfaced in a single settlement round.
 pub const ROUND_BUDGET: usize = 8;
 
-/// Settlement rounds after which only executed witnesses continue to block.
+/// Settlement rounds after which only Tier-0 rules and executed witnesses continue to block.
 pub const MAX_ROUNDS: u32 = 2;
 
-/// Ruff codes Loki repairs automatically with `ruff --fix` instead of bouncing writes.
-pub const SELF_HEALING: [&str; 3] = ["I001", "F401", "RUF100"];
+/// Side-effect-free Ruff codes Loki repairs automatically with `ruff --fix`.
+pub const SELF_HEALING: [&str; 1] = ["I001"];
 
 /// Result of netting a raw list of findings for one settlement round.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -40,8 +42,25 @@ pub fn parse_site(note: &str) -> Option<(&str, Option<usize>, &str)> {
     Some((file, line, rule))
 }
 
-/// Higher rank wins a contested site: executed witness > linter/type error > heuristic rule.
+fn is_tier0_rule(rule: &str) -> bool {
+    config::is_immutable_rule(rule)
+        || matches!(
+            rule,
+            "loki/arch-boundary"
+                | "loki/banned-package"
+                | "loki/secret"
+                | "loki/tls-verification"
+                | "loki/command-injection"
+                | "loki/sql-injection"
+                | "loki/path-traversal"
+        )
+}
+
+/// Higher rank wins a contested site: Tier-0 security > executed witness > linter > heuristic.
 fn rule_rank(rule: &str) -> u8 {
+    if is_tier0_rule(rule) {
+        return 4;
+    }
     match rule {
         WITNESS_RULE => 3,
         r if !r.starts_with("loki/") => 2,
@@ -52,7 +71,8 @@ fn rule_rank(rule: &str) -> u8 {
 /// Nets findings into one deduplicated, ranked, budget-capped settlement batch.
 pub fn net(notes: &[String], round: u32) -> Settlement {
     let mut settlement = Settlement::default();
-    let mut sites: BTreeMap<(String, String), &String> = BTreeMap::new();
+    let mut mandatory: Vec<&String> = Vec::new();
+    let mut sites: BTreeMap<(String, usize, String), &String> = BTreeMap::new();
 
     for note in notes {
         let Some((file, line, rule)) = parse_site(note) else {
@@ -63,12 +83,29 @@ pub fn net(notes: &[String], round: u32) -> Settlement {
             settlement.healed.push(note.clone());
             continue;
         }
-        let key = line.map_or_else(|| rule.to_string(), |n| n.to_string());
-        let slot = sites.entry((file.to_string(), key)).or_insert(note);
-        let existing_rank = parse_site(slot).map_or(0, |(_, _, r)| rule_rank(r));
-        if rule_rank(rule) > existing_rank {
-            *slot = note;
+        if is_tier0_rule(rule) || rule == WITNESS_RULE {
+            mandatory.push(note);
+            continue;
         }
+        let key = match line {
+            Some(line_no) => (file.to_string(), line_no, String::new()),
+            None => (file.to_string(), usize::MAX, rule.to_string()),
+        };
+        if let Some(existing) = sites.get_mut(&key) {
+            let existing_rank = parse_site(existing).map_or(0, |(_, _, r)| rule_rank(r));
+            if rule_rank(rule) > existing_rank {
+                settlement.advisory.push((*existing).clone());
+                *existing = note;
+            } else {
+                settlement.advisory.push(note.clone());
+            }
+        } else {
+            sites.insert(key, note);
+        }
+    }
+
+    for note in mandatory {
+        settlement.blocking.push(note.clone());
     }
 
     let mut ordered: Vec<&String> = sites.into_values().collect();
@@ -76,11 +113,12 @@ pub fn net(notes: &[String], round: u32) -> Settlement {
         std::cmp::Reverse(parse_site(note).map_or(0, |(_, _, r)| rule_rank(r)))
     });
 
+    let mut non_mandatory_blocking = 0usize;
     for note in ordered {
-        let is_witness = parse_site(note).is_some_and(|(_, _, r)| r == WITNESS_RULE);
-        let blocks = is_witness || (round < MAX_ROUNDS && settlement.blocking.len() < ROUND_BUDGET);
+        let blocks = round < MAX_ROUNDS && non_mandatory_blocking < ROUND_BUDGET;
         if blocks {
             settlement.blocking.push(note.clone());
+            non_mandatory_blocking += 1;
         } else {
             settlement.advisory.push(note.clone());
         }
@@ -113,6 +151,11 @@ mod tests {
             2,
             "two sites, two verdicts: {batch:?}"
         );
+        assert_eq!(
+            batch.advisory.len(),
+            1,
+            "contested loser must move to advisory, not vanish: {batch:?}"
+        );
         assert!(
             batch.blocking[0].contains("F821"),
             "linter errors outrank heuristics: {batch:?}"
@@ -120,15 +163,29 @@ mod tests {
     }
 
     #[test]
-    fn after_max_rounds_only_witnesses_block() {
-        let batch = net(
-            &to_strings(&[
-                "a.py:3: loki/witness: `has_traversal('/tmp/other')` returned False",
-                "a.py:9: loki/nits-deep-nesting: nesting depth 5",
-            ]),
-            MAX_ROUNDS,
+    fn preserves_tier0_and_witness() {
+        let mut raw = vec![
+            "app.py:5: loki/secret: hardcoded API token",
+            "app.py:5: F821: Undefined name `tok`",
+            "a.py:3: loki/witness: `has_traversal('/tmp/other')` returned False",
+        ];
+        for idx in 10..20 {
+            raw.push(Box::leak(
+                format!("lint.py:{idx}: E501: line too long").into_boxed_str(),
+            ));
+        }
+        let batch = net(&to_strings(&raw), MAX_ROUNDS);
+        assert!(
+            batch.blocking.iter().any(|b| b.contains("loki/secret")),
+            "Tier-0 secret must never be truncated or demoted: {batch:?}"
         );
-        assert_eq!(batch.blocking.len(), 1, "{batch:?}");
-        assert_eq!(batch.advisory.len(), 1, "{batch:?}");
+        assert!(
+            batch.blocking.iter().any(|b| b.contains("loki/witness")),
+            "executed witness must never be demoted: {batch:?}"
+        );
+        assert!(
+            batch.advisory.iter().any(|a| a.contains("E501")),
+            "E501 beyond MAX_ROUNDS goes to advisory: {batch:?}"
+        );
     }
 }

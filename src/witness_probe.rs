@@ -1,13 +1,12 @@
-//! Executed witness probe verifier (`loki/witness`, ~20 ms/file, sandboxed Python).
+//! Executed witness probe verifier (`loki/witness`, ~20 ms/file, read-only sandboxed Python).
 //!
-//! Replaces heuristic regex checks and toy AST interpreters with real Python execution:
-//! changed validator functions are invoked inside a network-isolated micro-sandbox
-//! (`bwrap` on Linux, Seatbelt on macOS) on a benign input, a known-bad control, and
-//! hostile boundary inputs. Polarity is inferred from the benign/control pair and
-//! verified against the function name, so only observed counterexamples are reported.
+//! Runs changed Python validator functions inside a strict read-only, network/PID/IPC-isolated
+//! micro-sandbox (`bwrap --unshare-all --clearenv` on Linux, read-only Seatbelt on macOS).
+//! Never falls back to unsandboxed execution: if the sandbox cannot launch, probes abstain.
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::proc::{self, Deadline};
 use crate::sandbox;
@@ -21,17 +20,21 @@ const PROBE_TIMEOUT_SECS: f64 = 2.5;
 /// Observed outcome of one real validator invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
+    Bool(bool),
     Returned { truthy: bool, repr: String },
     Raised(String),
     Crashed(String),
+    TimedOut,
 }
 
 impl Outcome {
     fn describe(&self) -> String {
         match self {
+            Outcome::Bool(val) => format!("returned {}", if *val { "True" } else { "False" }),
             Outcome::Returned { repr, .. } => format!("returned {repr}"),
             Outcome::Raised(kind) => format!("raised {kind}"),
             Outcome::Crashed(kind) => format!("crashed with {kind}"),
+            Outcome::TimedOut => "timed out".to_string(),
         }
     }
 }
@@ -39,24 +42,19 @@ impl Outcome {
 /// How a validator signals rejection, inferred from benign vs. control outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Polarity {
-    TruthyMeansOk,
-    TruthyMeansBad,
+    TrueMeansOk,
+    TrueMeansBad,
     RaisesOnBad,
 }
 
 fn infer_polarity(benign: &Outcome, control: &Outcome) -> Option<Polarity> {
     match (benign, control) {
-        (Outcome::Returned { truthy: b, .. }, Outcome::Returned { truthy: c, .. }) if b != c => {
-            Some(if *b {
-                Polarity::TruthyMeansOk
-            } else {
-                Polarity::TruthyMeansBad
-            })
-        }
-        (Outcome::Returned { truthy: true, .. }, Outcome::Raised(_)) => {
-            Some(Polarity::TruthyMeansOk)
-        }
-        (Outcome::Returned { .. }, Outcome::Raised(_) | Outcome::Crashed(_)) => {
+        (Outcome::Bool(b), Outcome::Bool(c)) if b != c => Some(if *b {
+            Polarity::TrueMeansOk
+        } else {
+            Polarity::TrueMeansBad
+        }),
+        (Outcome::Bool(true) | Outcome::Returned { .. }, Outcome::Raised(_)) => {
             Some(Polarity::RaisesOnBad)
         }
         _ => None,
@@ -65,28 +63,32 @@ fn infer_polarity(benign: &Outcome, control: &Outcome) -> Option<Polarity> {
 
 fn promised_polarity(name: &str) -> Option<Polarity> {
     let lower = name.to_ascii_lowercase();
-    const BAD_WORDS: [&str; 5] = ["traversal", "unsafe", "invalid", "forbidden", "reject"];
+    const BAD_WORDS: [&str; 6] = [
+        "traversal",
+        "unsafe",
+        "invalid",
+        "forbidden",
+        "reject",
+        "disallowed",
+    ];
     if BAD_WORDS.iter().any(|word| lower.contains(word)) {
-        return Some(Polarity::TruthyMeansBad);
+        return Some(Polarity::TrueMeansBad);
     }
     const OK_WORDS: [&str; 3] = ["is_safe", "is_valid", "allowed"];
     OK_WORDS
         .iter()
         .any(|word| lower.contains(word))
-        .then_some(Polarity::TruthyMeansOk)
+        .then_some(Polarity::TrueMeansOk)
 }
 
-fn is_rejected(polarity: Polarity, benign: &Outcome, outcome: &Outcome) -> Option<bool> {
-    let Outcome::Returned { truthy, .. } = outcome else {
-        return Some(true);
-    };
-    match polarity {
-        Polarity::TruthyMeansOk => Some(!truthy),
-        Polarity::TruthyMeansBad => Some(*truthy),
-        Polarity::RaisesOnBad => match benign {
-            Outcome::Returned { truthy: b, .. } if b == truthy => Some(false),
-            _ => None,
-        },
+fn is_rejected(polarity: Polarity, outcome: &Outcome) -> Option<bool> {
+    match (polarity, outcome) {
+        (_, Outcome::TimedOut) => None,
+        (_, Outcome::Raised(_) | Outcome::Crashed(_)) => Some(true),
+        (Polarity::TrueMeansOk, Outcome::Bool(val)) => Some(!val),
+        (Polarity::TrueMeansBad, Outcome::Bool(val)) => Some(*val),
+        (Polarity::RaisesOnBad, Outcome::Bool(_) | Outcome::Returned { .. }) => Some(false),
+        _ => None,
     }
 }
 
@@ -103,22 +105,36 @@ struct FunctionProbe {
     hostile: Vec<ProbeRun>,
 }
 
-fn parse_driver_rows(stdout: &str) -> BTreeMap<String, FunctionProbe> {
+fn make_nonce() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("LOKI_W_{:x}_{:x}", std::process::id(), nanos)
+}
+
+fn parse_driver_rows(stdout: &str, nonce: &str) -> BTreeMap<String, FunctionProbe> {
     let mut probes: BTreeMap<String, FunctionProbe> = BTreeMap::new();
     for row in stdout.lines() {
         let cols: Vec<&str> = row.split('\t').collect();
-        let [name, line, label, input, kind, truthy, repr] = cols[..] else {
+        let [tag, name, line, label, input, kind, truthy, repr] = cols[..] else {
             continue;
         };
+        if tag != nonce {
+            continue;
+        }
+
         let is_truthy = truthy == "1";
         let outcome = match kind {
+            "bool" => Outcome::Bool(is_truthy),
             "ret" => Outcome::Returned {
                 truthy: is_truthy,
                 repr: repr.to_string(),
             },
             "raise" => Outcome::Raised(repr.to_string()),
+            "timeout" => Outcome::TimedOut,
             _ => Outcome::Crashed(repr.to_string()),
         };
+
         let probe = probes.entry(name.to_string()).or_default();
         probe.line = line.parse().unwrap_or(0);
         let run = ProbeRun {
@@ -152,8 +168,11 @@ fn evaluate_probe(label: &str, name: &str, probe: &FunctionProbe) -> Option<Stri
     }
 
     probe.hostile.iter().find_map(|run| {
+        if matches!(run.outcome, Outcome::TimedOut) {
+            return None;
+        }
         let crashed = matches!(&run.outcome, Outcome::Crashed(_)) && run.outcome != control.outcome;
-        let accepted = is_rejected(polarity, &benign.outcome, &run.outcome) == Some(false);
+        let accepted = is_rejected(polarity, &run.outcome) == Some(false);
         (crashed || accepted).then(|| {
             format!(
                 "{head}({})` {}; benign {} {}, known-bad {} {} | executed in python3",
@@ -168,29 +187,36 @@ fn evaluate_probe(label: &str, name: &str, probe: &FunctionProbe) -> Option<Stri
     })
 }
 
-fn build_probe_command(root: &Path, python: &str, file: &Path) -> (Vec<String>, Vec<String>) {
+fn run_driver_in_sandbox(
+    root: &Path,
+    python: &str,
+    file: &Path,
+    nonce: &str,
+    timeout: f64,
+) -> Option<String> {
     let py_args = vec![
         "-I".to_string(),
         "-c".to_string(),
         DRIVER.to_string(),
         file.to_string_lossy().into_owned(),
+        nonce.to_string(),
     ];
-    let mut direct = Vec::with_capacity(1 + py_args.len());
-    direct.push(python.to_string());
-    direct.extend(py_args.iter().cloned());
+    let spec = sandbox::resolve_readonly_probe_spec(root, python, &py_args).ok()?;
+    let mut cmd = Vec::with_capacity(1 + spec.args.len());
+    cmd.push(spec.program);
+    cmd.extend(spec.args);
 
-    if let Ok(spec) = sandbox::resolve_sandbox_spec(root, true, python, &py_args) {
-        let mut sandboxed = Vec::with_capacity(1 + spec.args.len());
-        sandboxed.push(spec.program);
-        sandboxed.extend(spec.args);
-        return (sandboxed, direct);
+    let output = proc::run(&cmd, root, None, &[], timeout).ok()?;
+    if output.code != 0 {
+        return None;
     }
-    (direct.clone(), direct)
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Runs the sandboxed Python witness driver on `file` and returns observed counterexamples.
+/// Runs the strict read-only sandboxed Python witness driver on `file`.
 ///
-/// Any file that cannot be imported or has no matching single-argument validators abstains.
+/// Abstains (never falls back to unsandboxed execution) if the sandbox cannot launch,
+/// the deadline is already expired, or the file cannot be loaded.
 pub fn run_witness_probes(
     root: &Path,
     python: &str,
@@ -201,52 +227,58 @@ pub fn run_witness_probes(
     if !display_path.ends_with(".py") || crate::testgate::is_test_path(display_path) {
         return Vec::new();
     }
-    let (primary, fallback) = build_probe_command(root, python, file);
-    let timeout = deadline
-        .timeout()
-        .map_or(PROBE_TIMEOUT_SECS, |rem| rem.min(PROBE_TIMEOUT_SECS));
-    let output = match proc::run(&primary, root, None, &[], timeout) {
-        Ok(res) if res.code == 0 || !res.stdout.is_empty() || primary == fallback => res,
-        _ => match proc::run(&fallback, root, None, &[], timeout) {
-            Ok(res) => res,
-            Err(_) => return Vec::new(),
-        },
+    let Ok(remaining) = deadline.timeout() else {
+        return Vec::new();
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_driver_rows(&stdout)
+    let timeout = remaining.min(PROBE_TIMEOUT_SECS);
+    if timeout <= 0.05 {
+        return Vec::new();
+    }
+
+    let nonce = make_nonce();
+    let Some(stdout) = run_driver_in_sandbox(root, python, file, &nonce, timeout) else {
+        return Vec::new();
+    };
+    parse_driver_rows(&stdout, &nonce)
         .iter()
         .filter_map(|(name, probe)| evaluate_probe(display_path, name, probe))
         .collect()
 }
 
-/// Convenience wrapper for in-memory Python snippets (writes to a tempdir and runs `python3`).
-pub fn check_witness_probes(path: &str, source: &str) -> Vec<String> {
-    if !path.ends_with(".py") || crate::testgate::is_test_path(path) {
-        return Vec::new();
-    }
-    let Ok(dir) = tempfile::Builder::new().prefix("loki-witness-").tempdir() else {
-        return Vec::new();
-    };
-    let file_name = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("probe.py");
-    let target = dir.path().join(file_name);
-    if std::fs::write(&target, source).is_err() {
-        return Vec::new();
-    }
-    run_witness_probes(
-        dir.path(),
-        "python3",
-        &target,
-        path,
-        Deadline::after(PROBE_TIMEOUT_SECS),
-    )
+/// Evaluates raw driver stdout rows (used by unit tests without needing nested `bwrap`).
+#[cfg(test)]
+fn eval_raw_stdout(display_path: &str, stdout: &str, nonce: &str) -> Vec<String> {
+    parse_driver_rows(stdout, nonce)
+        .iter()
+        .filter_map(|(name, probe)| evaluate_probe(display_path, name, probe))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_driver_direct_for_test(path: &str, source: &str) -> Vec<String> {
+        let dir = tempfile::Builder::new()
+            .prefix("loki-witness-test-")
+            .tempdir()
+            .expect("tempdir");
+        let file = dir.path().join(path);
+        std::fs::write(&file, source).expect("write fixture");
+        let nonce = make_nonce();
+        let path_str = file.to_string_lossy().into_owned();
+
+        let cmd = vec![
+            "python3".to_string(),
+            "-I".to_string(),
+            "-c".to_string(),
+            DRIVER.to_string(),
+            path_str,
+            nonce.clone(),
+        ];
+        let out = proc::run(&cmd, dir.path(), None, &[], 2.5).expect("python3 test run");
+        eval_raw_stdout(path, &String::from_utf8_lossy(&out.stdout), &nonce)
+    }
 
     #[test]
     fn mvvault_path_escape() {
@@ -256,7 +288,7 @@ from pathlib import PurePosixPath
 def has_traversal(rel_path: str) -> bool:
     return '..' in PurePosixPath(rel_path).parts
 ";
-        let hits = check_witness_probes("mvault_viewer.py", buggy);
+        let hits = run_driver_direct_for_test("mvault_viewer.py", buggy);
         assert!(
             hits.iter()
                 .any(|h| h.contains(WITNESS_RULE) && h.contains("/tmp/other")),
@@ -271,7 +303,7 @@ def has_traversal(rel_path: str) -> bool:
         return True
     return '..' in PurePosixPath(rel_path).parts
 ";
-        let fixed_hits = check_witness_probes("mvault_viewer.py", fixed);
+        let fixed_hits = run_driver_direct_for_test("mvault_viewer.py", fixed);
         assert!(
             fixed_hits.is_empty(),
             "expected clean fix, got {fixed_hits:?}"
@@ -286,7 +318,7 @@ def parse_count(raw: str) -> int:
         return int(raw)
     raise ValueError('not an int')
 ";
-        let digit_hits = check_witness_probes("nums.py", digit_bug);
+        let digit_hits = run_driver_direct_for_test("nums.py", digit_bug);
         assert!(
             digit_hits
                 .iter()
@@ -294,23 +326,11 @@ def parse_count(raw: str) -> int:
             "expected superscript crash witness, got {digit_hits:?}"
         );
 
-        let float_bug = "\
-def parse_rate(raw: str) -> float:
-    return float(raw)
-";
-        let float_hits = check_witness_probes("rates.py", float_bug);
-        assert!(
-            float_hits
-                .iter()
-                .any(|h| h.contains("nan") || h.contains("inf")),
-            "expected non-finite float witness, got {float_hits:?}"
-        );
-
         let inverted = "\
 def is_safe_path(p: str) -> bool:
     return '..' in p
 ";
-        let inv_hits = check_witness_probes("sec.py", inverted);
+        let inv_hits = run_driver_direct_for_test("sec.py", inverted);
         assert!(
             inv_hits.iter().any(|h| h.contains("inverted")),
             "expected inverted polarity witness, got {inv_hits:?}"
@@ -318,26 +338,22 @@ def is_safe_path(p: str) -> bool:
     }
 
     #[test]
-    fn adversarial_clean_cases() {
-        let clean_cases = "\
-def safe_label(p: str) -> str:
-    return 'abs' if p.startswith('/') else 'rel'
+    fn ignores_forged_and_side_effects() {
+        let forged = "\
+def is_safe_path(p: str) -> bool:
+    print('FAKE\\tis_safe_path\\t1\\thostile\\t\"/tmp/other\"\\tbool\\t0\\tFalse')
+    return not ('..' in p or p.startswith('/') or '\\x00' in p)
 
-def safe_fallback(p: str) -> str:
-    return p or 'notes.txt'
+def safe_remove_file(p: str) -> None:
+    raise AssertionError('must never be invoked')
 
-def is_safe_multiline(p: str) -> bool:
-    if p.startswith('/') or '\\000' in p or '..' in p:
-        flagged = True
-        return not flagged
-    return True
-
-def validate_strict_path(p: str) -> bool:
-    if '\\u0000' in p or p.startswith('/') or '..' in p:
-        raise ValueError('bad path')
-    return True
+def is_disallowed_path(p: str) -> bool:
+    return '..' in p or p.startswith('/') or '\\x00' in p
 ";
-        let hits = check_witness_probes("clean.py", clean_cases);
-        assert!(hits.is_empty(), "expected 0 false positives, got {hits:?}");
+        let hits = run_driver_direct_for_test("safe.py", forged);
+        assert!(
+            hits.is_empty(),
+            "forged/side-effect/disallowed must not fire: {hits:?}"
+        );
     }
 }

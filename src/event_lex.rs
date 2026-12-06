@@ -4,6 +4,8 @@
 //! Python indentation) and `mate` indices linking closers to openers. Runs at ~160 MB/s
 //! and is shared by [`crate::hdc_clone`] and [`crate::scope_ssm`].
 
+use std::collections::HashMap;
+
 /// Source language supported by the structural lexer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub enum Lang {
@@ -274,7 +276,7 @@ fn match_keyword(lang: Lang, ident: &[u8]) -> Option<u8> {
 struct Emitter {
     out: Vec<Event>,
     stack: Vec<u32>,
-    names: Vec<u64>,
+    names: HashMap<u64, u16>,
     line: u32,
 }
 
@@ -347,13 +349,15 @@ impl Emitter {
             key ^= u64::from(byte);
             key = key.wrapping_mul(0x0100_0000_01b3);
         }
-        match self.names.iter().position(|&existing| existing == key) {
-            Some(pos) => pos as u16,
-            None => {
-                self.names.push(key);
-                (self.names.len() - 1) as u16
-            }
+        if let Some(&slot) = self.names.get(&key) {
+            return slot;
         }
+        if self.names.len() >= u16::MAX as usize {
+            return u16::MAX;
+        }
+        let next = self.names.len() as u16;
+        self.names.insert(key, next);
+        next
     }
 }
 
@@ -558,7 +562,7 @@ fn lex_identifier(bytes: &[u8], start: usize, lang: Lang, em: &mut Emitter) -> u
     {
         look += 1;
     }
-    while look < len && bytes[look] == b' ' {
+    while look < len && (bytes[look] == b' ' || bytes[look] == b'\t') {
         look += 1;
     }
     let is_call = look < len && bytes[look] == b'(';
@@ -745,14 +749,19 @@ fn skip_comment(bytes: &[u8], idx: usize, lang: Lang, em: &mut Emitter) -> usize
     pos
 }
 
-/// Lexes `src` into a structural event stream for `lang`.
+const MAX_LEX_BYTES: usize = 256 * 1024;
+
+/// Lexes `src` into a structural event stream for `lang` (capped at 256 KiB).
 pub fn lex_events(src: &str, lang: Lang) -> Vec<Event> {
+    if src.len() > MAX_LEX_BYTES {
+        return Vec::new();
+    }
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut em = Emitter {
         out: Vec::with_capacity(len / 3 + 8),
         stack: Vec::with_capacity(16),
-        names: Vec::with_capacity(32),
+        names: HashMap::with_capacity(32),
         line: 0,
     };
     let mut indents: Vec<usize> = Vec::new();

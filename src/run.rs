@@ -499,11 +499,6 @@ pub fn hook_violations(
             root, config, &targets, python, deadline, warnings,
         )?);
     }
-    if messages.len() > 1 {
-        let settled = crate::settle::net(&messages, 0);
-        warnings.extend(settled.advisory);
-        messages = settled.blocking;
-    }
     let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
     if !warn_rules.is_empty() {
         let mut kept = Vec::with_capacity(messages.len());
@@ -515,6 +510,11 @@ pub fn hook_violations(
             }
         }
         messages = kept;
+    }
+    if !messages.is_empty() {
+        let settled = crate::settle::net(&messages, 0);
+        warnings.extend(settled.advisory);
+        messages = settled.blocking;
     }
     if let Some(gd) = git_dir_for(root) {
         for target in &targets {

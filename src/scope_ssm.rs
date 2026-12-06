@@ -69,6 +69,15 @@ fn read_f32_le(bytes: &[u8], offset: &mut usize) -> Option<f32> {
     read_u32_le(bytes, offset).map(f32::from_bits)
 }
 
+fn read_ordered_band(bytes: &[u8], offset: &mut usize) -> Option<[f32; 2]> {
+    let low = read_f32_le(bytes, offset)?;
+    let high = read_f32_le(bytes, offset)?;
+    if !low.is_finite() || !high.is_finite() || low > high {
+        return None;
+    }
+    Some([low, high])
+}
+
 #[inline]
 fn hash_pair(left: u64, right: u64) -> u64 {
     mix_u64(
@@ -112,19 +121,26 @@ impl ScopeSsm {
         let mut bands = [[[0.6f32, 3.2f32]; 3]; 3];
         for lang_bands in &mut bands {
             for bucket in lang_bands {
-                bucket[0] = read_f32_le(bytes, &mut offset)?;
-                bucket[1] = read_f32_le(bytes, &mut offset)?;
+                *bucket = read_ordered_band(bytes, &mut offset)?;
             }
         }
 
         let mut bias = [0.0f32; VOCAB_SIZE];
         for slot in &mut bias {
-            *slot = read_f32_le(bytes, &mut offset)?;
+            let val = read_f32_le(bytes, &mut offset)?;
+            if !val.is_finite() {
+                return None;
+            }
+            *slot = val;
         }
 
         let mut scales = Vec::with_capacity(rows);
         for _ in 0..rows {
-            scales.push(read_f32_le(bytes, &mut offset)?);
+            let val = read_f32_le(bytes, &mut offset)?;
+            if !val.is_finite() || val < 0.0 {
+                return None;
+            }
+            scales.push(val);
         }
 
         let weight_count = rows.checked_mul(vocab)?;
@@ -211,6 +227,10 @@ impl ScopeSsm {
         let mut exit_count = 0usize;
 
         for (idx, event) in events.iter().enumerate() {
+            let tok = event.ty as usize;
+            if tok >= VOCAB_SIZE {
+                return None;
+            }
             let mut logits = self.bias;
             let active = Self::active_rows(&state, &mut rows);
             for &row in &rows[..active] {
@@ -224,7 +244,7 @@ impl ScopeSsm {
 
             let max_z = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let sum_exp: f32 = logits.iter().map(|&z| (z - max_z).exp()).sum();
-            let log_prob = logits[event.ty as usize] - max_z - sum_exp.ln();
+            let log_prob = logits[tok] - max_z - sum_exp.ln();
             let bits = f64::from(-log_prob / std::f32::consts::LN_2);
             total_bits += bits;
 
@@ -234,7 +254,7 @@ impl ScopeSsm {
             }
 
             state.step(event);
-            self.step_ema(event.ty as usize, &mut ema_logits);
+            self.step_ema(tok, &mut ema_logits);
         }
 
         let mean_bits = (total_bits / events.len() as f64) as f32;
@@ -271,11 +291,17 @@ pub fn embedded_scope_ssm() -> Option<&'static ScopeSsm> {
     EMBEDDED_MODEL.as_ref()
 }
 
-/// Advisory shadow signal flagging functions outside the two-sided human conformal band.
+/// Advisory shadow signal flagging Python functions outside the calibrated conformal band.
+///
+/// Rust and Python mid-size bucket (`26..=60` SLOC) abstain until language-aware span extraction
+/// recalibrates those bands cleanly.
 pub fn check_scope_ssm_shadow(path: &str, text: &str) -> Vec<String> {
     let Some(lang) = Lang::from_path(path) else {
         return Vec::new();
     };
+    if lang != Lang::Py {
+        return Vec::new();
+    }
     let Some(model) = embedded_scope_ssm() else {
         return Vec::new();
     };
@@ -283,7 +309,7 @@ pub fn check_scope_ssm_shadow(path: &str, text: &str) -> Vec<String> {
     let lines = py::splitlines(text, false);
     let mut notes = Vec::new();
     for (shape, body_lines) in extract_function_bodies(&lines) {
-        if shape.sloc < MIN_SHADOW_SLOC {
+        if shape.sloc < MIN_SHADOW_SLOC || (26..=60).contains(&shape.sloc) {
             continue;
         }
         let body = body_lines.join("\n");

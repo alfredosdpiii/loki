@@ -15,6 +15,7 @@ pub const SKETCH_BITS: usize = 1024;
 pub const SKETCH_WORDS: usize = SKETCH_BITS / 64;
 
 const MIN_CLONE_SLOC: usize = 10;
+const MIN_DISTINCT_FEATURES: usize = 24;
 const HDC_CLONE_THRESHOLD: f32 = 0.88;
 
 #[inline]
@@ -188,16 +189,23 @@ pub fn extract_features(events: &[Event], lang: Lang, out: &mut Vec<u64>) {
     }
 }
 
-/// Computes the 1024-bit HDC signature for a single function body.
-pub fn function_signature(body: &str, lang: Lang) -> [u64; SKETCH_WORDS] {
+/// Computes the 1024-bit HDC signature and distinct feature count for a function body.
+pub fn function_signature_with_support(body: &str, lang: Lang) -> ([u64; SKETCH_WORDS], usize) {
     let events = lex_events(body, lang);
     let mut feats = Vec::with_capacity(events.len() * 2);
     extract_features(&events, lang, &mut feats);
     let mut acc = SignSketch::default();
-    for feat in feats {
+    for &feat in &feats {
         acc.add(feat, 1);
     }
-    acc.signature()
+    feats.sort_unstable();
+    feats.dedup();
+    (acc.signature(), feats.len())
+}
+
+/// Computes the 1024-bit HDC signature for a single function body.
+pub fn function_signature(body: &str, lang: Lang) -> [u64; SKETCH_WORDS] {
+    function_signature_with_support(body, lang).0
 }
 
 /// Detects near-duplicate functions inside a single file using 1024-bit HDC sign sketches.
@@ -217,7 +225,11 @@ pub fn find_hdc_clones(path: &str, text: &str) -> Vec<String> {
             continue;
         }
         let joined = body_lines.join("\n");
-        sketches.push((shape.name, shape.line, function_signature(&joined, lang)));
+        let (sig, distinct) = function_signature_with_support(&joined, lang);
+        if distinct < MIN_DISTINCT_FEATURES {
+            continue;
+        }
+        sketches.push((shape.name, shape.line, sig));
     }
 
     let mut findings = Vec::new();
