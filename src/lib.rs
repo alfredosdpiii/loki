@@ -1051,6 +1051,31 @@ fn handle_preview_error(
     Ok(false)
 }
 
+fn defer_preview_obligations(
+    root: &Path,
+    paths: &[String],
+    violations: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(gd) = run::git_dir_for(root) else {
+        return;
+    };
+    let primary = paths.first().map_or("", String::as_str);
+    let mut ledger = obligations::ObligationLedger::load(&gd);
+    if violations.is_empty() && !ledger.open.iter().any(|ob| ob.file == primary) {
+        return;
+    }
+    let verdict = ledger.admit(primary, violations);
+    let _ = ledger.save(&gd);
+    for ob in verdict.deferred {
+        warnings.push(format!("{} (deferred obligation)", ob.message));
+    }
+    *violations = verdict.deny;
+    if violations.iter().all(|v| v == HYGIENE_RETRY) {
+        violations.clear();
+    }
+}
+
 /// `preview_violations`: net-new findings in the previewed content.
 pub fn preview_violations(
     root: &Path,
@@ -1089,6 +1114,7 @@ pub fn preview_violations(
     {
         return Ok(violations);
     }
+    defer_preview_obligations(root, paths, &mut violations, warnings);
     violations.truncate(MAX_VIOLATIONS);
     Ok(violations)
 }

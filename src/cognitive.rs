@@ -30,6 +30,10 @@ const MIN_INDIRECTION_HOPS: usize = 2;
 const MAX_TINY_MODULE_SLOC: usize = 80;
 const MIN_TINY_SIBLINGS: usize = 4;
 const MAX_SIBLING_SCAN: usize = 64;
+const MAX_CONDUCTANCE_FILES: usize = 32;
+const MAX_CONDUCTANCE_THRESHOLD: f64 = 0.50;
+const MAX_MERGED_SLOC: usize = 600;
+const SHARED_KERNEL_FAN_IN: usize = 4;
 
 /// 3-part cognitive load summary for one function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,13 +202,16 @@ fn check_shallow_module(
 fn parse_py_import(trimmed: &str) -> Option<String> {
     if let Some(rest) = trimmed.strip_prefix("from ") {
         let target = rest.split_whitespace().next()?;
-        let root = target.trim_start_matches('.').split('.').next()?;
-        return Some(root.to_string());
+        if target.starts_with('.') {
+            return None;
+        }
+        let root = target.split('.').next()?;
+        return (root != "__future__").then(|| root.to_string());
     }
     let rest = trimmed.strip_prefix("import ")?;
     let target = rest.split([',', ' ']).next()?;
     let root = target.split('.').next()?;
-    Some(root.to_string())
+    (root != "__future__").then(|| root.to_string())
 }
 
 fn parse_import_module(lang: Lang, line: &str) -> Option<String> {
@@ -459,11 +466,17 @@ pub fn check_package_fragmentation(
     if !(1..=MAX_TINY_MODULE_SLOC).contains(&sloc) {
         return None;
     }
-    let tiny_siblings = std::fs::read_dir(target.parent()?)
+    let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(target.parent()?)
         .ok()?
         .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path != &target)
+        .collect();
+    candidates.sort();
+    let tiny_siblings = candidates
+        .into_iter()
         .take(MAX_SIBLING_SCAN)
-        .filter(|entry| is_tiny_sibling_module(&entry.path(), &target, lang))
+        .filter(|path| is_tiny_sibling_module(path, &target, lang))
         .count();
     if tiny_siblings < MIN_TINY_SIBLINGS {
         return None;
@@ -475,6 +488,184 @@ pub fn check_package_fragmentation(
             "into an existing module instead of creating another small sibling file.",
         ),
         rel, sloc, tiny_siblings, MAX_TINY_MODULE_SLOC,
+    ))
+}
+
+struct ModuleNode {
+    file_name: String,
+    sloc: usize,
+    defs: BTreeSet<String>,
+    refs: BTreeSet<String>,
+}
+
+fn extract_py_def_name(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("def ")
+        .or_else(|| trimmed.strip_prefix("async def "))
+        .or_else(|| trimmed.strip_prefix("class "))?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (name.len() >= 3 && !name.starts_with("__")).then_some(name)
+}
+
+fn extract_py_defs_and_refs(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut defs = BTreeSet::new();
+    let mut refs = BTreeSet::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = extract_py_def_name(trimmed) {
+            defs.insert(name);
+            continue;
+        }
+        let tokens = trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|tok| tok.len() >= 3 && !tok.starts_with("__"));
+        refs.extend(tokens.map(str::to_string));
+    }
+    (defs, refs)
+}
+
+fn is_package_py_file(path: &Path) -> bool {
+    path.is_file()
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.ends_with(".py") && !n.starts_with("__") && !crate::testgate::is_test_path(n)
+        })
+}
+
+fn collect_package_modules(
+    root: &Path,
+    rel: &str,
+    after: &str,
+) -> Option<(usize, Vec<ModuleNode>)> {
+    let target = root.join(rel);
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(target.parent()?)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_package_py_file(path))
+        .collect();
+    if !paths.contains(&target) {
+        paths.push(target.clone());
+    }
+    paths.sort();
+    paths.truncate(MAX_CONDUCTANCE_FILES);
+
+    let target_idx = paths.iter().position(|path| path == &target)?;
+    let nodes = paths
+        .into_iter()
+        .filter_map(|path| {
+            let file_name = path.file_name()?.to_str()?.to_string();
+            let src = if path == target {
+                after.to_string()
+            } else {
+                std::fs::read_to_string(&path).unwrap_or_default()
+            };
+            let (defs, refs) = extract_py_defs_and_refs(&src);
+            Some(ModuleNode {
+                file_name,
+                sloc: count_source_sloc(&src),
+                defs,
+                refs,
+            })
+        })
+        .collect();
+    Some((target_idx, nodes))
+}
+
+fn build_coupling_matrix(nodes: &[ModuleNode]) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
+    let count = nodes.len();
+    let mut cross = vec![vec![0usize; count]; count];
+    let mut internal = vec![0usize; count];
+    let mut fan_in = vec![0usize; count];
+    for i in 0..count {
+        internal[i] = nodes[i]
+            .defs
+            .iter()
+            .filter(|d| nodes[i].refs.contains(*d))
+            .count();
+        for j in 0..count {
+            if i == j {
+                continue;
+            }
+            let hits = nodes[j]
+                .defs
+                .iter()
+                .filter(|d| nodes[i].refs.contains(*d))
+                .count();
+            if hits > 0 {
+                cross[i][j] += hits;
+                cross[j][i] += hits;
+                fan_in[j] += 1;
+            }
+        }
+    }
+    (cross, internal, fan_in)
+}
+
+fn best_merge_neighbor<'a>(
+    idx: usize,
+    nodes: &'a [ModuleNode],
+    cross: &[Vec<usize>],
+    vols: &[usize],
+) -> Option<&'a str> {
+    let total_edges = (vols.iter().sum::<usize>() / 2) as i64;
+    let vol_self = vols[idx] as i64;
+    (0..nodes.len())
+        .filter(|&j| {
+            j != idx && cross[idx][j] > 0 && nodes[idx].sloc + nodes[j].sloc <= MAX_MERGED_SLOC
+        })
+        .filter_map(|j| {
+            let gain = 2 * total_edges * (cross[idx][j] as i64) - vol_self * (vols[j] as i64);
+            (gain > 0).then_some((gain, nodes[j].file_name.as_str()))
+        })
+        .max_by_key(|(gain, _)| *gain)
+        .map(|(_, name)| name)
+}
+
+/// Graph conductance `phi(M)` + local Newman modularity `delta-Q(A, B)` check.
+/// Flags over-split Python modules (`phi > 0.50`, not a shared kernel with `fan_in >= 4`)
+/// and names the strongest cohesive sibling merge target.
+pub fn check_module_conductance(root: &Path, rel: &str, after: &str) -> Option<String> {
+    if !rel.ends_with(".py") || crate::testgate::is_test_path(rel) {
+        return None;
+    }
+    let file_name = Path::new(rel).file_name()?.to_str()?;
+    if is_exempt_small_module(file_name) {
+        return None;
+    }
+    let (idx, nodes) = collect_package_modules(root, rel, after)?;
+    if nodes.len() < 3 {
+        return None;
+    }
+    let (cross, internal, fan_in) = build_coupling_matrix(&nodes);
+    if fan_in[idx] >= SHARED_KERNEL_FAN_IN {
+        return None;
+    }
+    let vols: Vec<usize> = (0..nodes.len())
+        .map(|i| 2 * internal[i] + cross[i].iter().sum::<usize>())
+        .collect();
+    let cut: usize = cross[idx].iter().sum();
+    let denom = vols[idx].min(vols.iter().sum::<usize>().saturating_sub(vols[idx]));
+    if cut == 0 || denom == 0 {
+        return None;
+    }
+    let phi = cut as f64 / denom as f64;
+    if phi <= MAX_CONDUCTANCE_THRESHOLD {
+        return None;
+    }
+    let neighbor = best_merge_neighbor(idx, &nodes, &cross, &vols)?;
+    Some(format!(
+        concat!(
+            "{}:1: loki/module-conductance: module boundary conductance is {:.2} (>0.50) ",
+            "with strongest coupling to `{}` (delta-Q > 0) | Fix: fold `{}` into `{}` ",
+            "to form a deeper cohesive module.",
+        ),
+        rel, phi, neighbor, file_name, neighbor,
     ))
 }
 
@@ -598,5 +789,34 @@ mod tests {
         let edit_existing =
             check_package_fragmentation(dir.path(), "pkg/a.py", "x = 1\n", new_small);
         assert!(edit_existing.is_none());
+    }
+
+    #[test]
+    fn conductance_names_merge_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(&pkg).expect("mkdir");
+        let cache_src = concat!(
+            "def read_cache():\n    return load_entry(make_key())\n",
+            "def write_cache():\n    return save_entry(make_key())\n",
+        );
+        std::fs::write(pkg.join("cache.py"), cache_src).expect("write cache");
+        let lexer_src = concat!(
+            "def scan_a():\n    return scan_b()\n",
+            "def scan_b():\n    return scan_a()\n",
+        );
+        std::fs::write(pkg.join("lexer.py"), lexer_src).expect("write lexer");
+        let store = concat!(
+            "def make_key():\n    return 1\n",
+            "def load_entry(k):\n    return k\n",
+            "def save_entry(k):\n    return k\n",
+        );
+        std::fs::write(pkg.join("cachestore.py"), store).expect("write store");
+        let hit = check_module_conductance(dir.path(), "pkg/cachestore.py", store);
+        assert!(
+            hit.as_deref()
+                .is_some_and(|m| m.contains("loki/module-conductance:") && m.contains("cache.py")),
+            "{hit:?}"
+        );
     }
 }

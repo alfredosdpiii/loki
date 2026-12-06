@@ -351,33 +351,83 @@ fn is_anchored_name(name: &str) -> bool {
     name == "main" || name.starts_with("test_") || (name.starts_with("__") && name.ends_with("__"))
 }
 
-fn is_cycle_anchor(
-    idx: usize,
+struct SccState {
+    next_index: usize,
+    index: Vec<Option<usize>>,
+    lowlink: Vec<usize>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    anchors: Vec<bool>,
+}
+
+fn pop_scc_anchor(state: &mut SccState, root: usize, self_loop: bool) {
+    let mut member_count = 0usize;
+    let mut min_member = root;
+    while let Some(popped) = state.stack.pop() {
+        state.on_stack[popped] = false;
+        member_count += 1;
+        min_member = min_member.min(popped);
+        if popped == root {
+            break;
+        }
+    }
+    if member_count > 1 || self_loop {
+        state.anchors[min_member] = true;
+    }
+}
+
+fn tarjan_visit(
+    node: usize,
     fns: &[ParsedFn],
     name_to_idx: &BTreeMap<String, usize>,
     transparent: &[bool],
-) -> bool {
-    let mut visited = vec![false; fns.len()];
-    let mut stack = vec![idx];
-    let mut min_idx = idx;
-    let mut reaches_self = false;
+    state: &mut SccState,
+) {
+    let my_idx = state.next_index;
+    state.next_index += 1;
+    state.index[node] = Some(my_idx);
+    state.lowlink[node] = my_idx;
+    state.stack.push(node);
+    state.on_stack[node] = true;
 
-    while let Some(cur) = stack.pop() {
-        for callee in &fns[cur].callees {
-            let Some(&next) = name_to_idx.get(callee) else {
-                continue;
-            };
-            if next == idx {
-                reaches_self = true;
-            }
-            if transparent[next] && !visited[next] {
-                visited[next] = true;
-                min_idx = min_idx.min(next);
-                stack.push(next);
-            }
+    let mut self_loop = false;
+    for callee in &fns[node].callees {
+        let Some(&next) = name_to_idx.get(callee).filter(|&&idx| transparent[idx]) else {
+            continue;
+        };
+        self_loop |= next == node;
+        if state.index[next].is_none() {
+            tarjan_visit(next, fns, name_to_idx, transparent, state);
+            state.lowlink[node] = state.lowlink[node].min(state.lowlink[next]);
+        } else if state.on_stack[next] {
+            state.lowlink[node] = state.lowlink[node].min(state.index[next].unwrap_or(my_idx));
         }
     }
-    reaches_self && min_idx == idx
+
+    if state.lowlink[node] == my_idx {
+        pop_scc_anchor(state, node, self_loop);
+    }
+}
+
+fn tarjan_cycle_anchors(
+    fns: &[ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    transparent: &[bool],
+) -> Vec<bool> {
+    let mut state = SccState {
+        next_index: 0,
+        index: vec![None; fns.len()],
+        lowlink: vec![0; fns.len()],
+        on_stack: vec![false; fns.len()],
+        stack: Vec::new(),
+        anchors: vec![false; fns.len()],
+    };
+    for node in 0..fns.len() {
+        if transparent[node] && state.index[node].is_none() {
+            tarjan_visit(node, fns, name_to_idx, transparent, &mut state);
+        }
+    }
+    state.anchors
 }
 
 fn fold_cc(
@@ -448,9 +498,10 @@ fn compute_transparency(
                 && (f.cut > TRANSPARENT_CUT_THRESHOLD || f.sloc <= TRANSPARENT_MICRO_SLOC)
         })
         .collect();
-    for i in 0..fns.len() {
-        if transparent[i] && is_cycle_anchor(i, fns, name_to_idx, &transparent) {
-            transparent[i] = false;
+    let anchors = tarjan_cycle_anchors(fns, name_to_idx, &transparent);
+    for (slot, anchored) in transparent.iter_mut().zip(anchors) {
+        if anchored {
+            *slot = false;
         }
     }
     (in_degree, transparent)
@@ -545,17 +596,17 @@ fn read_sibling_python_sources(root: &Path, path: &str) -> Vec<String> {
     let Some(entries) = target.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
         return Vec::new();
     };
-    let mut sources = Vec::new();
-    for entry in entries.flatten().take(MAX_GAUGE_SIBLINGS) {
-        let sib = entry.path();
-        if !is_sibling_python_file(&sib, &target) {
-            continue;
-        }
-        if let Ok(src) = std::fs::read_to_string(&sib) {
-            sources.push(src);
-        }
-    }
-    sources
+    let mut candidates: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|sib| is_sibling_python_file(sib, &target))
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .take(MAX_GAUGE_SIBLINGS)
+        .filter_map(|sib| std::fs::read_to_string(sib).ok())
+        .collect()
 }
 
 /// Single-file gauge-invariant complexity check.

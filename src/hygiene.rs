@@ -1051,7 +1051,6 @@ fn is_preview_complexity_rule(note: &str) -> bool {
         || note.contains(": loki/shallow-module:")
         || note.contains(": loki/cognitive-load:")
         || note.contains(": loki/concept-overload:")
-        || note.contains(": loki/package-fragmentation:")
 }
 
 fn net_new_complexity_preview(
@@ -1079,12 +1078,7 @@ fn net_new_complexity_preview(
         found.retain(|note| is_preview_complexity_rule(note));
         found
     };
-    let mut after_notes = collect(after);
-    if let Some(dir) = root
-        && let Some(frag) = crate::cognitive::check_package_fragmentation(dir, name, before, after)
-    {
-        after_notes.push(frag);
-    }
+    let after_notes = collect(after);
     if after_notes.is_empty() || before.is_empty() {
         return after_notes;
     }

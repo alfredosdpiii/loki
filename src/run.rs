@@ -183,7 +183,7 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 18] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 17] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -201,7 +201,6 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 18] = [
     ": loki/shallow-module:",
     ": loki/cognitive-load:",
     ": loki/concept-overload:",
-    ": loki/package-fragmentation:",
 ];
 
 fn is_tier0_note(note: &str) -> bool {
@@ -326,7 +325,10 @@ fn collect_written_hygiene(
                 before.as_deref().unwrap_or(""),
                 &after,
             ) {
-                notes.push(frag);
+                warnings.push(frag);
+            }
+            if let Some(cond) = crate::cognitive::check_module_conductance(root, rel, &after) {
+                warnings.push(cond);
             }
             notes.extend(crate::cc_gauge::check_cc_gauge_in_package(
                 root,
