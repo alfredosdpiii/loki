@@ -37,6 +37,8 @@ const SHARED_KERNEL_FAN_IN: usize = 4;
 const MIN_GRAB_BAG_FILE_SLOC: usize = 250;
 const MIN_SUBSYSTEM_SLOC: usize = 40;
 const MIN_DISCONNECTED_SUBSYSTEMS: usize = 3;
+const MONOLITHIC_TEST_SLOC: usize = 400;
+const MIN_PROD_MODULES_FOR_TEST_SPLIT: usize = 5;
 
 /// 3-part cognitive load summary for one function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -798,6 +800,143 @@ pub fn check_file_grab_bag(rel: &str, source: &str) -> Option<String> {
     ))
 }
 
+fn is_base_layer_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "errors" | "types" | "models" | "model" | "values" | "nodes" | "consts" | "syntax" | "ast"
+    )
+}
+
+fn parse_sibling_from_import(trimmed: &str, pkg_name: &str) -> Option<(String, Vec<String>)> {
+    let rest = trimmed.strip_prefix("from ")?;
+    let (mod_part, sym_part) = rest.split_once(" import ")?;
+    let mod_trimmed = mod_part.trim();
+    let stem = if let Some(rel) = mod_trimmed.strip_prefix('.') {
+        (!rel.is_empty() && !rel.contains('.')).then_some(rel)?
+    } else {
+        let sub = mod_trimmed.strip_prefix(&format!("{pkg_name}."))?;
+        (!sub.is_empty() && !sub.contains('.')).then_some(sub)?
+    };
+    let syms: Vec<String> = sym_part
+        .trim_matches(|c| c == '(' || c == ')')
+        .split(',')
+        .filter_map(|s| {
+            let name = s.split(" as ").next()?.trim();
+            (!name.is_empty() && name != "*").then(|| name.to_string())
+        })
+        .collect();
+    (!syms.is_empty()).then(|| (stem.to_string(), syms))
+}
+
+fn sibling_imports_map(source: &str, pkg_name: &str) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in source.lines() {
+        if let Some((stem, syms)) = parse_sibling_from_import(line.trim(), pkg_name) {
+            map.entry(stem).or_default().extend(syms);
+        }
+    }
+    map
+}
+
+/// Flags importing a single helper symbol across peer layers (`cache.py -> validate.py`) when
+/// both modules already share a common lower-layer sibling (e.g. `pipefile.py`).
+pub fn check_stray_layer_import(root: &Path, rel: &str, after: &str) -> Vec<String> {
+    if !rel.ends_with(".py") || crate::testgate::is_test_path(rel) {
+        return Vec::new();
+    }
+    let target = root.join(rel);
+    let Some(dir) = target.parent() else {
+        return Vec::new();
+    };
+    let Some(pkg_name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let own_imports = sibling_imports_map(after, pkg_name);
+    let mut findings = Vec::new();
+
+    for (peer, syms) in &own_imports {
+        if syms.len() != 1 || is_base_layer_stem(peer) {
+            continue;
+        }
+        let Ok(peer_src) = std::fs::read_to_string(dir.join(format!("{peer}.py"))) else {
+            continue;
+        };
+        let peer_imports = sibling_imports_map(&peer_src, pkg_name);
+        let shared = own_imports
+            .keys()
+            .find(|k| *k != peer && peer_imports.contains_key(*k));
+        if let Some(base) = shared {
+            let msg = format!(
+                concat!(
+                    "{}:1: loki/stray-layer-import: imports single symbol `{}` across peer ",
+                    "module `{}.py` while both depend on `{}.py` | Fix: move `{}` into `{}.py` ",
+                    "or a shared lower layer.",
+                ),
+                rel, syms[0], peer, base, syms[0], base,
+            );
+            findings.push(msg);
+        }
+    }
+    findings
+}
+
+fn count_py_files_in(dir: &Path, want_tests: bool) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.ends_with(".py")
+                        && !n.starts_with("__")
+                        && crate::testgate::is_test_path(n) == want_tests
+                })
+        })
+        .count()
+}
+
+/// Advisory check flagging a single monolithic (`> 400` SLOC) test file covering a multi-module
+/// (`>= 5` production files) Python codebase.
+pub fn check_monolithic_test_file(root: &Path, rel: &str, after: &str) -> Option<String> {
+    if !rel.ends_with(".py") || !crate::testgate::is_test_path(rel) {
+        return None;
+    }
+    let sloc = count_source_sloc(after);
+    if sloc <= MONOLITHIC_TEST_SLOC {
+        return None;
+    }
+    let target = root.join(rel);
+    let test_dir = target.parent()?;
+    if count_py_files_in(test_dir, true) > 1 {
+        return None;
+    }
+    let prod_count: usize = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.') && !crate::testgate::is_test_path(n))
+        })
+        .map(|pkg| count_py_files_in(&pkg, false))
+        .sum();
+    if prod_count < MIN_PROD_MODULES_FOR_TEST_SPLIT {
+        return None;
+    }
+    Some(format!(
+        concat!(
+            "{}:1: loki/monolithic-test-file: single {}-SLOC test file covers {} production ",
+            "modules | Fix: split tests by subsystem and add negative/corrupt-input edge cases.",
+        ),
+        rel, sloc, prod_count,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,6 +1103,46 @@ mod tests {
             hit.as_deref()
                 .is_some_and(|m| m.contains("loki/file-grab-bag:") && m.contains("3 disconnected")),
             "{hit:?}"
+        );
+    }
+
+    #[test]
+    fn flags_stray_import_and_big_test() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("piperun");
+        let tests = dir.path().join("tests");
+        std::fs::create_dir_all(&pkg).expect("mkdir pkg");
+        std::fs::create_dir_all(&tests).expect("mkdir tests");
+        for name in [
+            "pipefile.py",
+            "lexer.py",
+            "expr.py",
+            "interp.py",
+            "runner.py",
+        ] {
+            std::fs::write(pkg.join(name), "def run():\n    return 1\n").expect("write");
+        }
+        std::fs::write(
+            pkg.join("validate.py"),
+            "from .pipefile import Task\ndef declared_names(t):\n    return []\n",
+        )
+        .expect("write validate");
+        let cache = "from .pipefile import Task\nfrom .validate import declared_names\n";
+        let stray = check_stray_layer_import(dir.path(), "piperun/cache.py", cache);
+        assert!(
+            stray
+                .iter()
+                .any(|m| m.contains("loki/stray-layer-import:") && m.contains("pipefile.py")),
+            "{stray:?}"
+        );
+
+        let big_test = "def test_case():\n    assert True\n".repeat(210);
+        std::fs::write(tests.join("test_all.py"), &big_test).expect("write test");
+        let mono = check_monolithic_test_file(dir.path(), "tests/test_all.py", &big_test);
+        assert!(
+            mono.as_deref()
+                .is_some_and(|m| m.contains("loki/monolithic-test-file:")),
+            "{mono:?}"
         );
     }
 }

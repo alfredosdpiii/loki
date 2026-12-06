@@ -642,6 +642,125 @@ pub fn check_loose_python_types(
     out
 }
 
+fn is_mutator_method_name(name: &str) -> bool {
+    if name.starts_with("__") {
+        return true;
+    }
+    const PREFIXES: [&str; 13] = [
+        "set_",
+        "with_",
+        "add_",
+        "register_",
+        "reset",
+        "clear",
+        "update",
+        "init",
+        "setup",
+        "configure",
+        "load",
+        "bind",
+        "parse",
+    ];
+    let bare = name.trim_start_matches('_');
+    PREFIXES.iter().any(|p| bare.starts_with(p))
+        || matches!(
+            bare,
+            "advance" | "consume" | "next" | "push" | "pop" | "emit" | "write" | "open" | "close"
+        )
+}
+
+fn extract_self_assigned_attr(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("self.")?;
+    let attr: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let after = rest[attr.len()..].trim_start();
+    let is_assign = after.starts_with('=') && !after.starts_with("==");
+    (!attr.is_empty() && is_assign).then_some(attr)
+}
+
+fn flush_mutable_method(
+    out: &mut BTreeMap<String, (usize, Vec<String>)>,
+    current: &mut Option<(String, usize, usize, BTreeSet<String>)>,
+) {
+    let Some((name, line, _, attrs)) = current.take() else {
+        return;
+    };
+    if attrs.len() >= 3 && !is_mutator_method_name(&name) {
+        out.insert(name, (line, attrs.into_iter().collect()));
+    }
+}
+
+fn parse_def_name(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("def ")
+        .or_else(|| trimmed.strip_prefix("async def "))?;
+    Some(rest.split('(').next().unwrap_or("").trim().to_string())
+}
+
+fn collect_mutable_call_methods(text: &str) -> BTreeMap<String, (usize, Vec<String>)> {
+    let mut out = BTreeMap::new();
+    let mut current: Option<(String, usize, usize, BTreeSet<String>)> = None;
+    for (idx, raw) in py::splitlines(text, false).into_iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if let Some(name) = parse_def_name(trimmed) {
+            flush_mutable_method(&mut out, &mut current);
+            current = (indent > 0).then(|| (name, idx + 1, indent, BTreeSet::new()));
+            continue;
+        }
+        let Some((_, _, method_indent, ref mut attrs)) = current else {
+            continue;
+        };
+        if indent <= method_indent {
+            flush_mutable_method(&mut out, &mut current);
+        } else if let Some(attr) = extract_self_assigned_attr(trimmed) {
+            attrs.insert(attr);
+        }
+    }
+    flush_mutable_method(&mut out, &mut current);
+    out
+}
+
+/// Flags non-mutator methods that overwrite `>= 3` distinct `self.<attr>` fields per call
+/// (scratchpad state on `self` instead of explicit parameters or a local context).
+pub fn check_mutable_call_state(
+    relative: &str,
+    before: &str,
+    after: &str,
+) -> Vec<DataModelFinding> {
+    if !relative.ends_with(".py") || is_test_path(relative) {
+        return Vec::new();
+    }
+    let old = collect_mutable_call_methods(before);
+    let mut out = Vec::new();
+    for (method, (line, attrs)) in collect_mutable_call_methods(after) {
+        if old.contains_key(&method) {
+            continue;
+        }
+        let joined = attrs.join(", ");
+        let message = format!(
+            concat!(
+                "`{}` overwrites {} `self` fields per call ({}) | Fix: pass per-call state ",
+                "as parameters or a short-lived local context instead of mutating `self`.",
+            ),
+            method,
+            attrs.len(),
+            joined,
+        );
+        out.push(DataModelFinding {
+            line,
+            rule: "loki/mutable-call-state",
+            message,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +907,27 @@ def eval_c(val: object) -> object:
             "{hits:?}"
         );
         assert!(check_loose_python_types("eval.py", src, src).is_empty());
+    }
+
+    #[test]
+    fn flags_mutable_per_call_self_state() {
+        let src = "\
+class TaskChecker:
+    def __init__(self):
+        self.in_requires = False
+        self.body = []
+        self.declared = set()
+
+    def _check_body(self, body, declared):
+        self.in_requires = True
+        self.body = body
+        self.declared = declared
+        return len(self.body)
+";
+        let hits = check_mutable_call_state("validate.py", "", src);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].rule, "loki/mutable-call-state");
+        assert!(hits[0].message.contains("_check_body"), "{hits:?}");
+        assert!(check_mutable_call_state("validate.py", src, src).is_empty());
     }
 }

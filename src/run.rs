@@ -183,7 +183,7 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 22] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 23] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -192,6 +192,7 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 22] = [
     ": loki/untyped-object-signature:",
     ": loki/python-cast-dodge:",
     ": loki/mixed-raw-parsed-field:",
+    ": loki/mutable-call-state:",
     ": loki/file-fragmentation:",
     ": loki/unwired-function:",
     ": loki/trivial-wrapper:",
@@ -338,7 +339,20 @@ fn collect_written_hygiene(
             if let Some(grab) = crate::cognitive::check_file_grab_bag(rel, &after) {
                 notes.push(grab);
             }
+            warnings.extend(crate::cognitive::check_stray_layer_import(
+                root, rel, &after,
+            ));
+            if let Some(mono) = crate::cognitive::check_monolithic_test_file(root, rel, &after) {
+                warnings.push(mono);
+            }
             for f in crate::datamodel::check_loose_python_types(
+                rel,
+                before.as_deref().unwrap_or(""),
+                &after,
+            ) {
+                notes.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
+            }
+            for f in crate::datamodel::check_mutable_call_state(
                 rel,
                 before.as_deref().unwrap_or(""),
                 &after,
