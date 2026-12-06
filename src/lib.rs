@@ -896,7 +896,7 @@ fn preview_hygiene(
 
     let level = hygiene::level(std::env::var(hygiene::HYGIENE_ENV).ok().as_deref(), config);
     let (gaps, mut notes): (Vec<String>, Vec<String>) =
-        hygiene::previewed(changes, level, deadline)
+        hygiene::previewed_in(root, changes, level, deadline)
             .into_iter()
             .partition(|note| note.starts_with(run::NOT_CHECKED));
     notes.extend(symbol_notes);

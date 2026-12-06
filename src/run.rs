@@ -183,7 +183,7 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 17] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 18] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -201,6 +201,7 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 17] = [
     ": loki/shallow-module:",
     ": loki/cognitive-load:",
     ": loki/concept-overload:",
+    ": loki/package-fragmentation:",
 ];
 
 fn is_tier0_note(note: &str) -> bool {
@@ -319,7 +320,16 @@ fn collect_written_hygiene(
             warnings.extend(crate::scope_ssm::check_scope_ssm_shadow(rel, &after));
             warnings.extend(crate::verifier_lock::check_mdl_boilerplate(rel, &after));
             notes.extend(crate::cognitive::check_cognitive_load(rel, &after));
-            notes.extend(crate::cc_gauge::check_cc_gauge(
+            if let Some(frag) = crate::cognitive::check_package_fragmentation(
+                root,
+                rel,
+                before.as_deref().unwrap_or(""),
+                &after,
+            ) {
+                notes.push(frag);
+            }
+            notes.extend(crate::cc_gauge::check_cc_gauge_in_package(
+                root,
                 rel,
                 &after,
                 crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,

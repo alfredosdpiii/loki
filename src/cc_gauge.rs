@@ -13,10 +13,12 @@
 
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::LazyLock;
 
 const TRANSPARENT_CUT_THRESHOLD: usize = 3;
 const TRANSPARENT_MICRO_SLOC: usize = 6;
+const MAX_GAUGE_SIBLINGS: usize = 32;
 pub const DEFAULT_GAUGE_CC_LIMIT: usize = 12;
 
 static PY_DEF_RE: LazyLock<Option<Regex>> =
@@ -406,27 +408,37 @@ fn fold_cc(
     total
 }
 
-/// Computes gauge-invariant complexity for every Python function in `source`.
-pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
-    let fns = parse_py_functions(source);
-    if fns.is_empty() {
-        return Vec::new();
-    }
-
+fn build_name_index(fns: &[ParsedFn], primary_count: usize) -> BTreeMap<String, usize> {
     let mut name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, f) in fns.iter().enumerate() {
-        name_to_idx.entry(f.name.clone()).or_insert(i);
+    for (idx, func) in fns.iter().take(primary_count).enumerate() {
+        name_to_idx.entry(func.name.clone()).or_insert(idx);
     }
+    let mut sibling_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for func in fns.iter().skip(primary_count) {
+        *sibling_counts.entry(func.name.as_str()).or_insert(0) += 1;
+    }
+    for (offset, func) in fns.iter().skip(primary_count).enumerate() {
+        if sibling_counts.get(func.name.as_str()).copied() == Some(1) {
+            name_to_idx
+                .entry(func.name.clone())
+                .or_insert(primary_count + offset);
+        }
+    }
+    name_to_idx
+}
 
+fn compute_transparency(
+    fns: &[ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+) -> (Vec<usize>, Vec<bool>) {
     let mut in_degree = vec![0usize; fns.len()];
-    for f in &fns {
-        for callee in &f.callees {
+    for func in fns {
+        for callee in &func.callees {
             if let Some(&c_idx) = name_to_idx.get(callee) {
                 in_degree[c_idx] += 1;
             }
         }
     }
-
     let mut transparent: Vec<bool> = fns
         .iter()
         .enumerate()
@@ -436,15 +448,28 @@ pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
                 && (f.cut > TRANSPARENT_CUT_THRESHOLD || f.sloc <= TRANSPARENT_MICRO_SLOC)
         })
         .collect();
-
     for i in 0..fns.len() {
-        if transparent[i] && is_cycle_anchor(i, &fns, &name_to_idx, &transparent) {
+        if transparent[i] && is_cycle_anchor(i, fns, name_to_idx, &transparent) {
             transparent[i] = false;
         }
     }
+    (in_degree, transparent)
+}
 
-    let mut results = Vec::with_capacity(fns.len());
-    for (i, f) in fns.iter().enumerate() {
+fn analyze_gauge_with_siblings(source: &str, sibling_sources: &[String]) -> Vec<GaugeFn> {
+    let mut fns = parse_py_functions(source);
+    let primary_count = fns.len();
+    if primary_count == 0 {
+        return Vec::new();
+    }
+    for sibling in sibling_sources {
+        fns.extend(parse_py_functions(sibling));
+    }
+    let name_to_idx = build_name_index(&fns, primary_count);
+    let (in_degree, transparent) = compute_transparency(&fns, &name_to_idx);
+
+    let mut results = Vec::with_capacity(primary_count);
+    for (i, f) in fns.iter().take(primary_count).enumerate() {
         let mut visiting = vec![false; fns.len()];
         let mut folded = Vec::new();
         let effective_cc = fold_cc(
@@ -471,14 +496,14 @@ pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
     results
 }
 
-/// Advisory check flagging functions that appear under CC limit only because they sliced
-/// complexity into wide or micro single-caller helpers.
-pub fn check_cc_gauge(path: &str, source: &str, limit: usize) -> Vec<String> {
-    if !path.ends_with(".py") || crate::testgate::is_test_path(path) {
-        return Vec::new();
-    }
+/// Computes gauge-invariant complexity for every Python function in `source`.
+pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
+    analyze_gauge_with_siblings(source, &[])
+}
+
+fn format_gauge_findings(path: &str, gauges: Vec<GaugeFn>, limit: usize) -> Vec<String> {
     let mut findings = Vec::new();
-    for f in analyze_python_gauge(source) {
+    for f in gauges {
         if f.transparent
             || f.folded_callees.is_empty()
             || f.dispatch_adjusted_cc > limit
@@ -503,6 +528,57 @@ pub fn check_cc_gauge(path: &str, source: &str, limit: usize) -> Vec<String> {
         findings.push(msg);
     }
     findings
+}
+
+fn is_sibling_python_file(sib: &Path, target: &Path) -> bool {
+    if !sib.is_file() || sib == target {
+        return false;
+    }
+    let Some(name) = sib.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.ends_with(".py") && !name.starts_with("__") && !crate::testgate::is_test_path(name)
+}
+
+fn read_sibling_python_sources(root: &Path, path: &str) -> Vec<String> {
+    let target = root.join(path);
+    let Some(entries) = target.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return Vec::new();
+    };
+    let mut sources = Vec::new();
+    for entry in entries.flatten().take(MAX_GAUGE_SIBLINGS) {
+        let sib = entry.path();
+        if !is_sibling_python_file(&sib, &target) {
+            continue;
+        }
+        if let Ok(src) = std::fs::read_to_string(&sib) {
+            sources.push(src);
+        }
+    }
+    sources
+}
+
+/// Single-file gauge-invariant complexity check.
+pub fn check_cc_gauge(path: &str, source: &str, limit: usize) -> Vec<String> {
+    if !path.ends_with(".py") || crate::testgate::is_test_path(path) {
+        return Vec::new();
+    }
+    format_gauge_findings(path, analyze_python_gauge(source), limit)
+}
+
+/// Package-aware gauge-invariant complexity check: also folds single-caller sibling-module
+/// helpers so moving a 1-caller helper to another file does not hide its complexity.
+pub fn check_cc_gauge_in_package(
+    root: &Path,
+    path: &str,
+    source: &str,
+    limit: usize,
+) -> Vec<String> {
+    if !path.ends_with(".py") || crate::testgate::is_test_path(path) {
+        return Vec::new();
+    }
+    let siblings = read_sibling_python_sources(root, path);
+    format_gauge_findings(path, analyze_gauge_with_siblings(source, &siblings), limit)
 }
 
 #[cfg(test)]
@@ -639,6 +715,50 @@ def _walk_right(alpha, beta, gamma, delta):
         assert!(
             mut_hits.iter().any(|h| h.contains("_walk_left")),
             "mutual recursion cycle must anchor and report: {mut_hits:?}"
+        );
+    }
+
+    #[test]
+    fn cross_file_single_caller_folding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(&pkg).expect("mkdir");
+        let helper = "\
+def _sibling_part_a(a, b, c, d, flag=False):
+    if a and b:
+        return 1
+    if c or d:
+        return 2
+    if flag:
+        return 3
+    return 0
+
+def _sibling_part_b(a, b, c, d, flag=False):
+    if a or b:
+        return 4
+    if c and d:
+        return 5
+    if flag:
+        return 6
+    return 0
+";
+        std::fs::write(pkg.join("helpers.py"), helper).expect("write helper");
+        let caller = "\
+from pkg.helpers import _sibling_part_a, _sibling_part_b
+
+def orchestrate(a, b, c, d, flag=False):
+    if a:
+        x = _sibling_part_a(a, b, c, d, flag=flag)
+    if b:
+        y = _sibling_part_b(a, b, c, d, flag=flag)
+    return (x, y)
+";
+        let hits =
+            check_cc_gauge_in_package(dir.path(), "pkg/runner.py", caller, DEFAULT_GAUGE_CC_LIMIT);
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("orchestrate") && h.contains("_sibling_part_a")),
+            "expected cross-file folding: {hits:?}"
         );
     }
 }

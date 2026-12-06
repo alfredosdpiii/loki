@@ -10,6 +10,7 @@
 //! 3. **Mutation Density (`mutated_vars`):** count of distinct locals reassigned multiple times.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use crate::event_lex::{Event, Lang, ev, lex_events};
 use crate::py;
@@ -26,6 +27,9 @@ const MIN_SHALLOW_PUBLIC_FNS: usize = 5;
 const MAX_SHALLOW_MEAN_SLOC: f32 = 3.5;
 const MAX_PASSTHROUGH_SLOC: usize = 3;
 const MIN_INDIRECTION_HOPS: usize = 2;
+const MAX_TINY_MODULE_SLOC: usize = 80;
+const MIN_TINY_SIBLINGS: usize = 4;
+const MAX_SIBLING_SCAN: usize = 64;
 
 /// 3-part cognitive load summary for one function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,6 +390,94 @@ pub fn check_cognitive_load(path: &str, text: &str) -> Vec<String> {
     findings
 }
 
+fn is_exempt_small_module(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "__init__.py"
+            | "__main__.py"
+            | "main.py"
+            | "launch.py"
+            | "cli.py"
+            | "errors.py"
+            | "types.py"
+            | "models.py"
+            | "mod.rs"
+            | "lib.rs"
+            | "main.rs"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+    )
+}
+
+fn count_source_sloc(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("//")
+        })
+        .count()
+}
+
+fn is_tiny_sibling_module(sibling: &Path, target: &Path, lang: Lang) -> bool {
+    if !sibling.is_file() || sibling == target {
+        return false;
+    }
+    let Some(name) = sibling.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if is_exempt_small_module(name)
+        || crate::testgate::is_test_path(name)
+        || Lang::from_path(name) != Some(lang)
+    {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(sibling) else {
+        return false;
+    };
+    (1..=MAX_TINY_MODULE_SLOC).contains(&count_source_sloc(&content))
+}
+
+/// Flags creating a new small (`<= 80` SLOC) sibling module inside a directory that already has
+/// `>= 4` small sibling modules, preventing cross-file helper shredding.
+pub fn check_package_fragmentation(
+    root: &Path,
+    rel: &str,
+    before: &str,
+    after: &str,
+) -> Option<String> {
+    if !before.is_empty() || crate::testgate::is_test_path(rel) {
+        return None;
+    }
+    let lang = Lang::from_path(rel)?;
+    let target = root.join(rel);
+    if is_exempt_small_module(target.file_name()?.to_str()?) {
+        return None;
+    }
+    let sloc = count_source_sloc(after);
+    if !(1..=MAX_TINY_MODULE_SLOC).contains(&sloc) {
+        return None;
+    }
+    let tiny_siblings = std::fs::read_dir(target.parent()?)
+        .ok()?
+        .flatten()
+        .take(MAX_SIBLING_SCAN)
+        .filter(|entry| is_tiny_sibling_module(&entry.path(), &target, lang))
+        .count();
+    if tiny_siblings < MIN_TINY_SIBLINGS {
+        return None;
+    }
+    Some(format!(
+        concat!(
+            "{}:1: loki/package-fragmentation: new {}-SLOC module added to a package ",
+            "with {} existing small sibling modules (<={} SLOC) | Fix: fold related code ",
+            "into an existing module instead of creating another small sibling file.",
+        ),
+        rel, sloc, tiny_siblings, MAX_TINY_MODULE_SLOC,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +578,25 @@ mod tests {
                 && h.contains("handle_a -> handle_b -> handle_c")),
             "expected indirection-chain hit: {hits:?}"
         );
+    }
+
+    #[test]
+    fn flags_fifth_tiny_sibling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(&pkg).expect("mkdir");
+        for name in ["a.py", "b.py", "c.py", "d.py"] {
+            std::fs::write(pkg.join(name), "def helper(x):\n    return x + 1\n").expect("write");
+        }
+        let new_small = "def another(x):\n    return x * 2\n";
+        let hit = check_package_fragmentation(dir.path(), "pkg/e.py", "", new_small);
+        assert!(
+            hit.as_deref()
+                .is_some_and(|m| m.contains("loki/package-fragmentation:")),
+            "{hit:?}"
+        );
+        let edit_existing =
+            check_package_fragmentation(dir.path(), "pkg/a.py", "x = 1\n", new_small);
+        assert!(edit_existing.is_none());
     }
 }

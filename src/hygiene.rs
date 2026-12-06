@@ -1051,20 +1051,40 @@ fn is_preview_complexity_rule(note: &str) -> bool {
         || note.contains(": loki/shallow-module:")
         || note.contains(": loki/cognitive-load:")
         || note.contains(": loki/concept-overload:")
+        || note.contains(": loki/package-fragmentation:")
 }
 
-fn net_new_complexity_preview(name: &str, before: &str, after: &str) -> Vec<String> {
+fn net_new_complexity_preview(
+    root: Option<&Path>,
+    name: &str,
+    before: &str,
+    after: &str,
+) -> Vec<String> {
     let collect = |source: &str| -> Vec<String> {
         let mut found = crate::cognitive::check_cognitive_load(name, source);
-        found.extend(crate::cc_gauge::check_cc_gauge(
-            name,
-            source,
-            crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
-        ));
+        let gauge = match root {
+            Some(dir) => crate::cc_gauge::check_cc_gauge_in_package(
+                dir,
+                name,
+                source,
+                crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+            ),
+            None => crate::cc_gauge::check_cc_gauge(
+                name,
+                source,
+                crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+            ),
+        };
+        found.extend(gauge);
         found.retain(|note| is_preview_complexity_rule(note));
         found
     };
-    let after_notes = collect(after);
+    let mut after_notes = collect(after);
+    if let Some(dir) = root
+        && let Some(frag) = crate::cognitive::check_package_fragmentation(dir, name, before, after)
+    {
+        after_notes.push(frag);
+    }
     if after_notes.is_empty() || before.is_empty() {
         return after_notes;
     }
@@ -1078,7 +1098,12 @@ fn net_new_complexity_preview(name: &str, before: &str, after: &str) -> Vec<Stri
         .collect()
 }
 
-fn preview_structural_notes(name: &str, before: &str, after: &str) -> Vec<String> {
+fn preview_structural_notes(
+    root: Option<&Path>,
+    name: &str,
+    before: &str,
+    after: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
     for f in crate::deadcode::check_dead_and_wrappers(name, before, after) {
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
@@ -1101,7 +1126,7 @@ fn preview_structural_notes(name: &str, before: &str, after: &str) -> Vec<String
     if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {
         out.push(frag);
     }
-    out.extend(net_new_complexity_preview(name, before, after));
+    out.extend(net_new_complexity_preview(root, name, before, after));
     out
 }
 
@@ -1112,10 +1137,25 @@ pub fn previewed(
     level: Level,
     deadline: Deadline,
 ) -> Vec<String> {
-    if level == Level::Off {
-        return vec![];
-    }
-    let mut active: Vec<Active> = Vec::new();
+    previewed_with_root(None, changes, level, deadline)
+}
+
+/// Like [`previewed`], with repository `root` context for package-level fragmentation and
+/// cross-file `cc-gauge` single-caller folding.
+pub fn previewed_in(
+    root: &Path,
+    changes: &[(String, String, String)],
+    level: Level,
+    deadline: Deadline,
+) -> Vec<String> {
+    previewed_with_root(Some(root), changes, level, deadline)
+}
+
+fn collect_preview_inputs<'a>(
+    root: Option<&Path>,
+    changes: &'a [(String, String, String)],
+) -> (Vec<Active<'a>>, Vec<String>) {
+    let mut active = Vec::new();
     let mut structural = Vec::new();
     for (name, before, after) in changes {
         if !checked(name) {
@@ -1125,9 +1165,22 @@ pub fn previewed(
         if added.is_empty() {
             continue;
         }
-        structural.extend(preview_structural_notes(name, before, after));
+        structural.extend(preview_structural_notes(root, name, before, after));
         active.push((name.as_str(), after.clone(), added, HashSet::new()));
     }
+    (active, structural)
+}
+
+fn previewed_with_root(
+    root: Option<&Path>,
+    changes: &[(String, String, String)],
+    level: Level,
+    deadline: Deadline,
+) -> Vec<String> {
+    if level == Level::Off {
+        return vec![];
+    }
+    let (active, structural) = collect_preview_inputs(root, changes);
     if active.is_empty() {
         return vec![];
     }
@@ -1443,7 +1496,7 @@ class Eval:
     def idx(self, node):
         return node[2]
 ";
-        let notes = preview_structural_notes("eval.py", "", bad);
+        let notes = preview_structural_notes(None, "eval.py", "", bad);
         assert!(
             notes
                 .iter()
@@ -1472,13 +1525,13 @@ def deep(items, a, b, c, d):
                             total += sub
     return total
 ";
-        let fresh = preview_structural_notes("deep.py", "", nested);
+        let fresh = preview_structural_notes(None, "deep.py", "", nested);
         assert!(
             fresh.iter().any(|n| n.contains(": loki/cognitive-load:")),
             "{fresh:?}"
         );
 
-        let unchanged = preview_structural_notes("deep.py", nested, nested);
+        let unchanged = preview_structural_notes(None, "deep.py", nested, nested);
         assert!(
             !unchanged
                 .iter()
