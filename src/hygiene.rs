@@ -1133,6 +1133,9 @@ fn preview_structural_notes(
     for f in crate::datamodel::check_mutable_call_state(name, before, after) {
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
+    for f in crate::datamodel::check_anonymous_dispatch_handlers(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
     if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {
         out.push(frag);
     }

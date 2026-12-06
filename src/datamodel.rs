@@ -761,6 +761,55 @@ pub fn check_mutable_call_state(
     out
 }
 
+fn count_anonymous_dispatch_handlers(text: &str) -> (usize, usize) {
+    let mut first_line = 0usize;
+    let mut count = 0usize;
+    let mut saw_register = false;
+    for (idx, raw) in py::splitlines(text, false).into_iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('@') {
+            saw_register |= trimmed.contains(".register");
+            continue;
+        }
+        if saw_register && (trimmed.starts_with("def _(") || trimmed.starts_with("async def _(")) {
+            first_line = if first_line == 0 { idx + 1 } else { first_line };
+            count += 1;
+        }
+        saw_register = false;
+    }
+    (first_line, count)
+}
+
+/// Flags `@*.register` singledispatch handlers named `_`, which erase frame names in tracebacks.
+pub fn check_anonymous_dispatch_handlers(
+    relative: &str,
+    before: &str,
+    after: &str,
+) -> Vec<DataModelFinding> {
+    if !relative.ends_with(".py") || is_test_path(relative) {
+        return Vec::new();
+    }
+    let (line, count) = count_anonymous_dispatch_handlers(after);
+    if count < 2 || count_anonymous_dispatch_handlers(before).1 >= 2 {
+        return Vec::new();
+    }
+    let message = format!(
+        concat!(
+            "{} `@*.register` handlers are named `_`, erasing stack-trace frames ",
+            "| Fix: give each handler a descriptive name (e.g. `_eval_binary`).",
+        ),
+        count,
+    );
+    vec![DataModelFinding {
+        line,
+        rule: "loki/anonymous-dispatch-handler",
+        message,
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,5 +978,27 @@ class TaskChecker:
         assert_eq!(hits[0].rule, "loki/mutable-call-state");
         assert!(hits[0].message.contains("_check_body"), "{hits:?}");
         assert!(check_mutable_call_state("validate.py", src, src).is_empty());
+    }
+
+    #[test]
+    fn flags_anonymous_dispatch() {
+        let src = "\
+class Eval:
+    @singledispatchmethod
+    def eval(self, node):
+        raise TypeError
+
+    @eval.register
+    def _(self, node: int):
+        return node
+
+    @eval.register
+    def _(self, node: str):
+        return node
+";
+        let hits = check_anonymous_dispatch_handlers("interp.py", "", src);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].rule, "loki/anonymous-dispatch-handler");
+        assert!(check_anonymous_dispatch_handlers("interp.py", src, src).is_empty());
     }
 }

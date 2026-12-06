@@ -183,7 +183,7 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 23] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 24] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -193,6 +193,7 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 23] = [
     ": loki/python-cast-dodge:",
     ": loki/mixed-raw-parsed-field:",
     ": loki/mutable-call-state:",
+    ": loki/anonymous-dispatch-handler:",
     ": loki/file-fragmentation:",
     ": loki/unwired-function:",
     ": loki/trivial-wrapper:",
@@ -353,6 +354,13 @@ fn collect_written_hygiene(
                 notes.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
             }
             for f in crate::datamodel::check_mutable_call_state(
+                rel,
+                before.as_deref().unwrap_or(""),
+                &after,
+            ) {
+                notes.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
+            }
+            for f in crate::datamodel::check_anonymous_dispatch_handlers(
                 rel,
                 before.as_deref().unwrap_or(""),
                 &after,
