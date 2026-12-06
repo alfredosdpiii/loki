@@ -9,17 +9,23 @@
 //!    over `event.slot` (Miller's Law: `> 7` simultaneously live locals overloads comprehension).
 //! 3. **Mutation Density (`mutated_vars`):** count of distinct locals reassigned multiple times.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::event_lex::{Event, Lang, ev, lex_events};
 use crate::py;
-use crate::shape::extract_function_bodies;
+use crate::shape::{FunctionShape, extract_function_bodies};
 
 /// Default SonarSource-aligned threshold for control-flow cognitive complexity.
 pub const DEFAULT_COGNITIVE_LIMIT: usize = 15;
 /// Default Miller's-Law threshold for simultaneously live local variables.
 pub const DEFAULT_LIVE_VARS_LIMIT: usize = 9;
+/// Maximum distinct imported modules before flagging concept overload.
+pub const DEFAULT_IMPORT_FANOUT_LIMIT: usize = 14;
 const MIN_COGNITIVE_SLOC: usize = 10;
+const MIN_SHALLOW_PUBLIC_FNS: usize = 5;
+const MAX_SHALLOW_MEAN_SLOC: f32 = 3.5;
+const MAX_PASSTHROUGH_SLOC: usize = 3;
+const MIN_INDIRECTION_HOPS: usize = 2;
 
 /// 3-part cognitive load summary for one function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +141,200 @@ pub fn analyze_cognitive_load(events: &[Event]) -> CognitiveMetrics {
     }
 }
 
-/// Advisory check flagging functions with high cognitive complexity or working-memory overload.
+fn is_barrel_or_root(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        base,
+        "mod.rs" | "lib.rs" | "main.rs" | "index.ts" | "index.js" | "types.ts" | "cli.py"
+    ) || base == concat!("__", "init__.py")
+}
+
+fn is_public_fn(lang: Lang, shape: &FunctionShape, body_lines: &[&str]) -> bool {
+    let header = body_lines.first().copied().unwrap_or("").trim();
+    match lang {
+        Lang::Py => !shape.name.starts_with('_'),
+        Lang::Rs => header.starts_with("pub ") && !header.starts_with("pub(crate)"),
+        Lang::Ts => header.starts_with("export "),
+    }
+}
+
+/// Flags Ousterhout shallow modules (`>= 5` public functions averaging `<= 3.5` SLOC each).
+fn check_shallow_module(
+    path: &str,
+    lang: Lang,
+    bodies: &[(FunctionShape, &[&str])],
+) -> Option<String> {
+    if is_barrel_or_root(path) {
+        return None;
+    }
+    let mut pub_count = 0usize;
+    let mut pub_sloc_sum = 0usize;
+    for (shape, lines) in bodies {
+        if is_public_fn(lang, shape, lines) {
+            pub_count += 1;
+            pub_sloc_sum += shape.sloc;
+        }
+    }
+    if pub_count < MIN_SHALLOW_PUBLIC_FNS {
+        return None;
+    }
+    let mean_sloc = pub_sloc_sum as f32 / pub_count as f32;
+    (mean_sloc <= MAX_SHALLOW_MEAN_SLOC).then(|| {
+        format!(
+            concat!(
+                "{}:1: loki/shallow-module: exposes {} public functions averaging {:.1} SLOC ",
+                "(shallow interface-to-implementation ratio) ",
+                "| Fix: consolidate thin wrappers into a deeper module with a narrower API.",
+            ),
+            path, pub_count, mean_sloc,
+        )
+    })
+}
+
+fn parse_py_import(trimmed: &str) -> Option<String> {
+    if let Some(rest) = trimmed.strip_prefix("from ") {
+        let target = rest.split_whitespace().next()?;
+        let root = target.trim_start_matches('.').split('.').next()?;
+        return Some(root.to_string());
+    }
+    let rest = trimmed.strip_prefix("import ")?;
+    let target = rest.split([',', ' ']).next()?;
+    let root = target.split('.').next()?;
+    Some(root.to_string())
+}
+
+fn parse_import_module(lang: Lang, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    match lang {
+        Lang::Py => parse_py_import(trimmed),
+        Lang::Rs => {
+            let rest = trimmed.strip_prefix("use ")?;
+            let path = rest.split([';', '{', ' ']).next()?;
+            let mut segs = path.split("::");
+            let first = segs.next()?;
+            if matches!(first, "crate" | "super" | "self") {
+                return segs.next().map(|s| format!("{first}::{s}"));
+            }
+            Some(first.to_string())
+        }
+        Lang::Ts => {
+            if !trimmed.starts_with("import ") {
+                return None;
+            }
+            let after_from = trimmed.split(" from ").nth(1)?;
+            let quote = after_from.trim().chars().next()?;
+            if quote != '\'' && quote != '"' {
+                return None;
+            }
+            let inner = after_from.trim().strip_prefix(quote)?;
+            let spec = inner.split(quote).next()?;
+            Some(spec.to_string())
+        }
+    }
+}
+
+/// Flags files importing `> 14` distinct modules (concept overload / high change amplification).
+fn check_concept_overload(path: &str, lang: Lang, lines: &[&str]) -> Option<String> {
+    if is_barrel_or_root(path) {
+        return None;
+    }
+    let mut modules = BTreeSet::new();
+    for line in lines {
+        if let Some(module) = parse_import_module(lang, line)
+            && !module.is_empty()
+        {
+            modules.insert(module);
+        }
+    }
+    (modules.len() > DEFAULT_IMPORT_FANOUT_LIMIT).then(|| {
+        format!(
+            concat!(
+                "{}:1: loki/concept-overload: imports {} distinct modules (limit {}) ",
+                "| Fix: split unrelated responsibilities or hide dependencies behind a deeper boundary.",
+            ),
+            path,
+            modules.len(),
+            DEFAULT_IMPORT_FANOUT_LIMIT,
+        )
+    })
+}
+
+fn single_delegate_target(body_lines: &[&str]) -> Option<String> {
+    let mut code_lines = body_lines.iter().skip(1).filter(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#') && !t.starts_with("//") && t != "{" && t != "}"
+    });
+    let only = code_lines.next()?.trim();
+    if code_lines.next().is_some() {
+        return None;
+    }
+    let expr = only
+        .strip_prefix("return ")
+        .unwrap_or(only)
+        .trim()
+        .trim_end_matches(';');
+    let open = expr.find('(')?;
+    if !expr.ends_with(')') {
+        return None;
+    }
+    let callee_path = expr[..open].trim();
+    let ident = callee_path.rsplit(['.', ':']).next()?.trim();
+    let valid = !ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    valid.then(|| ident.to_string())
+}
+
+/// Flags multi-hop pass-through delegation chains (`A -> B -> C`) that add mental stack hops.
+fn check_indirection_chains(path: &str, bodies: &[(FunctionShape, &[&str])]) -> Vec<String> {
+    let mut delegates: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for (shape, lines) in bodies {
+        if shape.sloc > MAX_PASSTHROUGH_SLOC {
+            continue;
+        }
+        if let Some(target) = single_delegate_target(lines)
+            && target != shape.name
+        {
+            delegates.insert(shape.name.clone(), (shape.line, target));
+        }
+    }
+
+    let mut findings = Vec::new();
+    for (start, (line, first_hop)) in &delegates {
+        let mut chain = vec![start.as_str(), first_hop.as_str()];
+        let mut cursor = first_hop.as_str();
+        while let Some((_, next)) = delegates.get(cursor) {
+            if chain.contains(&next.as_str()) {
+                break;
+            }
+            chain.push(next.as_str());
+            cursor = next.as_str();
+            if chain.len() > 8 {
+                break;
+            }
+        }
+        if chain.len() - 1 < MIN_INDIRECTION_HOPS {
+            continue;
+        }
+        let msg = format!(
+            concat!(
+                "{}:{}: loki/indirection-chain: pass-through relay `{}` spans {} hops ",
+                "with zero logic | Fix: collapse intermediate wrappers and call `{}` directly.",
+            ),
+            path,
+            line,
+            chain.join(" -> "),
+            chain.len() - 1,
+            cursor,
+        );
+        findings.push(msg);
+    }
+    findings
+}
+
+/// Advisory check flagging function-level and architectural cognitive load (nesting, live locals,
+/// shallow modules, concept overload, and multi-hop indirection chains).
 pub fn check_cognitive_load(path: &str, text: &str) -> Vec<String> {
     let Some(lang) = Lang::from_path(path) else {
         return Vec::new();
@@ -144,9 +343,18 @@ pub fn check_cognitive_load(path: &str, text: &str) -> Vec<String> {
         return Vec::new();
     }
     let lines = py::splitlines(text, false);
+    let bodies = extract_function_bodies(&lines);
     let mut findings = Vec::new();
 
-    for (shape, body_lines) in extract_function_bodies(&lines) {
+    if let Some(hit) = check_shallow_module(path, lang, &bodies) {
+        findings.push(hit);
+    }
+    if let Some(hit) = check_concept_overload(path, lang, &lines) {
+        findings.push(hit);
+    }
+    findings.extend(check_indirection_chains(path, &bodies));
+
+    for (shape, body_lines) in &bodies {
         if shape.sloc < MIN_COGNITIVE_SLOC {
             continue;
         }
@@ -247,6 +455,36 @@ mod tests {
         assert!(
             hits[0].contains("peak live locals 11") || hits[0].contains("peak live locals 10"),
             "expected >=10 live locals: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn architectural_cognitive_load() {
+        let mut src = String::new();
+        for idx in 0..16 {
+            src.push_str(&format!("import mod_{idx}\n"));
+        }
+        src.push_str(concat!(
+            "def handle_a(x):\n    return handle_b(x)\n",
+            "def handle_b(x):\n    return handle_c(x)\n",
+            "def handle_c(x):\n    return x + 1\n",
+            "def get_name(x):\n    return x.name\n",
+            "def get_kind(x):\n    return x.kind\n",
+        ));
+
+        let hits = check_cognitive_load("facade.py", &src);
+        assert!(
+            hits.iter().any(|h| h.contains("loki/shallow-module")),
+            "expected shallow-module hit: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.contains("loki/concept-overload")),
+            "expected concept-overload hit: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.contains("loki/indirection-chain")
+                && h.contains("handle_a -> handle_b -> handle_c")),
+            "expected indirection-chain hit: {hits:?}"
         );
     }
 }
