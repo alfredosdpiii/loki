@@ -381,6 +381,11 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
     let mut blocking = Vec::new();
     let mut warnings = Vec::new();
 
+    if let Some(gd) = crate::run::git_dir_for(root) {
+        let ledger = crate::obligations::ObligationLedger::load(&gd);
+        blocking.extend(ledger.commit_blockers());
+    }
+
     for rel in &prod_changed {
         if !rel.ends_with(".py") {
             continue;

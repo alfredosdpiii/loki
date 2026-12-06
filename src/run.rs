@@ -313,6 +313,13 @@ fn collect_written_hygiene(
             notes.extend(crate::wl_hash::find_intra_file_clones(rel, &after));
             notes.extend(crate::hdc_clone::find_hdc_clones(rel, &after));
             warnings.extend(crate::scope_ssm::check_scope_ssm_shadow(rel, &after));
+            warnings.extend(crate::verifier_lock::check_mdl_boilerplate(rel, &after));
+            warnings.extend(crate::cognitive::check_cognitive_load(rel, &after));
+            warnings.extend(crate::cc_gauge::check_cc_gauge(
+                rel,
+                &after,
+                crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+            ));
         }
     }
     partition_hygiene_notes_adaptive(
@@ -517,6 +524,12 @@ pub fn hook_violations(
         messages = settled.blocking;
     }
     if let Some(gd) = git_dir_for(root) {
+        let target_refs: Vec<&Path> = targets.iter().map(PathBuf::as_path).collect();
+        messages.extend(crate::verifier_lock::check_verifier_lock(
+            root,
+            &gd,
+            &target_refs,
+        ));
         for target in &targets {
             let rel = target
                 .strip_prefix(root)
