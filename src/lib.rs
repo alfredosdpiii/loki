@@ -1484,7 +1484,7 @@ pub fn injected_context(config: &Config, host: Option<&str>) -> Result<String, S
         ),
         (
             "python",
-            "Python edits must introduce no new Ruff findings and preserve meaningful tests. Keep function CC <= 8 (hard cap 10), avoid 4+-tuple returns and lambda dispatch tables, validate math.isfinite() on floats and absolute/NUL paths on path checks, and never swallow TypeError/AttributeError.",
+            "Python edits must introduce no new Ruff findings and preserve meaningful tests. Prefer fewer, deeper cohesive modules (200-450 SLOC each) over splitting one subsystem across multiple small sibling files. Keep function CC <= 8 (hard cap 10), avoid 4+-tuple returns and lambda dispatch tables, validate math.isfinite() on floats and absolute/NUL paths on path checks, and never swallow TypeError/AttributeError.",
         ),
         (
             "typescript",

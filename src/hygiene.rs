@@ -1051,6 +1051,7 @@ fn is_preview_complexity_rule(note: &str) -> bool {
         || note.contains(": loki/shallow-module:")
         || note.contains(": loki/cognitive-load:")
         || note.contains(": loki/concept-overload:")
+        || note.contains(": loki/module-conductance:")
 }
 
 fn net_new_complexity_preview(
@@ -1075,6 +1076,11 @@ fn net_new_complexity_preview(
             ),
         };
         found.extend(gauge);
+        if let Some(dir) = root
+            && let Some(cond) = crate::cognitive::check_module_conductance(dir, name, source)
+        {
+            found.push(cond);
+        }
         found.retain(|note| is_preview_complexity_rule(note));
         found
     };
