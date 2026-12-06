@@ -1050,6 +1050,7 @@ fn is_preview_complexity_rule(note: &str) -> bool {
     note.contains(": loki/cc-gauge:")
         || note.contains(": loki/shallow-module:")
         || note.contains(": loki/cognitive-load:")
+        || note.contains(": loki/concept-overload:")
 }
 
 fn net_new_complexity_preview(name: &str, before: &str, after: &str) -> Vec<String> {

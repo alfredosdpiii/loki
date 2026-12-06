@@ -183,7 +183,7 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 16] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 17] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -200,6 +200,7 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 16] = [
     ": loki/cc-gauge:",
     ": loki/shallow-module:",
     ": loki/cognitive-load:",
+    ": loki/concept-overload:",
 ];
 
 fn is_tier0_note(note: &str) -> bool {
@@ -669,7 +670,8 @@ mod tests {
         let cognitive =
             "lex.py:155: loki/cognitive-load: `tokenize` has cognitive complexity 18 (limit 15)";
         let concept = "runner.py:1: loki/concept-overload: imports 18 distinct modules (limit 14)";
-        let notes = [cc_gauge, shallow, cognitive, concept]
+        let indirection = "chain.py:1: loki/indirection-chain: pass-through chain `a -> b -> c`";
+        let notes = [cc_gauge, shallow, cognitive, concept, indirection]
             .map(String::from)
             .to_vec();
 
@@ -683,12 +685,13 @@ mod tests {
             &mut msgs,
             &mut warns,
         );
-        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs.len(), 4);
         assert!(msgs.iter().any(|m| m.contains("loki/cc-gauge:")));
         assert!(msgs.iter().any(|m| m.contains("loki/shallow-module:")));
         assert!(msgs.iter().any(|m| m.contains("loki/cognitive-load:")));
+        assert!(msgs.iter().any(|m| m.contains("loki/concept-overload:")));
         assert_eq!(warns.len(), 1);
-        assert!(warns[0].contains("loki/concept-overload:"));
+        assert!(warns[0].contains("loki/indirection-chain:"));
 
         let demoted = vec!["loki/cc-gauge".to_string()];
         let (mut msgs, mut warns) = (Vec::new(), Vec::new());
@@ -700,7 +703,7 @@ mod tests {
             &mut msgs,
             &mut warns,
         );
-        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs.len(), 3);
         assert_eq!(warns.len(), 2);
         assert!(warns.iter().any(|w| w.contains("loki/cc-gauge:")));
     }
