@@ -4,12 +4,12 @@
 //! trivially shave CC by extracting single-caller helpers with wide parameter lists.
 //!
 //! `cc_gauge` makes complexity invariant under wide single-caller slicing:
-//! - `cut(g) = params + tuple_return_arity + 2 * flag_params`
+//! - `cut(g) = params + tuple_return_arity + 2 * bool_flag_params`
 //! - A callee `g` is *transparent* when `in_degree(g) == 1` within the file, `g` is not
-//!   a test/dunder/public entrypoint, and (`cut(g) > 3` or `sloc(g) <= 6`).
+//!   `main`, `test_*`, or a dunder method, and (`cut(g) > 3` or `sloc(g) <= 6`).
 //! - Effective complexity: `cc*(f) = cc(f) + sum_{g transparent} (cc*(g) - 1)`.
-//! - Flat single-subject dispatch (`if kind == ...:` / `match`) is discounted to
-//!   `1 + max_arm_cc` so clean AST evaluators stay legal without helper shredding.
+//! - Flat single-subject dispatch (`if kind == ...:` / `match`) discounts the dispatch
+//!   ladder by `(arms - 1)` so clean AST evaluators stay legal without helper shredding.
 
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +26,7 @@ static CALL_IDENT_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").ok());
 
 static FLAT_EQ_BRANCH_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:el)?if\s+([A-Za-z_][A-Za-z0-9_.]*)\s*(?:==|in)\s*").ok());
+    LazyLock::new(|| Regex::new(r"^(?:el)?if\s+([A-Za-z_][A-Za-z0-9_.]*)\s*(?:==|\bin\b)\s*").ok());
 
 static BRANCH_TOKEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\b(?:if|elif|for|while|except|and|or)\b").ok());
@@ -61,6 +61,75 @@ fn indent_width(line: &str) -> usize {
         .count()
 }
 
+fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut idx = start;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' {
+            idx += 2;
+            continue;
+        }
+        if bytes[idx] == quote {
+            return idx + 1;
+        }
+        idx += 1;
+    }
+    bytes.len()
+}
+
+fn is_triple_quote(bytes: &[u8], idx: usize, quote: u8) -> bool {
+    idx + 2 < bytes.len()
+        && bytes[idx] == quote
+        && bytes[idx + 1] == quote
+        && bytes[idx + 2] == quote
+}
+
+fn strip_line_strings(raw: &str, triple_quote: &mut Option<u8>) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if let Some(quote) = *triple_quote {
+            let matched = is_triple_quote(bytes, idx, quote);
+            if matched {
+                *triple_quote = None;
+            }
+            idx += if matched { 3 } else { 1 };
+            continue;
+        }
+
+        let byte = bytes[idx];
+        if byte == b'#' {
+            break;
+        }
+        if (byte == b'\'' || byte == b'"') && is_triple_quote(bytes, idx, byte) {
+            *triple_quote = Some(byte);
+            idx += 3;
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' {
+            idx = skip_quoted_literal(bytes, idx + 1, byte);
+            out.push(' ');
+            continue;
+        }
+
+        out.push(byte as char);
+        idx += 1;
+    }
+    out
+}
+
+/// Replaces Python string literals (including multi-line docstrings) and `#` comments with spaces.
+fn strip_strings_and_comments(lines: &[&str]) -> Vec<String> {
+    let mut cleaned = Vec::with_capacity(lines.len());
+    let mut triple_quote: Option<u8> = None;
+
+    for raw in lines {
+        cleaned.push(strip_line_strings(raw, &mut triple_quote));
+    }
+    cleaned
+}
+
 fn classify_param_segment(seg: &str) -> (usize, usize) {
     let trimmed = seg.trim();
     if trimmed.is_empty() || trimmed == "/" || trimmed == "*" {
@@ -77,9 +146,7 @@ fn classify_param_segment(seg: &str) -> (usize, usize) {
         || trimmed.contains("= True")
         || trimmed.contains("= False")
         || trimmed.contains("=True")
-        || trimmed.contains("=False")
-        || trimmed.contains("= None")
-        || trimmed.contains("=None");
+        || trimmed.contains("=False");
     (1, usize::from(is_flag))
 }
 
@@ -135,26 +202,32 @@ fn count_cut(header: &str) -> usize {
     params + tuple_arity + 2 * flags
 }
 
-fn measure_body_cc(body_lines: &[&str]) -> (usize, usize) {
+fn measure_body_cc(cleaned_lines: &[String]) -> (usize, usize) {
     let mut raw_cc = 1usize;
     let mut subject_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut case_arms = 0usize;
 
-    for raw in body_lines {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for code in cleaned_lines {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let code = trimmed.split('#').next().unwrap_or(trimmed);
         if let Some(re) = BRANCH_TOKEN_RE.as_ref() {
-            raw_cc += re.find_iter(code).count();
+            raw_cc += re.find_iter(trimmed).count();
         }
-        if code.starts_with("case ") && code.ends_with(':') {
-            case_arms += 1;
+        if trimmed.starts_with("case ") && trimmed.ends_with(':') {
+            let pattern = trimmed
+                .trim_start_matches("case ")
+                .trim_end_matches(':')
+                .trim();
+            if pattern != "_" {
+                raw_cc += 1;
+                case_arms += 1;
+            }
         }
         let subj = FLAT_EQ_BRANCH_RE
             .as_ref()
-            .and_then(|re| re.captures(code))
+            .and_then(|re| re.captures(trimmed))
             .and_then(|cap| cap.get(1));
         if let Some(m) = subj {
             *subject_counts.entry(m.as_str().to_string()).or_insert(0) += 1;
@@ -171,13 +244,12 @@ fn measure_body_cc(body_lines: &[&str]) -> (usize, usize) {
     (raw_cc, adjusted)
 }
 
-fn collect_callees(body: &[&str], self_name: &str) -> BTreeSet<String> {
+fn collect_callees(cleaned_lines: &[String], self_name: &str) -> BTreeSet<String> {
     let mut callees = BTreeSet::new();
     let Some(call_re) = CALL_IDENT_RE.as_ref() else {
         return callees;
     };
-    for line in body {
-        let code = line.split('#').next().unwrap_or(line);
+    for code in cleaned_lines {
         for cap in call_re.captures_iter(code) {
             let callee = &cap[1];
             if callee != self_name {
@@ -186,6 +258,28 @@ fn collect_callees(body: &[&str], self_name: &str) -> BTreeSet<String> {
         }
     }
     callees
+}
+
+fn header_completes_on_line(code_line: &str, open_parens: i32) -> bool {
+    if open_parens > 0 {
+        return false;
+    }
+    let trimmed = code_line.trim();
+    if trimmed.ends_with(':') {
+        return true;
+    }
+    if let Some(close_pos) = trimmed.rfind(')') {
+        return trimmed[close_pos + 1..].contains(':');
+    }
+    false
+}
+
+fn paren_delta(code_only: &str) -> i32 {
+    code_only.bytes().fold(0i32, |acc, ch| match ch {
+        b'(' => acc + 1,
+        b')' => acc - 1,
+        _ => acc,
+    })
 }
 
 fn parse_py_functions(source: &str) -> Vec<ParsedFn> {
@@ -204,12 +298,15 @@ fn parse_py_functions(source: &str) -> Vec<ParsedFn> {
 
         let mut header = String::new();
         let mut body_start = idx + 1;
+        let mut paren_depth = 0i32;
         let header_end = (idx + 8).min(lines.len());
         for (pos, line) in lines.iter().enumerate().take(header_end).skip(idx) {
-            header.push_str(line.trim());
+            let code_only = line.split('#').next().unwrap_or(line).trim();
+            paren_depth += paren_delta(code_only);
+            header.push_str(code_only);
             header.push(' ');
             body_start = pos + 1;
-            if line.trim().ends_with(':') {
+            if header_completes_on_line(code_only, paren_depth) {
                 break;
             }
         }
@@ -232,10 +329,11 @@ fn parse_py_functions(source: &str) -> Vec<ParsedFn> {
                 !t.is_empty() && !t.starts_with('#')
             })
             .count();
-        let (raw_cc, dispatch_adjusted_cc) = measure_body_cc(body);
+        let cleaned = strip_strings_and_comments(body);
+        let (raw_cc, dispatch_adjusted_cc) = measure_body_cc(&cleaned);
 
         out.push(ParsedFn {
-            callees: collect_callees(body, &name),
+            callees: collect_callees(&cleaned, &name),
             name,
             line: idx + 1,
             sloc,
@@ -249,6 +347,35 @@ fn parse_py_functions(source: &str) -> Vec<ParsedFn> {
 
 fn is_anchored_name(name: &str) -> bool {
     name == "main" || name.starts_with("test_") || (name.starts_with("__") && name.ends_with("__"))
+}
+
+fn is_cycle_anchor(
+    idx: usize,
+    fns: &[ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    transparent: &[bool],
+) -> bool {
+    let mut visited = vec![false; fns.len()];
+    let mut stack = vec![idx];
+    let mut min_idx = idx;
+    let mut reaches_self = false;
+
+    while let Some(cur) = stack.pop() {
+        for callee in &fns[cur].callees {
+            let Some(&next) = name_to_idx.get(callee) else {
+                continue;
+            };
+            if next == idx {
+                reaches_self = true;
+            }
+            if transparent[next] && !visited[next] {
+                visited[next] = true;
+                min_idx = min_idx.min(next);
+                stack.push(next);
+            }
+        }
+    }
+    reaches_self && min_idx == idx
 }
 
 fn fold_cc(
@@ -300,7 +427,7 @@ pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
         }
     }
 
-    let transparent: Vec<bool> = fns
+    let mut transparent: Vec<bool> = fns
         .iter()
         .enumerate()
         .map(|(i, f)| {
@@ -309,6 +436,12 @@ pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
                 && (f.cut > TRANSPARENT_CUT_THRESHOLD || f.sloc <= TRANSPARENT_MICRO_SLOC)
         })
         .collect();
+
+    for i in 0..fns.len() {
+        if transparent[i] && is_cycle_anchor(i, &fns, &name_to_idx, &transparent) {
+            transparent[i] = false;
+        }
+    }
 
     let mut results = Vec::with_capacity(fns.len());
     for (i, f) in fns.iter().enumerate() {
@@ -425,16 +558,87 @@ def evaluate(node):
         return 4
     elif node.kind == 'e':
         return 5
-    elif node.kind == 'f':
-        return 6
     return 0
 ";
-        let report = analyze_python_gauge(flat_eval);
-        assert_eq!(report.len(), 1);
+        let flat_res = analyze_python_gauge(flat_eval);
+        assert_eq!(flat_res[0].dispatch_adjusted_cc, 2);
+    }
+
+    #[test]
+    fn redteam_regressions() {
+        let doc_only = r#"
+def explain():
+    """if alpha and beta or gamma for item in items while active except ValueError: call_me()"""
+    return "if alpha and beta or gamma"
+"#;
+        let doc_res = analyze_python_gauge(doc_only);
+        assert_eq!(doc_res[0].raw_cc, 1, "docstring keywords must not add CC");
+
+        let isinstance_guards = "\
+def check_types(alpha, beta, gamma, delta, epsilon):
+    if isinstance(alpha, int):
+        return 1
+    if isinstance(beta, int):
+        return 2
+    if isinstance(gamma, int):
+        return 3
+    if isinstance(delta, int):
+        return 4
+    if isinstance(epsilon, int):
+        return 5
+    return 0
+";
+        let guard_res = analyze_python_gauge(isinstance_guards);
+        assert_eq!(
+            guard_res[0].dispatch_adjusted_cc, 6,
+            "`if isinstance` must not match `in` flat-dispatch discount"
+        );
+
+        let oneline_above = "\
+def noop(): return None
+def orchestrate(alpha, beta, gamma, delta):  # trailing comment
+    if alpha:
+        return _step_one(alpha, beta, gamma, delta)
+    if beta:
+        return _step_two(alpha, beta, gamma, delta)
+    return 0
+def _step_one(alpha, beta, gamma, delta):
+    if alpha and beta and gamma and delta:
+        return 1
+    if alpha or beta or gamma:
+        return 2
+    return 0
+def _step_two(alpha, beta, gamma, delta):
+    if alpha and beta and gamma:
+        return 1
+    if delta or beta or gamma:
+        return 2
+    return 0
+";
+        let one_hits = check_cc_gauge("app.py", oneline_above, DEFAULT_GAUGE_CC_LIMIT);
         assert!(
-            report[0].dispatch_adjusted_cc <= 3,
-            "flat dispatch should be discounted, got {}",
-            report[0].dispatch_adjusted_cc
+            one_hits.iter().any(|h| h.contains("orchestrate")),
+            "one-line def and trailing comment must not silence gauge: {one_hits:?}"
+        );
+
+        let mutual = "\
+def _walk_left(alpha, beta, gamma, delta):
+    if alpha and beta and gamma and delta:
+        return _walk_right(alpha, beta, gamma, delta)
+    if alpha or beta or gamma:
+        return 1
+    return 0
+def _walk_right(alpha, beta, gamma, delta):
+    if alpha and beta and gamma and delta:
+        return _walk_left(alpha, beta, gamma, delta)
+    if alpha or beta or gamma:
+        return 2
+    return 0
+";
+        let mut_hits = check_cc_gauge("app.py", mutual, DEFAULT_GAUGE_CC_LIMIT);
+        assert!(
+            mut_hits.iter().any(|h| h.contains("_walk_left")),
+            "mutual recursion cycle must anchor and report: {mut_hits:?}"
         );
     }
 }

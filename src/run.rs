@@ -311,6 +311,8 @@ fn collect_written_hygiene(
             notes.extend(crate::fn_shape_model::check_fn_shape_outliers(rel, &after));
             notes.extend(crate::squint_jepa::check_squint_anomalies(rel, &after));
             notes.extend(crate::wl_hash::find_intra_file_clones(rel, &after));
+            notes.extend(crate::hdc_clone::find_hdc_clones(rel, &after));
+            warnings.extend(crate::scope_ssm::check_scope_ssm_shadow(rel, &after));
         }
     }
     partition_hygiene_notes_adaptive(
@@ -492,9 +494,15 @@ pub fn hook_violations(
         Some(&mut *warnings),
     )?);
     if messages.is_empty() {
+        crate::hook::self_heal_python_files(root, &targets, deadline);
         messages.extend(run_parallel_hook_checks(
             root, config, &targets, python, deadline, warnings,
         )?);
+    }
+    if messages.len() > 1 {
+        let settled = crate::settle::net(&messages, 0);
+        warnings.extend(settled.advisory);
+        messages = settled.blocking;
     }
     let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
     if !warn_rules.is_empty() {

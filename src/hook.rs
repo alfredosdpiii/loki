@@ -1031,8 +1031,13 @@ pub fn ruff_delta(
         let current = run_ruff_check(ruff, &trusted, directory.path(), path, after, deadline)?;
         for ((code, message, _), count) in current.minus(&prior) {
             crate::evidence::finding(&format!("ruff:{code}"), Some(path));
+            let formatted = if code == "C901" {
+                format!("{path}: {code}: {message} | Target CC <= 8 (keep headroom below 10)")
+            } else {
+                format!("{path}: {code}: {message}")
+            };
             for _ in 0..count {
-                violations.push(format!("{path}: {code}: {message}"));
+                violations.push(formatted.clone());
             }
         }
     }
@@ -1116,6 +1121,35 @@ pub fn ruff_new_violations(
     Ok(ruff_delta(&raw, &pairs, deadline, &ruff)?)
 }
 
+/// Best-effort silent auto-fix for self-healing Python codes (`I001`, `F401`, `RUF100`).
+pub fn self_heal_python_files(root: &Path, targets: &[PathBuf], deadline: Deadline) {
+    let py_files: Vec<String> = targets
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "py") && p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if py_files.is_empty() {
+        return;
+    }
+    let Some(ruff) = ruff_command(root) else {
+        return;
+    };
+
+    let select = crate::settle::SELF_HEALING.join(",");
+    let mut cmd: Vec<String> = ruff;
+    cmd.extend([
+        "check".into(),
+        "--fix".into(),
+        "--select".into(),
+        select,
+        "--quiet".into(),
+    ]);
+    cmd.extend(py_files);
+    if let Ok(timeout) = deadline.timeout() {
+        let _ = proc::run(&cmd, root, None, &[], timeout);
+    }
+}
+
 /// Pre-write net-new Ruff with the committed config; post-write reports gaps.
 pub fn preview_ruff(
     root: &Path,
@@ -1142,6 +1176,10 @@ pub fn preview_ruff(
     });
     match result {
         Err(e) if matches!(e, CheckError::Value(_)) || e.is_os() || e.is_timeout() => Ok(vec![]),
+        Ok(findings) => Ok(findings
+            .into_iter()
+            .filter(|note| !note.contains(": I001: "))
+            .collect()),
         other => other,
     }
 }

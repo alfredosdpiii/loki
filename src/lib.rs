@@ -29,12 +29,14 @@ pub mod diag;
 pub mod diffcov;
 pub mod diffguard;
 pub mod elixir;
+pub mod event_lex;
 pub mod evidence;
 pub mod extract_hint;
 pub mod extrarules;
 pub mod fn_shape_model;
 pub mod git;
 pub mod graph_jepa;
+pub mod hdc_clone;
 pub mod hook;
 pub mod hygiene;
 pub mod hygiene_model;
@@ -72,7 +74,9 @@ pub mod run;
 pub mod sandbox;
 pub mod scan;
 pub mod schema_guard;
+pub mod scope_ssm;
 pub mod settings;
+pub mod settle;
 pub mod shape;
 pub mod shell;
 pub mod slop;
@@ -1447,7 +1451,7 @@ pub fn injected_context(config: &Config, host: Option<&str>) -> Result<String, S
         ),
         (
             "python",
-            "Python edits must introduce no new Ruff findings and preserve meaningful tests.",
+            "Python edits must introduce no new Ruff findings and preserve meaningful tests. Keep function CC <= 8 (hard cap 10), avoid 4+-tuple returns and lambda dispatch tables, validate math.isfinite() on floats and absolute/NUL paths on path checks, and never swallow TypeError/AttributeError.",
         ),
         (
             "typescript",

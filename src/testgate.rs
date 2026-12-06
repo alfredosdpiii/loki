@@ -381,6 +381,19 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
     let mut blocking = Vec::new();
     let mut warnings = Vec::new();
 
+    for rel in &prod_changed {
+        if !rel.ends_with(".py") {
+            continue;
+        }
+        let abs = root.join(rel);
+        if !abs.is_file() {
+            continue;
+        }
+        blocking.extend(crate::witness_probe::run_witness_probes(
+            root, "python3", &abs, rel, deadline,
+        ));
+    }
+
     let contracts = configured_contract_commands(config);
     if !contracts.is_empty() {
         blocking.extend(run_configured_contracts(root, &contracts, deadline));
