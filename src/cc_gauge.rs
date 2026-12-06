@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 const TRANSPARENT_CUT_THRESHOLD: usize = 3;
 const TRANSPARENT_MICRO_SLOC: usize = 6;
 const MAX_GAUGE_SIBLINGS: usize = 32;
-pub const DEFAULT_GAUGE_CC_LIMIT: usize = 12;
+pub const DEFAULT_GAUGE_CC_LIMIT: usize = 15;
 
 static PY_DEF_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").ok());
@@ -27,8 +27,13 @@ static PY_DEF_RE: LazyLock<Option<Regex>> =
 static CALL_IDENT_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").ok());
 
-static FLAT_EQ_BRANCH_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:el)?if\s+([A-Za-z_][A-Za-z0-9_.]*)\s*(?:==|\bin\b)\s*").ok());
+static FLAT_EQ_BRANCH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:el)?if\s+(?:isinstance\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*,",
+        r"|([A-Za-z_][A-Za-z0-9_.]*)\s*(?:==|\bin\b)\s*)",
+    ))
+    .ok()
+});
 
 static BRANCH_TOKEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\b(?:if|elif|for|while|except|and|or)\b").ok());
@@ -230,7 +235,7 @@ fn measure_body_cc(cleaned_lines: &[String]) -> (usize, usize) {
         let subj = FLAT_EQ_BRANCH_RE
             .as_ref()
             .and_then(|re| re.captures(trimmed))
-            .and_then(|cap| cap.get(1));
+            .and_then(|cap| cap.get(1).or_else(|| cap.get(2)));
         if let Some(m) = subj {
             *subject_counts.entry(m.as_str().to_string()).or_insert(0) += 1;
         }
@@ -480,6 +485,7 @@ fn build_name_index(fns: &[ParsedFn], primary_count: usize) -> BTreeMap<String, 
 fn compute_transparency(
     fns: &[ParsedFn],
     name_to_idx: &BTreeMap<String, usize>,
+    primary_count: usize,
 ) -> (Vec<usize>, Vec<bool>) {
     let mut in_degree = vec![0usize; fns.len()];
     for func in fns {
@@ -493,7 +499,9 @@ fn compute_transparency(
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            in_degree[i] == 1
+            let is_public_sibling = i >= primary_count && !f.name.starts_with('_');
+            !is_public_sibling
+                && in_degree[i] == 1
                 && !is_anchored_name(&f.name)
                 && (f.cut > TRANSPARENT_CUT_THRESHOLD || f.sloc <= TRANSPARENT_MICRO_SLOC)
         })
@@ -517,7 +525,7 @@ fn analyze_gauge_with_siblings(source: &str, sibling_sources: &[String]) -> Vec<
         fns.extend(parse_py_functions(sibling));
     }
     let name_to_idx = build_name_index(&fns, primary_count);
-    let (in_degree, transparent) = compute_transparency(&fns, &name_to_idx);
+    let (in_degree, transparent) = compute_transparency(&fns, &name_to_idx, primary_count);
 
     let mut results = Vec::with_capacity(primary_count);
     for (i, f) in fns.iter().take(primary_count).enumerate() {
@@ -555,11 +563,7 @@ pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
 fn format_gauge_findings(path: &str, gauges: Vec<GaugeFn>, limit: usize) -> Vec<String> {
     let mut findings = Vec::new();
     for f in gauges {
-        if f.transparent
-            || f.folded_callees.is_empty()
-            || f.dispatch_adjusted_cc > limit
-            || f.effective_cc <= limit
-        {
+        if f.transparent || f.folded_callees.is_empty() || f.effective_cc <= limit {
             continue;
         }
         let msg = format!(
@@ -571,7 +575,7 @@ fn format_gauge_findings(path: &str, gauges: Vec<GaugeFn>, limit: usize) -> Vec<
             path,
             f.line,
             f.name,
-            f.dispatch_adjusted_cc,
+            f.raw_cc,
             f.effective_cc,
             f.folded_callees.len(),
             f.folded_callees.join(", "),
@@ -762,7 +766,7 @@ def _walk_right(alpha, beta, gamma, delta):
         return 2
     return 0
 ";
-        let mut_hits = check_cc_gauge("app.py", mutual, DEFAULT_GAUGE_CC_LIMIT);
+        let mut_hits = check_cc_gauge("app.py", mutual, 12);
         assert!(
             mut_hits.iter().any(|h| h.contains("_walk_left")),
             "mutual recursion cycle must anchor and report: {mut_hits:?}"
@@ -804,8 +808,7 @@ def orchestrate(a, b, c, d, flag=False):
         y = _sibling_part_b(a, b, c, d, flag=flag)
     return (x, y)
 ";
-        let hits =
-            check_cc_gauge_in_package(dir.path(), "pkg/runner.py", caller, DEFAULT_GAUGE_CC_LIMIT);
+        let hits = check_cc_gauge_in_package(dir.path(), "pkg/runner.py", caller, 12);
         assert!(
             hits.iter()
                 .any(|h| h.contains("orchestrate") && h.contains("_sibling_part_a")),

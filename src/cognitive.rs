@@ -48,7 +48,7 @@ pub struct CognitiveMetrics {
     pub mutated_vars: usize,
 }
 
-fn measure_control_flow(events: &[Event]) -> usize {
+fn measure_control_flow(events: &[Event], lang: Lang) -> usize {
     let mut score = 0usize;
     let mut nesting = 0usize;
     let mut block_increments: Vec<bool> = Vec::with_capacity(16);
@@ -64,7 +64,9 @@ fn measure_control_flow(events: &[Event]) -> usize {
                 in_logic_run = false;
             }
             ev::QMARK => {
-                score += 1 + nesting;
+                if lang != Lang::Rs {
+                    score += 1 + nesting;
+                }
                 in_logic_run = false;
             }
             ev::ELSE | ev::MATCH => {
@@ -143,15 +145,20 @@ fn measure_working_memory(events: &[Event]) -> (usize, usize) {
     (peak.max(0) as usize, mutated)
 }
 
-/// Computes the 3-part [`CognitiveMetrics`] for an event stream.
-pub fn analyze_cognitive_load(events: &[Event]) -> CognitiveMetrics {
-    let control_flow = measure_control_flow(events);
+/// Computes the 3-part [`CognitiveMetrics`] for a language-tagged event stream.
+pub fn analyze_cognitive_load_for(events: &[Event], lang: Lang) -> CognitiveMetrics {
+    let control_flow = measure_control_flow(events, lang);
     let (peak_live_vars, mutated_vars) = measure_working_memory(events);
     CognitiveMetrics {
         control_flow,
         peak_live_vars,
         mutated_vars,
     }
+}
+
+/// Computes the 3-part [`CognitiveMetrics`] for an event stream.
+pub fn analyze_cognitive_load(events: &[Event]) -> CognitiveMetrics {
+    analyze_cognitive_load_for(events, Lang::Py)
 }
 
 fn is_barrel_or_root(path: &str) -> bool {
@@ -376,7 +383,7 @@ pub fn check_cognitive_load(path: &str, text: &str) -> Vec<String> {
         }
         let body = body_lines.join("\n");
         let events = lex_events(&body, lang);
-        let metrics = analyze_cognitive_load(&events);
+        let metrics = analyze_cognitive_load_for(&events, lang);
         if metrics.control_flow <= DEFAULT_COGNITIVE_LIMIT
             && metrics.peak_live_vars <= DEFAULT_LIVE_VARS_LIMIT
         {

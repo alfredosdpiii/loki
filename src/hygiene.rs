@@ -1221,8 +1221,75 @@ pub fn refusal_key(note: &str) -> String {
     format!("{path}|loki/{rule}|{symbol}")
 }
 
+fn parse_leading_usize(after: &str) -> Option<usize> {
+    after
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+}
+
+fn complexity_metric_value(note: &str) -> Option<usize> {
+    if note.contains(": loki/cc-gauge:") {
+        return note
+            .split_once("CC* ")
+            .and_then(|(_, tail)| parse_leading_usize(tail));
+    }
+    if note.contains(": loki/cognitive-load:") {
+        let cog = note
+            .split_once("cognitive complexity ")
+            .and_then(|(_, tail)| parse_leading_usize(tail));
+        let live = note
+            .split_once("peak live locals ")
+            .and_then(|(_, tail)| parse_leading_usize(tail));
+        return cog.into_iter().chain(live).max();
+    }
+    None
+}
+
+fn parse_refusal_record(text: &str) -> HashMap<&str, Option<usize>> {
+    let mut known: HashMap<&str, Option<usize>> = HashMap::new();
+    for line in text.lines() {
+        let (key, val) = match line.rsplit_once('=') {
+            Some((k, n)) => match n.parse::<usize>() {
+                Ok(num) => (k, Some(num)),
+                Err(_) => (line, None),
+            },
+            None => (line, None),
+        };
+        known
+            .entry(key)
+            .and_modify(|prev| {
+                if let Some(v) = val {
+                    *prev = Some(prev.map_or(v, |p| p.max(v)));
+                }
+            })
+            .or_insert(val);
+    }
+    known
+}
+
+fn is_waived_refusal(note: &str, known: &HashMap<&str, Option<usize>>) -> bool {
+    let key = refusal_key(note);
+    let Some(&recorded) = known.get(key.as_str()) else {
+        return false;
+    };
+    match (complexity_metric_value(note), recorded) {
+        (Some(cur), Some(prev)) => cur <= prev,
+        _ => true,
+    }
+}
+
+fn format_refusal_entry(note: &str) -> String {
+    let key = refusal_key(note);
+    match complexity_metric_value(note) {
+        Some(val) => format!("{key}={val}\n"),
+        None => format!("{key}\n"),
+    }
+}
+
 /// Splits `notes` into those refused for the first time, recorded in the Git directory's `loki-hygiene-refused`,
-/// and those refused before, which no longer block. Outside a Git repository nothing is remembered, so no note blocks.
+/// and those refused before, which no longer block (complexity rules re-block if their numeric value grows).
 // ponytail: the record only grows; prune it when it gets large enough to slow a write.
 pub fn first_refusals(
     root: &Path,
@@ -1235,14 +1302,17 @@ pub fn first_refusals(
     let git_dir_path = Path::new(String::from_utf8_lossy(&git_dir).trim()).to_path_buf();
     let record = git_dir_path.join("loki-hygiene-refused");
     let text = std::fs::read_to_string(&record).unwrap_or_default();
-    let known: HashSet<&str> = text.lines().collect();
+    let known = parse_refusal_record(&text);
 
     let (repeated, fresh): (Vec<String>, Vec<String>) = notes
         .into_iter()
-        .partition(|note| known.contains(refusal_key(note).as_str()));
+        .partition(|note| is_waived_refusal(note, &known));
     crate::telemetry::record_notes_with_stage(&git_dir_path, &fresh, "protect", "blocked");
     crate::telemetry::record_notes_with_stage(&git_dir_path, &repeated, "protect", "bypassed");
-    let added: String = fresh.iter().map(|note| refusal_key(note) + "\n").collect();
+    let added: String = fresh
+        .iter()
+        .map(|note| format_refusal_entry(note))
+        .collect();
     let saved = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

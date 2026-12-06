@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 pub const SLOP_COMPLEXITY: i64 = 10;
+pub const SLOP_COMPLEXITY_GATE: i64 = 15;
 const CLONE_MIN_TOKENS: usize = 100;
 const CLONE_MIN_LINES: i64 = 3;
 const SLOP_WRITE_BUDGET: u64 = 2 * 1024 * 1024;
@@ -2230,7 +2231,7 @@ fn written_complexity_notes(
         let old = function_metrics(name, &before[name], side("before/", name))?;
         let new = function_metrics(name, &after[name], side("after/", name))?;
         for (item, prior) in changed_functions(old, new, &before[name], &after[name]) {
-            if item.complexity > SLOP_COMPLEXITY
+            if item.complexity > SLOP_COMPLEXITY_GATE
                 && prior
                     .as_ref()
                     .is_none_or(|p| item.complexity > p.complexity)
@@ -2258,7 +2259,7 @@ fn written_complexity_notes(
                     )
                 });
                 notes.push(format!(
-                    "{name}:{}: loki/slop-complexity: {} cyclomatic complexity {change}{} (> {SLOP_COMPLEXITY}); {hint}",
+                    "{name}:{}: loki/slop-complexity: {} cyclomatic complexity {change}{} (> {SLOP_COMPLEXITY_GATE}); {hint}",
                     item.start, item.name, item.complexity
                 ));
             }

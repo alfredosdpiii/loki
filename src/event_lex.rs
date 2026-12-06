@@ -516,6 +516,23 @@ fn consume_python_indent(
     None
 }
 
+fn is_py_soft_keyword_stmt(bytes: &[u8], pos: usize, prev: Option<&Event>) -> bool {
+    let at_stmt_start =
+        prev.is_none_or(|e| matches!(e.ty, ev::BOS | ev::NL | ev::OPEN | ev::CLOSE | ev::SEMI));
+    if !at_stmt_start {
+        return false;
+    }
+    let mut look = pos;
+    while look < bytes.len() && (bytes[look] == b' ' || bytes[look] == b'\t') {
+        look += 1;
+    }
+    look < bytes.len()
+        && !matches!(
+            bytes[look],
+            b'=' | b'.' | b',' | b')' | b']' | b':' | b'+' | b'-' | b'*' | b'/' | b'\n' | b'\r'
+        )
+}
+
 fn lex_identifier(bytes: &[u8], start: usize, lang: Lang, em: &mut Emitter) -> usize {
     let len = bytes.len();
     let mut pos = start + 1;
@@ -549,8 +566,11 @@ fn lex_identifier(bytes: &[u8], start: usize, lang: Lang, em: &mut Emitter) -> u
 
     let after_dot = em.out.last().is_some_and(|e| e.ty == ev::DOT);
     if !after_dot && let Some(kw) = match_keyword(lang, ident) {
-        em.push(kw);
-        return pos;
+        let is_soft_py = lang == Lang::Py && matches!(kw, ev::MATCH | ev::CASE);
+        if !is_soft_py || is_py_soft_keyword_stmt(bytes, pos, em.out.last()) {
+            em.push(kw);
+            return pos;
+        }
     }
 
     let mut look = pos;
