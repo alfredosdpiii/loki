@@ -34,6 +34,9 @@ const MAX_CONDUCTANCE_FILES: usize = 32;
 const MAX_CONDUCTANCE_THRESHOLD: f64 = 0.50;
 const MAX_MERGED_SLOC: usize = 600;
 const SHARED_KERNEL_FAN_IN: usize = 4;
+const MIN_GRAB_BAG_FILE_SLOC: usize = 250;
+const MIN_SUBSYSTEM_SLOC: usize = 40;
+const MIN_DISCONNECTED_SUBSYSTEMS: usize = 3;
 
 /// 3-part cognitive load summary for one function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -669,6 +672,132 @@ pub fn check_module_conductance(root: &Path, rel: &str, after: &str) -> Option<S
     ))
 }
 
+struct TopUnit {
+    name: String,
+    sloc: usize,
+    refs: BTreeSet<String>,
+}
+
+fn extract_top_level_units(source: &str) -> Vec<TopUnit> {
+    let mut units: Vec<TopUnit> = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_top = !line.starts_with(' ') && !line.starts_with('\t');
+        if is_top && let Some(name) = extract_py_def_name(trimmed) {
+            units.push(TopUnit {
+                name,
+                sloc: 1,
+                refs: BTreeSet::new(),
+            });
+            continue;
+        }
+        if is_top {
+            continue;
+        }
+        if let Some(cur) = units.last_mut() {
+            cur.sloc += 1;
+            let tokens = trimmed
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|tok| tok.len() >= 3 && !tok.starts_with("__"));
+            cur.refs.extend(tokens.map(str::to_string));
+        }
+    }
+    units
+}
+
+fn unit_adjacency(units: &[TopUnit]) -> Vec<Vec<usize>> {
+    let name_to_idx: HashMap<&str, usize> = units
+        .iter()
+        .enumerate()
+        .map(|(idx, u)| (u.name.as_str(), idx))
+        .collect();
+    let mut adj = vec![Vec::new(); units.len()];
+    for (i, unit) in units.iter().enumerate() {
+        for tok in &unit.refs {
+            if let Some(&j) = name_to_idx.get(tok.as_str())
+                && j != i
+            {
+                adj[i].push(j);
+                adj[j].push(i);
+            }
+        }
+    }
+    adj
+}
+
+fn component_summary(
+    start: usize,
+    units: &[TopUnit],
+    adj: &[Vec<usize>],
+    seen: &mut [bool],
+) -> (usize, String) {
+    let mut stack = vec![start];
+    seen[start] = true;
+    let mut total_sloc = 0usize;
+    let mut lead = (&units[start].name, units[start].sloc);
+    while let Some(cur) = stack.pop() {
+        total_sloc += units[cur].sloc;
+        if units[cur].sloc > lead.1 {
+            lead = (&units[cur].name, units[cur].sloc);
+        }
+        for &next in &adj[cur] {
+            if !seen[next] {
+                seen[next] = true;
+                stack.push(next);
+            }
+        }
+    }
+    (total_sloc, lead.0.clone())
+}
+
+fn substantial_islands(units: &[TopUnit]) -> Vec<String> {
+    let adj = unit_adjacency(units);
+    let mut seen = vec![false; units.len()];
+    let mut islands = Vec::new();
+    for idx in 0..units.len() {
+        if !seen[idx] {
+            let (comp_sloc, name) = component_summary(idx, units, &adj, &mut seen);
+            if comp_sloc >= MIN_SUBSYSTEM_SLOC {
+                islands.push(name);
+            }
+        }
+    }
+    islands
+}
+
+/// LCOM4 intra-file grab-bag detector: flags large (`>= 250` SLOC) Python files that mix
+/// `>= 3` substantial (`>= 40` SLOC) disconnected subsystems (the dual of `module-conductance`).
+pub fn check_file_grab_bag(rel: &str, source: &str) -> Option<String> {
+    if !rel.ends_with(".py") || crate::testgate::is_test_path(rel) {
+        return None;
+    }
+    let sloc = count_source_sloc(source);
+    if sloc < MIN_GRAB_BAG_FILE_SLOC {
+        return None;
+    }
+    let units = extract_top_level_units(source);
+    if units.len() < MIN_DISCONNECTED_SUBSYSTEMS {
+        return None;
+    }
+    let islands = substantial_islands(&units);
+    if islands.len() < MIN_DISCONNECTED_SUBSYSTEMS {
+        return None;
+    }
+    Some(format!(
+        concat!(
+            "{}:1: loki/file-grab-bag: {}-SLOC file mixes {} disconnected subsystems ({}) ",
+            "| Fix: split unrelated responsibilities into separate cohesive modules.",
+        ),
+        rel,
+        sloc,
+        islands.len(),
+        islands.join(", "),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +945,24 @@ mod tests {
         assert!(
             hit.as_deref()
                 .is_some_and(|m| m.contains("loki/module-conductance:") && m.contains("cache.py")),
+            "{hit:?}"
+        );
+    }
+
+    #[test]
+    fn flags_disconnected_grab_bag_file() {
+        let mut src = String::new();
+        for name in ["load_config", "run_subprocess", "parse_cli"] {
+            src.push_str(&format!("def {name}(val):\n"));
+            for step in 0..90 {
+                src.push_str(&format!("    x_{step} = val + {step}\n"));
+            }
+            src.push_str("    return x_0\n\n");
+        }
+        let hit = check_file_grab_bag("pkg/runner.py", &src);
+        assert!(
+            hit.as_deref()
+                .is_some_and(|m| m.contains("loki/file-grab-bag:") && m.contains("3 disconnected")),
             "{hit:?}"
         );
     }

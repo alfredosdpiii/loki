@@ -1052,6 +1052,7 @@ fn is_preview_complexity_rule(note: &str) -> bool {
         || note.contains(": loki/cognitive-load:")
         || note.contains(": loki/concept-overload:")
         || note.contains(": loki/module-conductance:")
+        || note.contains(": loki/file-grab-bag:")
 }
 
 fn net_new_complexity_preview(
@@ -1080,6 +1081,9 @@ fn net_new_complexity_preview(
             && let Some(cond) = crate::cognitive::check_module_conductance(dir, name, source)
         {
             found.push(cond);
+        }
+        if let Some(grab) = crate::cognitive::check_file_grab_bag(name, source) {
+            found.push(grab);
         }
         found.retain(|note| is_preview_complexity_rule(note));
         found
@@ -1121,6 +1125,9 @@ fn preview_structural_notes(
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
     for f in crate::datamodel::check_untyped_record_fields(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::datamodel::check_loose_python_types(name, before, after) {
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
     if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {

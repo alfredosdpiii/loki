@@ -489,6 +489,159 @@ pub fn check_untyped_record_fields(
     out
 }
 
+fn has_bare_object_annotation(trimmed: &str) -> bool {
+    let is_def = trimmed.starts_with("def ") || trimmed.starts_with("async def ");
+    if !is_def || trimmed.contains("__eq__") || trimmed.contains("__ne__") {
+        return false;
+    }
+    trimmed.contains(": object")
+        || trimmed.contains(": Any")
+        || trimmed.contains("-> object")
+        || trimmed.contains("-> Any")
+}
+
+fn count_object_signatures(text: &str) -> (usize, usize) {
+    let mut first_line = 0usize;
+    let mut count = 0usize;
+    for (idx, raw) in py::splitlines(text, false).into_iter().enumerate() {
+        if has_bare_object_annotation(raw.trim()) {
+            first_line = if first_line == 0 { idx + 1 } else { first_line };
+            count += 1;
+        }
+    }
+    (first_line, count)
+}
+
+fn count_cast_calls(text: &str) -> (usize, usize) {
+    let mut first_line = 0usize;
+    let mut count = 0usize;
+    for (idx, raw) in py::splitlines(text, false).into_iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('#')
+            || trimmed.starts_with("from ")
+            || trimmed.starts_with("import ")
+        {
+            continue;
+        }
+        let hits = trimmed.matches("cast(").count();
+        if hits > 0 {
+            first_line = if first_line == 0 { idx + 1 } else { first_line };
+            count += hits;
+        }
+    }
+    (first_line, count)
+}
+
+fn parse_mixed_field_line(trimmed: &str) -> Option<(String, String)> {
+    if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+        return None;
+    }
+    let (lhs, rhs) = trimmed.split_once(':')?;
+    let field = lhs.trim();
+    if field.is_empty()
+        || !field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let ann = rhs.split('=').next().unwrap_or("").trim();
+    let parts: Vec<&str> = ann.split('|').map(str::trim).collect();
+    let has_str = parts.contains(&"str");
+    let has_scalar = parts.iter().any(|p| matches!(*p, "int" | "float" | "bool"));
+    (parts.len() >= 2 && has_str && has_scalar).then(|| (field.to_string(), ann.to_string()))
+}
+
+fn collect_mixed_raw_parsed_fields(text: &str) -> BTreeMap<(String, String), (usize, String)> {
+    let mut out = BTreeMap::new();
+    let mut active_class: Option<(String, usize)> = None;
+    for (idx, raw) in py::splitlines(text, false).into_iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if let Some(rest) = trimmed.strip_prefix("class ") {
+            let name = rest.split(['(', ':']).next().unwrap_or("").trim();
+            active_class = (!name.is_empty()).then(|| (name.to_string(), indent));
+            continue;
+        }
+        let Some((ref cls, cls_indent)) = active_class else {
+            continue;
+        };
+        if indent <= cls_indent {
+            active_class = None;
+            continue;
+        }
+        if let Some((field, ann)) = parse_mixed_field_line(trimmed) {
+            out.insert((cls.clone(), field), (idx + 1, ann));
+        }
+    }
+    out
+}
+
+/// Flags loose Python typing workarounds: pervasive `: object`/`-> object` signatures,
+/// repeated `typing.cast(...)` escapes, and mixed raw-string/parsed-scalar fields (`float | str`).
+pub fn check_loose_python_types(
+    relative: &str,
+    before: &str,
+    after: &str,
+) -> Vec<DataModelFinding> {
+    if !relative.ends_with(".py") || is_test_path(relative) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let (obj_line, obj_count) = count_object_signatures(after);
+    if obj_count >= 3 && count_object_signatures(before).1 < 3 {
+        let message = format!(
+            concat!(
+                "{} functions use bare `object`/`Any` in signatures | Fix: define a typed ",
+                "union alias (e.g. `type Value = ...`) instead of erasing types to `object`.",
+            ),
+            obj_count,
+        );
+        out.push(DataModelFinding {
+            line: obj_line,
+            rule: "loki/untyped-object-signature",
+            message,
+        });
+    }
+    let (cast_line, casts) = count_cast_calls(after);
+    if casts >= 2 && count_cast_calls(before).1 < 2 {
+        let message = format!(
+            concat!(
+                "{} `cast(...)` calls bypass static type checking | Fix: narrow with ",
+                "`isinstance(...)` or use a typed dataclass/union instead of `cast(...)`.",
+            ),
+            casts,
+        );
+        out.push(DataModelFinding {
+            line: cast_line,
+            rule: "loki/python-cast-dodge",
+            message,
+        });
+    }
+    let old_mixed = collect_mixed_raw_parsed_fields(before);
+    for (key, (line, ann)) in collect_mixed_raw_parsed_fields(after) {
+        if old_mixed.contains_key(&key) {
+            continue;
+        }
+        let message = format!(
+            concat!(
+                "`{}.{}: {}` mixes raw template `str` with parsed scalar | Fix: resolve ",
+                "templates at parse/bind time or store a typed expression wrapper.",
+            ),
+            key.0, key.1, ann,
+        );
+        out.push(DataModelFinding {
+            line,
+            rule: "loki/mixed-raw-parsed-field",
+            message,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,5 +753,40 @@ end
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0].rule, "loki/stringly-typed-record");
         assert!(records[0].message.contains("`node`"));
+    }
+
+    #[test]
+    fn flags_loose_python_types_and_casts() {
+        let src = "\
+from typing import cast
+
+@dataclass
+class TaskSpec:
+    timeout: float | str | None = None
+
+def eval_a(val: object) -> object:
+    return cast(dict[str, object], val)
+
+def eval_b(val: object) -> object:
+    return cast(list[object], val)
+
+def eval_c(val: object) -> object:
+    return val
+";
+        let hits = check_loose_python_types("eval.py", "", src);
+        assert!(
+            hits.iter()
+                .any(|h| h.rule == "loki/untyped-object-signature"),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.rule == "loki/python-cast-dodge"),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.rule == "loki/mixed-raw-parsed-field"),
+            "{hits:?}"
+        );
+        assert!(check_loose_python_types("eval.py", src, src).is_empty());
     }
 }

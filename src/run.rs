@@ -183,12 +183,15 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 18] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 22] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
     ": loki/stringly-typed-record:",
     ": loki/untyped-record-field:",
+    ": loki/untyped-object-signature:",
+    ": loki/python-cast-dodge:",
+    ": loki/mixed-raw-parsed-field:",
     ": loki/file-fragmentation:",
     ": loki/unwired-function:",
     ": loki/trivial-wrapper:",
@@ -202,6 +205,7 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 18] = [
     ": loki/cognitive-load:",
     ": loki/concept-overload:",
     ": loki/module-conductance:",
+    ": loki/file-grab-bag:",
 ];
 
 fn is_tier0_note(note: &str) -> bool {
@@ -330,6 +334,16 @@ fn collect_written_hygiene(
             }
             if let Some(cond) = crate::cognitive::check_module_conductance(root, rel, &after) {
                 notes.push(cond);
+            }
+            if let Some(grab) = crate::cognitive::check_file_grab_bag(rel, &after) {
+                notes.push(grab);
+            }
+            for f in crate::datamodel::check_loose_python_types(
+                rel,
+                before.as_deref().unwrap_or(""),
+                &after,
+            ) {
+                notes.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
             }
             notes.extend(crate::cc_gauge::check_cc_gauge_in_package(
                 root,
