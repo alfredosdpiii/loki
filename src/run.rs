@@ -183,7 +183,7 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 13] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 16] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -197,6 +197,9 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 13] = [
     ": loki/arch-boundary:",
     ": loki/banned-package:",
     ": loki/package-cycle:",
+    ": loki/cc-gauge:",
+    ": loki/shallow-module:",
+    ": loki/cognitive-load:",
 ];
 
 fn is_tier0_note(note: &str) -> bool {
@@ -314,8 +317,8 @@ fn collect_written_hygiene(
             notes.extend(crate::hdc_clone::find_hdc_clones(rel, &after));
             warnings.extend(crate::scope_ssm::check_scope_ssm_shadow(rel, &after));
             warnings.extend(crate::verifier_lock::check_mdl_boilerplate(rel, &after));
-            warnings.extend(crate::cognitive::check_cognitive_load(rel, &after));
-            warnings.extend(crate::cc_gauge::check_cc_gauge(
+            notes.extend(crate::cognitive::check_cognitive_load(rel, &after));
+            notes.extend(crate::cc_gauge::check_cc_gauge(
                 rel,
                 &after,
                 crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
@@ -656,5 +659,49 @@ mod tests {
         partition_hygiene_notes_adaptive(notes, false, &[], &empty_edits, &mut msgs, &mut warns);
         assert!(msgs.is_empty());
         assert_eq!(warns.len(), 6);
+    }
+
+    #[test]
+    fn blocks_promoted_complexity_rules() {
+        let cc_gauge =
+            "pipe.py:167: loki/cc-gauge: `read_block` has raw CC 2 but gauge-invariant CC* 19";
+        let shallow = "wrap.py:1: loki/shallow-module: 6 public functions with mean SLOC 2.0";
+        let cognitive =
+            "lex.py:155: loki/cognitive-load: `tokenize` has cognitive complexity 18 (limit 15)";
+        let concept = "runner.py:1: loki/concept-overload: imports 18 distinct modules (limit 14)";
+        let notes = [cc_gauge, shallow, cognitive, concept]
+            .map(String::from)
+            .to_vec();
+
+        let empty_edits = HashMap::new();
+        let (mut msgs, mut warns) = (Vec::new(), Vec::new());
+        partition_hygiene_notes_adaptive(
+            notes.clone(),
+            true,
+            &[],
+            &empty_edits,
+            &mut msgs,
+            &mut warns,
+        );
+        assert_eq!(msgs.len(), 3);
+        assert!(msgs.iter().any(|m| m.contains("loki/cc-gauge:")));
+        assert!(msgs.iter().any(|m| m.contains("loki/shallow-module:")));
+        assert!(msgs.iter().any(|m| m.contains("loki/cognitive-load:")));
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("loki/concept-overload:"));
+
+        let demoted = vec!["loki/cc-gauge".to_string()];
+        let (mut msgs, mut warns) = (Vec::new(), Vec::new());
+        partition_hygiene_notes_adaptive(
+            notes,
+            true,
+            &demoted,
+            &empty_edits,
+            &mut msgs,
+            &mut warns,
+        );
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(warns.len(), 2);
+        assert!(warns.iter().any(|w| w.contains("loki/cc-gauge:")));
     }
 }
