@@ -1046,6 +1046,37 @@ fn extra_diff_notes(
     out
 }
 
+fn is_preview_complexity_rule(note: &str) -> bool {
+    note.contains(": loki/cc-gauge:")
+        || note.contains(": loki/shallow-module:")
+        || note.contains(": loki/cognitive-load:")
+}
+
+fn net_new_complexity_preview(name: &str, before: &str, after: &str) -> Vec<String> {
+    let collect = |source: &str| -> Vec<String> {
+        let mut found = crate::cognitive::check_cognitive_load(name, source);
+        found.extend(crate::cc_gauge::check_cc_gauge(
+            name,
+            source,
+            crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+        ));
+        found.retain(|note| is_preview_complexity_rule(note));
+        found
+    };
+    let after_notes = collect(after);
+    if after_notes.is_empty() || before.is_empty() {
+        return after_notes;
+    }
+    let before_keys: HashSet<String> = collect(before)
+        .into_iter()
+        .map(|note| refusal_key(&note))
+        .collect();
+    after_notes
+        .into_iter()
+        .filter(|note| !before_keys.contains(&refusal_key(note)))
+        .collect()
+}
+
 fn preview_structural_notes(name: &str, before: &str, after: &str) -> Vec<String> {
     let mut out = Vec::new();
     for f in crate::deadcode::check_dead_and_wrappers(name, before, after) {
@@ -1069,6 +1100,7 @@ fn preview_structural_notes(name: &str, before: &str, after: &str) -> Vec<String
     if let Some(frag) = crate::shape::check_file_fragmentation(name, before, after) {
         out.push(frag);
     }
+    out.extend(net_new_complexity_preview(name, before, after));
     out
 }
 
@@ -1422,6 +1454,35 @@ class Eval:
                 .iter()
                 .any(|n| n.contains(": loki/positional-record:")),
             "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn preview_complexity_is_net_new() {
+        let nested = "\
+def deep(items, a, b, c, d):
+    total = 0
+    for item in items:
+        if item > 0:
+            if a and b:
+                for sub in item:
+                    if c or d:
+                        if sub > 1:
+                            total += sub
+    return total
+";
+        let fresh = preview_structural_notes("deep.py", "", nested);
+        assert!(
+            fresh.iter().any(|n| n.contains(": loki/cognitive-load:")),
+            "{fresh:?}"
+        );
+
+        let unchanged = preview_structural_notes("deep.py", nested, nested);
+        assert!(
+            !unchanged
+                .iter()
+                .any(|n| n.contains(": loki/cognitive-load:")),
+            "{unchanged:?}"
         );
     }
 }
