@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 pub const SLOP_COMPLEXITY: i64 = 10;
-pub const SLOP_COMPLEXITY_GATE: i64 = 15;
+pub const SLOP_COMPLEXITY_GATE: i64 = 10;
 const CLONE_MIN_TOKENS: usize = 100;
 const CLONE_MIN_LINES: i64 = 3;
 const SLOP_WRITE_BUDGET: u64 = 2 * 1024 * 1024;

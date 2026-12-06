@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 const TRANSPARENT_CUT_THRESHOLD: usize = 3;
 const TRANSPARENT_MICRO_SLOC: usize = 6;
 const MAX_GAUGE_SIBLINGS: usize = 32;
-pub const DEFAULT_GAUGE_CC_LIMIT: usize = 15;
+pub const DEFAULT_GAUGE_CC_LIMIT: usize = 12;
 
 static PY_DEF_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").ok());
