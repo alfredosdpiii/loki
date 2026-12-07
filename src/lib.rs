@@ -1617,17 +1617,44 @@ fn phoenix_context(config: &Config) -> Result<Vec<String>, String> {
     ])
 }
 
+fn repo_pack_applies(root: Option<&Path>, pack: &str) -> bool {
+    let Some(dir) = root else {
+        return true;
+    };
+    match pack {
+        "typescript" => dir.join("package.json").is_file() || dir.join("tsconfig.json").is_file(),
+        "phoenix" => dir.join("mix.exs").is_file(),
+        _ => true,
+    }
+}
+
+/// `injected_context_for_root`: session guidance filtered to language packs present in `root`.
+pub fn injected_context_for_root(
+    root: &Path,
+    config: &Config,
+    host: Option<&str>,
+) -> Result<String, String> {
+    build_injected_context(Some(root), config, host)
+}
+
 /// `injected_context`: session guidance for the configured rule packs.
 pub fn injected_context(config: &Config, host: Option<&str>) -> Result<String, String> {
+    build_injected_context(None, config, host)
+}
+
+fn build_injected_context(
+    root: Option<&Path>,
+    config: &Config,
+    host: Option<&str>,
+) -> Result<String, String> {
     let packs = config::rule_packs(config)?;
-    let has = |name: &str| packs.iter().any(|p| p == name);
+    let has = |name: &str| packs.iter().any(|p| p == name) && repo_pack_applies(root, name);
     if host == Some("ultron") {
         return Ok(ultron_context(&packs));
     }
     let mut lines = vec![
-        "LOKI POLICY GUIDANCE. This describes configured policy, not proof that hooks or analyzers are active. NOT CHECKED means coverage is unavailable.".to_string(),
-        "When a rule reports a violation, fix it and retry. Do not weaken the checker, policy, tests or hooks.".into(),
-        "Use verified file tools. Do not route writes through shell commands to bypass checks.".into(),
+        "LOKI POLICY GUIDANCE: fix reported findings instead of weakening Loki, its policy, tests, or hooks.".to_string(),
+        "Use file edit tools for source and config changes; shell-command writes are refused.".into(),
     ];
     for (pack, line) in [
         (
@@ -1636,7 +1663,7 @@ pub fn injected_context(config: &Config, host: Option<&str>) -> Result<String, S
         ),
         (
             "python",
-            "Python edits must introduce no new Ruff findings and preserve meaningful tests. Prefer fewer, deeper cohesive modules (200-450 SLOC each, one subsystem per file) over splitting one subsystem across small sibling files or stuffing unrelated subsystems into a grab-bag file; small leaf `errors.py`/`types.py` modules are exempt (put shared exceptions in `errors.py` rather than `lexer`/`parser`). Use typed union aliases instead of erasing runtime values to `object`/`Any` or `cast(...)`. Keep function CC <= 8 (hard cap 10) and cognitive complexity <= 15 by splitting on coherent semantic categories (never pack unrelated AST/dispatch variants into one helper), avoid 4+-tuple returns and lambda dispatch tables, validate math.isfinite() on floats and absolute/NUL paths on path checks, and never swallow TypeError/AttributeError.",
+            "Python edits must introduce no new Ruff findings and preserve meaningful tests. Prefer cohesive modules (one subsystem per file); small leaf `errors.py`/`types.py` modules are exempt (put shared exceptions in `errors.py`). Use typed union aliases instead of erasing runtime values to `object`/`Any` or `cast(...)`. Keep function CC <= 8 (hard cap 10) and cognitive complexity <= 15 by splitting on coherent responsibilities. When extending existing code with new optional fields or flags, preserve backward compatibility with existing inputs.",
         ),
         (
             "typescript",
@@ -1651,7 +1678,10 @@ pub fn injected_context(config: &Config, host: Option<&str>) -> Result<String, S
         lines.extend(phoenix_context(config)?);
     }
     if has("shell") {
-        lines.push("Shell redirects, substitutions, compound commands and destructive Git operations require review when the optional shell guard is installed. Selecting this guidance pack does not install that guard.".into());
+        lines.push(
+            "Shell redirects, substitutions, compound commands and destructive Git operations require review when the shell guard is active."
+                .into(),
+        );
     }
     Ok(lines.join("\n"))
 }

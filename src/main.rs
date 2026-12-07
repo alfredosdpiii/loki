@@ -2,7 +2,7 @@
 
 use loki::proc::Deadline;
 use loki::run::{self, Report};
-use loki::{CheckError, config, hook, injected_context, py, resolve};
+use loki::{CheckError, config, hook, py, resolve};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -719,7 +719,7 @@ fn context(args: &Args) -> ExitCode {
     let loaded = config::load_config(&root).map_err(|e| match e {
         config::ConfigError::Invalid(m) | config::ConfigError::Guard(_, m) => m,
     });
-    match loaded.and_then(|c| injected_context(&c, host)) {
+    match loaded.and_then(|c| loki::injected_context_for_root(&root, &c, host)) {
         Ok(text) => {
             if host == Some("agy") {
                 let output = json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]});

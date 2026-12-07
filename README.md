@@ -47,15 +47,18 @@ Loki drove checkpoint erosion to **0.0000** across all three checkpoints, kept e
 
 Nine runs on the same `loki v0.14.0` binary, model, reasoning effort, and `just-solve` prompt (3 seeds each: `42`, `43`, `44`) comparing Baseline (no Loki), `pre_write: "strict"`, and the `v0.14.0` default `pre_write: "security"` (Tier-0 security in `PreToolUse`, quality/complexity in `PostToolUse` + `Stop`):
 
-| Mode (mean of 3 seeds) | `cp1` | `cp2` | `cp3` | `cp4` | Core solved | Erosion | Verbosity | Prod `cc_max` (`>10`) | Full-file rewrites | Pre-write blocks (`Write`) | Steps | Time | Cost |
+| Mode (mean of 3 seeds) | `cp1` | `cp2` | `cp3` | `cp4` | Core solved | Erosion | Verbosity | Prod `cc_max` (`>10`) | Full-file rewrites | Pre-write `Write` blocks | Steps | Time | Cost |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline (no Loki) | 87.5% | 82.0% | 78.4% | 74.9% | **91.7%** | 0.5844 | 0.4095 | 39.0 (4.7) | 0.0 | 0.0 (0.0) | 26.0 | 5.7m | $3.05 |
-| Strict pre-write (`v0.14.0`) | 55.2% | 52.7% | 51.0% | 47.6% | 58.3% | **0.0000** | **0.1400** | **8.0 (0.0)** | 5.3 | 11.0 (5.0) | 139.7 | 22.8m | $9.23 |
-| **Security pre-write + PostToolUse/Stop (`v0.14.0`)** | **87.5%** | **82.0%** | 25.5%* | 34.8%* | **91.7%** | **0.0000** | 0.1650 | **9.0 (0.0)** | **1.3 (-75%)** | **1.3 (0.3)** | **91.3 (-35%)** | **18.6m (-18%)** | **$6.94 (-25%)** |
+| Baseline (Opus 5.5 `just-solve`, no Loki) | 87.5% | 82.0% | 78.4% | 74.9% | 91.7% | 0.5844 | 0.4095 | 39.0 (4.7) | 0.0 | 0.0 | 26.0 | 5.7m | $3.05 |
+| Strict pre-write (`v0.14.0`) | 55.2% | 52.7% | 51.0% | 47.6% | 58.3% | **0.0000** | **0.1400** | **8.0 (0.0)** | 5.3 | 5.0 | 139.7 | 22.8m | $9.23 |
+| Security pre-write (`v0.14.0`) | **87.5%** | **82.0%** | 25.5%* | 34.8%* | 91.7% | **0.0000** | 0.1650 | 9.0 (0.0) | 1.3 (-75%) | 0.3 | 91.3 (-35%) | 18.6m (-18%) | **$6.94 (-25%)** |
+| **Security pre-write (`v0.14.1`)** | 80.2% | 75.3% | **59.3%** | **65.2%** | **100.0% (12/12)** | 0.0540** | **0.1405** | **8.3 (0.0)** | **0.7 (-87%)** | **0.0** | **89.3 (-36%)** | **16.4m (-28%)** | $7.46 |
 
-Moving complexity and lint checks out of `PreToolUse` into `PostToolUse` + `Stop` cut pre-write `Write` refusals by 94% (`5.0` to `0.3`), full-file rewrites by 75% (`5.3` to `1.3`), steps by 35%, and cost by 25%, while keeping **0.0000 erosion**, **0 functions over CC 10**, and matching Baseline `3/3` on `cp1` (`28/32`), `cp2` (`41/50`), and core solve (`91.7%`). Hook execution itself adds 120 ms pre-write and 26 ms post-write (~7 s total across a 4-checkpoint run).
+Moving complexity and lint checks out of `PreToolUse` into `PostToolUse` + `Stop` cut pre-write `Write` refusals from 5.0 to 0.0, full-file rewrites by 87% (`5.3` to `0.7`), steps by 36%, and time by 28%, while keeping **0 functions over CC 10** across every seed and raising core solve to **100.0% (12/12)**, beating Baseline (91.7%). Hook execution itself adds 120 ms pre-write and 26 ms post-write (~7 s total across a 4-checkpoint run).
 
-\*All three `security` runs dropped on `cp3` (`17/68`, `17/68`, `18/68`) because Loki's strict path-validation guidance nudged the model to enforce `backup://` on `destination:` unconditionally once `cp3` introduced `backup://`, rejecting `cp1`'s `destination: ignored://sink` fixture when `--backup` was omitted. Baseline skipped URI validation altogether.
+\*In `v0.14.0`, upfront path-validation priming in `SessionStart` caused all three `security` runs to reject `cp1`'s `destination: ignored://sink` once `cp3` added `backup://`. Removing that priming and adding a backward-compatibility reminder in `v0.14.1` recovered `cp3` (+33.8 pp) and `cp4` (+30.4 pp), with seed 44 matching Baseline's top score of 71/89 at 0.0000 erosion.
+
+\*\*In `v0.14.1`, zero production functions exceeded CC 10 across all three seeds (mean `cc_max = 8.3`); seed 43's 0.1621 SCB erosion came from `pytest` `assert` counts in `tests/`.
 
 ### Head-to-head vs Interlinked CLI
 
