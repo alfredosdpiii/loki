@@ -6,12 +6,13 @@ use std::path::Path;
 
 pub type Config = Map<String, Value>;
 
-const KEYS: [&str; 13] = [
+const KEYS: [&str; 14] = [
     "approved_dependencies",
     "architecture",
     "commands",
     "languages",
     "latency_budget_ms",
+    "pre_write",
     "private_packages",
     "protected_extra",
     "typescript_check",
@@ -326,6 +327,20 @@ pub fn shell_permissions(config: &Config) -> Result<(), String> {
         seen.push(key);
     }
     Ok(())
+}
+
+/// Returns true when `LOKI_PRE_WRITE=security` or `"pre_write": "security"` is set.
+/// In security-only pre-write mode, `PreToolUse` blocks only Tier-0 security, secrets,
+/// protected paths, and shell-writes, while Ruff, hygiene, typing, and complexity run
+/// in `PostToolUse` + `Stop` (`loki verify`) so large `Write` calls are never discarded.
+pub fn pre_write_security_only(config: &Config) -> bool {
+    if let Ok(env_val) = std::env::var("LOKI_PRE_WRITE") {
+        return env_val.trim().eq_ignore_ascii_case("security");
+    }
+    config
+        .get("pre_write")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("security"))
 }
 
 pub fn slop_block(config: &Config) -> Result<bool, String> {

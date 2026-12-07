@@ -386,6 +386,19 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
         blocking.extend(ledger.commit_blockers());
     }
 
+    if crate::config::pre_write_security_only(config) {
+        let files: Vec<String> = prod_changed
+            .iter()
+            .filter(|rel| root.join(rel).is_file())
+            .cloned()
+            .collect();
+        if !files.is_empty()
+            && let Ok(report) = crate::run::hook(root, &files, None)
+        {
+            blocking.extend(report.blocking);
+        }
+    }
+
     for rel in &prod_changed {
         if !rel.ends_with(".py") {
             continue;

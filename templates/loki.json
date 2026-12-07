@@ -3,6 +3,7 @@
   "rule_packs": ["core", "python", "typescript", "phoenix", "shell"],
   "elixir_security": {"sobelow": {"block": "high", "warn": "medium"}},
   "slop": {"block": true},
+  "pre_write": "security",
   "shell_commands": [],
   "commands": {
     "contract": [],

@@ -1252,10 +1252,12 @@ pub fn preview_violations(
         };
         previewed = true;
         violations.extend(rules::content_rule_violations(&changes, false)?);
-        violations.extend(hook::preview_ruff(root, &changes, deadline)?);
-        preview_hygiene(root, config, &changes, deadline, &mut violations, warnings);
-        if javascript {
-            run_javascript_preview(root, config, &changes, deadline, &mut violations)?;
+        if !config::pre_write_security_only(config) {
+            violations.extend(hook::preview_ruff(root, &changes, deadline)?);
+            preview_hygiene(root, config, &changes, deadline, &mut violations, warnings);
+            if javascript {
+                run_javascript_preview(root, config, &changes, deadline, &mut violations)?;
+            }
         }
         Ok(())
     })();

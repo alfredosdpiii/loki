@@ -160,12 +160,32 @@ fn protect_refuses_hygiene_note_once() {
         "claude",
     ];
 
-    let first = run_with_stdin(&args, &payload);
+    let run_strict = || {
+        use std::io::Write;
+        let mut child = Command::new(loki_bin())
+            .args(args)
+            .env("LOKI_DAEMON", "0")
+            .env("LOKI_PRE_WRITE", "strict")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let first = run_strict();
     let refusal = String::from_utf8_lossy(&first.stderr);
     assert_eq!(first.status.code(), Some(2), "stderr: {refusal}");
     assert!(refusal.contains("load.js:2: loki/"), "stderr: {refusal}");
 
-    let second = run_with_stdin(&args, &payload);
+    let second = run_strict();
     let report = String::from_utf8_lossy(&second.stdout);
     assert_eq!(
         second.status.code(),
@@ -972,6 +992,7 @@ fn cc_gauge_cross_file_parity_across_claude_codex_and_scan() {
         let mut child = Command::new(loki_bin())
             .args(["--root", root_s, "protect", "--harness", harness])
             .env("LOKI_DAEMON", "0")
+            .env("LOKI_PRE_WRITE", "strict")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1154,5 +1175,55 @@ fn cc_gauge_cross_file_parity_across_claude_codex_and_scan() {
         "loki scan should pass on genuine refactor: stdout={} stderr={}",
         String::from_utf8_lossy(&scan_clean.stdout),
         String::from_utf8_lossy(&scan_clean.stderr),
+    );
+
+    // 5. LOKI_PRE_WRITE=security lets cc-gauge land on disk in PreToolUse (caught in PostToolUse/Stop),
+    //    while still blocking Tier-0 secrets before write.
+    let _ = std::fs::remove_file(root.join(".git/loki-hygiene-refused"));
+    std::fs::write(&runner_abs, initial_runner).unwrap();
+    let run_security_protect = |payload: &serde_json::Value| {
+        let mut child = Command::new(loki_bin())
+            .args(["--root", root_s, "protect", "--harness", "claude"])
+            .env("LOKI_DAEMON", "0")
+            .env("LOKI_PRE_WRITE", "security")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn loki protect security");
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::to_string(payload).unwrap().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let sec_shave = run_security_protect(&serde_json::json!({
+        "cwd": root_s,
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": runner_abs,
+            "old_string": initial_runner,
+            "new_string": shaved_runner,
+        }
+    }));
+    assert!(
+        sec_shave.status.success(),
+        "LOKI_PRE_WRITE=security should let cc-gauge land for PostToolUse: stderr={}",
+        String::from_utf8_lossy(&sec_shave.stderr),
+    );
+    let sec_secret = run_security_protect(&serde_json::json!({
+        "cwd": root_s,
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": runner_abs,
+            "content": concat!("TOKEN = \"ghp_", "A9xK2mQ7pL4nR8vW3yZ6bC1dE5fG0hJ2kM4n\"\n"),
+        }
+    }));
+    assert!(
+        !sec_secret.status.success(),
+        "LOKI_PRE_WRITE=security must still block Tier-0 secrets in PreToolUse",
     );
 }
