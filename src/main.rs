@@ -716,36 +716,12 @@ fn context(args: &Args) -> ExitCode {
     if host == Some("agy") && matches!(event, "PreInvocation" | "PostInvocation") {
         return agy_invocation_context(&root, event);
     }
-    let loaded = config::load_config(&root).map_err(|e| match e {
-        config::ConfigError::Invalid(m) | config::ConfigError::Guard(_, m) => m,
-    });
-    match loaded.and_then(|c| loki::injected_context_for_root(&root, &c, host)) {
-        Ok(text) => {
-            if host == Some("agy") {
-                let output = json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]});
-                println!("{}", py::dumps(&output));
-                return ExitCode::SUCCESS;
-            }
-            let mut output = json!({"hookSpecificOutput": {
-                "hookEventName": event,
-                "additionalContext": text,
-            }});
-            if host.is_some()
-                && let Some(map) = output.as_object_mut()
-            {
-                map.insert(
-                    "loki".into(),
-                    json!({"version": loki::VERSION, "formats": ["text", "json"]}),
-                );
-            }
-            println!("{}", py::dumps(&output));
-            ExitCode::SUCCESS
-        }
-        Err(message) => {
-            eprintln!("loki: context unavailable: {message}");
-            ExitCode::from(2)
-        }
-    }
+    // Upfront SessionStart / UserPromptSubmit prompt injection is intentionally disabled:
+    // ablations showed it biases agents before they read the task spec, hurting pass rate
+    // and cost while reactive PreToolUse + PostToolUse + Stop hooks already drive prod
+    // erosion to 0.0000. Return `{}` so legacy hook configs remain a clean no-op.
+    println!("{{}}");
+    ExitCode::SUCCESS
 }
 
 fn read_stdin_json(what: &str) -> Result<Value, CheckError> {

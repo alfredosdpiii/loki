@@ -89,12 +89,15 @@ fn init_installs_policy_hooks_and_vendored_plugins() {
             .unwrap();
     assert_eq!(claude["hooks"]["PostToolUse"].as_array().unwrap().len(), 2);
     assert_eq!(claude["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+    assert!(claude["hooks"].get("UserPromptSubmit").is_none());
+    assert!(claude["hooks"].get("SessionStart").is_none());
 
     let codex: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(".codex/hooks.json")).unwrap())
             .unwrap();
     assert_eq!(codex["hooks"]["PostToolUse"].as_array().unwrap().len(), 2);
     assert_eq!(codex["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+    assert!(codex["hooks"].get("SessionStart").is_none());
 
     let agy_after: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(".agents/hooks.json")).unwrap())
@@ -104,6 +107,9 @@ fn init_installs_policy_hooks_and_vendored_plugins() {
         "custom agy hook must be preserved"
     );
     assert_eq!(agy_after["loki"]["PreToolUse"].as_array().unwrap().len(), 2);
+    assert!(agy_after["loki"].get("SessionStart").is_none());
+    assert!(agy_after["loki"].get("PreInvocation").is_some());
+    assert!(agy_after["loki"].get("PostInvocation").is_some());
 }
 
 fn run_with_stdin(args: &[&str], payload: &serde_json::Value) -> std::process::Output {
@@ -212,7 +218,7 @@ fn agy_hooks_context_protect_hook_and_shell() {
 
     let root_s = root.to_str().unwrap();
 
-    // SessionStart context
+    // SessionStart context is an intentional no-op (zero upfront prompt injection)
     let ctx = Command::new(loki_bin())
         .args([
             "context",
@@ -231,10 +237,7 @@ fn agy_hooks_context_protect_hook_and_shell() {
         String::from_utf8_lossy(&ctx.stderr)
     );
     let ctx_json: serde_json::Value = serde_json::from_slice(&ctx.stdout).unwrap();
-    let msg = ctx_json["injectSteps"][0]["systemMessage"]["systemMessage"]
-        .as_str()
-        .unwrap();
-    assert!(msg.contains("LOKI POLICY GUIDANCE"), "got: {msg}");
+    assert_eq!(ctx_json, serde_json::json!({}));
 
     // PreToolUse write_file secret -> exit 0 + decision deny
     let deny_out = run_with_stdin(

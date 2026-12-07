@@ -43,22 +43,23 @@ Evaluated on [SlopCodeBench](https://github.com/SprocketLab/slop-code-bench) wit
 
 Loki drove checkpoint erosion to **0.0000** across all three checkpoints, kept every production function at or below CC 10, produced an acyclic 12-module DAG with pure `errors.py` and `types.py` leaves, and capped the largest file at 388 SLOC.
 
-### Controlled 3x3 A/B/C matrix (`file_backup`, 4 checkpoints, Opus 5.5 high)
+### Controlled ablation matrix (`file_backup`, 4 checkpoints, Opus 5.5 high)
 
-Nine runs on the same `loki v0.14.0` binary, model, reasoning effort, and `just-solve` prompt (3 seeds each: `42`, `43`, `44`) comparing Baseline (no Loki), `pre_write: "strict"`, and the `v0.14.0` default `pre_write: "security"` (Tier-0 security in `PreToolUse`, quality/complexity in `PostToolUse` + `Stop`):
+Fifteen runs on the same model, reasoning effort, and unmodified `just-solve` prompt (3 seeds each: `42`, `43`, `44`) comparing Baseline (no Loki), `pre_write: "strict"`, `pre_write: "security"` with `SessionStart` context, and the `v0.14.2` default **hooks-only** (`pre_write: "security"`, zero `SessionStart` prompt injection — 100% identical prompt to Baseline):
 
-| Mode (mean of 3 seeds) | `cp1` | `cp2` | `cp3` | `cp4` | Core solved | Erosion | Verbosity | Prod `cc_max` (`>10`) | Full-file rewrites | Pre-write `Write` blocks | Steps | Time | Cost |
+| Mode (mean of 3 seeds) | `cp1` | `cp2` | `cp3` | `cp4` | Core solved | Prod erosion (raw) | Verbosity | Prod `cc_max` (`>10`) | Prod LOC (files) | Rewrites | Steps | Time | Cost |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline (Opus 5.5 `just-solve`, no Loki) | 87.5% | 82.0% | 78.4% | 74.9% | 91.7% | 0.5844 | 0.4095 | 39.0 (4.7) | 0.0 | 0.0 | 26.0 | 5.7m | $3.05 |
-| Strict pre-write (`v0.14.0`) | 55.2% | 52.7% | 51.0% | 47.6% | 58.3% | **0.0000** | **0.1400** | **8.0 (0.0)** | 5.3 | 5.0 | 139.7 | 22.8m | $9.23 |
-| Security pre-write (`v0.14.0`) | **87.5%** | **82.0%** | 25.5%* | 34.8%* | 91.7% | **0.0000** | 0.1650 | 9.0 (0.0) | 1.3 (-75%) | 0.3 | 91.3 (-35%) | 18.6m (-18%) | **$6.94 (-25%)** |
-| **Security pre-write (`v0.14.1`)** | 80.2% | 75.3% | **59.3%** | **65.2%** | **100.0% (12/12)** | 0.0540** | **0.1405** | **8.3 (0.0)** | **0.7 (-87%)** | **0.0** | **89.3 (-36%)** | **16.4m (-28%)** | $7.46 |
+| Baseline (Opus 5.5 `just-solve`, no Loki) | 87.5% | 82.0% | 78.4% | 74.9% | 91.7% | 0.5844 (0.5844) | 0.4095 | 39.0 (4.7) | 727 (1.0) | 0.0 | 26.0 | 5.7m | $3.05 |
+| Strict pre-write (`v0.14.0`) | 55.2% | 52.7% | 51.0% | 47.6% | 58.3% | **0.0000** (0.0000) | **0.1400** | **8.0 (0.0)** | 1,014 (5.3) | 5.3 | 139.7 | 22.8m | $9.23 |
+| Security pre-write (`v0.14.0`) | **87.5%** | **82.0%** | 25.5%\* | 34.8%\* | 91.7% | **0.0000** (0.0000) | 0.1650 | 9.0 (0.0) | 1,100 (5.7) | 1.3 | 91.3 | 18.6m | $6.94 |
+| Security pre-write (`v0.14.1`, trimmed `SessionStart`) | 80.2% | 75.3% | 59.3% | 65.2% | **100.0%** | **0.0000** (0.0540\*\*) | 0.1405 | 8.3 (0.0) | 928 (4.0) | 0.7 | 89.3 | 16.4m | $7.46 |
+| **Hooks-only (`v0.14.2`, no `SessionStart`)** | 85.4% | 80.7% | **77.0%** | **78.7%** | **100.0% (12/12)** | **0.0000** (0.1048\*\*) | 0.1846 | **9.7 (0.0)** | **869 (1.3)** | **0.3** | **60.7** | **11.8m** | **$4.74** |
 
-Moving complexity and lint checks out of `PreToolUse` into `PostToolUse` + `Stop` cut pre-write `Write` refusals from 5.0 to 0.0, full-file rewrites by 87% (`5.3` to `0.7`), steps by 36%, and time by 28%, while keeping **0 functions over CC 10** across every seed and raising core solve to **100.0% (12/12)**, beating Baseline (91.7%). Hook execution itself adds 120 ms pre-write and 26 ms post-write (~7 s total across a 4-checkpoint run).
+Removing upfront `SessionStart` / `UserPromptSubmit` prompt injection in `v0.14.2` eliminated pre-spec priming bias while keeping every reactive `PreToolUse` (Tier-0 security + `shell-writes`), `PostToolUse`, and `Stop` (`loki verify`) check active. Across all three seeds with an identical prompt to Baseline, hooks-only matched Baseline on mean hidden tests (80.4% vs 80.7%), beat Baseline on `cp4` (**78.7%** vs 74.9%) and core solve (**100.0%** vs 91.7%), held production erosion to **0.0000** (`cc_max` 9.7 vs 39.0) with only **+19.5% production LOC** (869 vs 727; seed 42 was smaller than Baseline at 720 vs 761 LOC), and cut cost by 36% (`$7.46` to `$4.74`) and steps by 32% (`89.3` to `60.7`) versus `v0.14.1`. Hook execution itself adds 120 ms pre-write and 26 ms post-write (~7 s total across a 4-checkpoint run).
 
-\*In `v0.14.0`, upfront path-validation priming in `SessionStart` caused all three `security` runs to reject `cp1`'s `destination: ignored://sink` once `cp3` added `backup://`. Removing that priming and adding a backward-compatibility reminder in `v0.14.1` recovered `cp3` (+33.8 pp) and `cp4` (+30.4 pp), with seed 44 matching Baseline's top score of 71/89 at 0.0000 erosion.
+\*In `v0.14.0`, upfront path-validation priming in `SessionStart` caused all three `security` runs to reject `cp1`'s `destination: ignored://sink` once `cp3` added `backup://`.
 
-\*\*In `v0.14.1`, zero production functions exceeded CC 10 across all three seeds (mean `cc_max = 8.3`); seed 43's 0.1621 SCB erosion came from `pytest` `assert` counts in `tests/`.
+\*\*Zero production functions exceeded CC 10 across all three seeds in both `v0.14.1` and `v0.14.2`; raw SCB erosion came solely from `pytest` `assert` counts inside `test_backup_scheduler.py` (Baseline wrote 0 lines of tests).
 
 ### Head-to-head vs Interlinked CLI
 

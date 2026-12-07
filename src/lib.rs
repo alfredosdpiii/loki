@@ -1570,11 +1570,11 @@ pub fn hook_report(
     report
 }
 
-/// The policy note an Ultron session's prompt carries for the policy under `root` (loki.ts `readContext`): none when
-/// the policy cannot be read (the guard still runs and reports it).
-pub fn session_note(root: &std::path::Path) -> Option<String> {
-    let config = config::load_config(root).ok()?;
-    injected_context(&config, Some("ultron")).ok()
+/// The policy note an Ultron session's prompt carries for the policy under `root`:
+/// intentionally `None` so sessions start with zero upfront prompt bias; reactive hooks
+/// enforce all guardrails without priming the model before it reads the task.
+pub fn session_note(_root: &std::path::Path) -> Option<String> {
+    None
 }
 
 fn ultron_context(packs: &[String]) -> String {
