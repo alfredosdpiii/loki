@@ -2,16 +2,13 @@
 
 # Loki
 
-**Deterministic write-time code quality and anti-slop enforcement for AI coding agents.**
+**Deterministic write-time guardrails, self-healing hooks, and pre-PR verification for AI coding agents.**
 
-Loki sits between your coding agent and disk. Before an edit writes, it runs real
-analyzers, structural complexity and duplication gates, a local code-hygiene
-model, and security rules over the proposed file. Bad writes are refused with
-the exact diagnostic before the file changes, without calling an LLM.
+Loki sits between a coding agent and disk. Before an edit writes, Loki reconstructs the proposed file in memory, runs real language analyzers alongside deterministic complexity, graph-coupling, typing, hygiene, and security checks, and refuses bad writes with the exact fix hint. Every check runs locally in one Rust binary with zero LLM calls.
 
 ![Rust](https://img.shields.io/badge/rust-2024%20edition-dea584?logo=rust&logoColor=white)
 ![Single binary](https://img.shields.io/badge/install-single%20binary-2ea44f)
-![Agents](https://img.shields.io/badge/agents-Antigravity%20%C2%B7%20Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Factory%20%C2%B7%20Pi%20%C2%B7%20OMP-8a63d2)
+![Agents](https://img.shields.io/badge/agents-Antigravity%20%C2%B7%20Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Factory%20%C2%B7%20Pi%20%C2%B7%20OMP%20%C2%B7%20Ultron-8a63d2)
 ![Languages](https://img.shields.io/badge/languages-Python%20%C2%B7%20TS%2FJS%20%C2%B7%20Go%20%C2%B7%20Rust%20%C2%B7%20Elixir-e36209)
 
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/demo.gif" alt="Loki blocking an XSS write, a leaked API key and a cross-file type error, then allowing the fix and flagging a complexity hotspot" width="820">
@@ -20,102 +17,366 @@ the exact diagnostic before the file changes, without calling an LLM.
 
 </div>
 
-## Why Loki
+## Philosophy
 
-- **It stops code rot and bugs before they land.** Structural slop gates
-  (`slop.block: true` by default), Ruff, Oxlint with `landmines`, a TypeScript
-  type check, `codehygiene`, `nits`, and security rules run on the proposed file
-  before the write. Complexity hotspots, clones, swallowed errors, XSS, leaked
-  keys, and broken callers are refused before reaching disk.
-- **It closes the shell-write loophole.** Agents with shell access often route
-  around file-edit hooks by writing source files through redirects like
-  `cat <<EOF > app.py`. Loki blocks shell file writes across all supported
-  harnesses by default.
-- **It only complains about what the edit changed.** Findings are compared
-  against the committed file by rule and source line. Existing debt and shifted
-  lines pass, so agents aren't blocked by code they didn't touch.
-- **It uses real analyzers.** mypy, `tsc`, Oxlint, golangci-lint, Clippy, Credo,
-  and Sobelow run on every write, all net-new. Twenty-six tool-free rules cover
-  what linters miss: SSRF, open redirects, request-trusted authorization, shell
-  `-c` injection, ReDoS, zip slip, prototype pollution, GitHub Actions
-  injection, and more.
-- **It stays fast on every edit.** Hook stages run in parallel with capped time
-  budgets, and a per-repository daemon keeps the TypeScript checker, `dmypy`,
-  `codehygiene`, `nits`, and build caches warm. A TypeScript check takes about
-  40 ms warm instead of 500 ms.
-- **It enforces code hygiene and structural simplicity.** Every write runs the
-  compiled-in [codehygiene](https://github.com/brianbell-x/codehygiene) model,
-  [nits](https://github.com/jkomyno/nits) tree-sitter rules, and `loki slop`
-  complexity, clone, and import-cycle checks. First-time hygiene findings and
-  new complexity hotspots block the write instead of piling up across turns.
+Coding agents fail in predictable structural ways when left unchecked: they grow 80-line branching functions, game naive complexity caps by slicing one function into five single-caller wrappers, hide type errors behind `Any`/`cast(...)`, dump unrelated logic into one file or scatter one subsystem across ten tiny files, bypass file hooks with shell redirects, and weaken tests when a check fails.
 
-## Benchmarks
+Loki is built around six engineering principles:
 
-### SlopCodeBench (`gpt-6.1-sol` medium)
+1. **Deterministic verification over LLM-as-a-judge.** Every check is a parser, graph algorithm, sandboxed probe, or compact local model compiled into Rust. Diagnostics are reproducible, cost $0 in tokens, and run in milliseconds.
+2. **Pre-write refusal beats post-PR review.** Stopping a bad abstraction before the file hits disk prevents the agent from building three more files on top of it.
+3. **Net-new diffing against committed `HEAD`.** Loki compares every proposed file against `HEAD` by rule and source line. Existing debt and shifted lines pass, so agents work on legacy repositories without getting blocked by untouched code.
+4. **Paired anti-gaming checks.** Any single metric triggers Goodhart's Law. Loki pairs every limit with its dual: `slop-complexity` (hard CC 10) is paired with `cc-gauge` (folds single-caller private helpers back into the caller so CC-shaving fails); `file-grab-bag` (splits disconnected monoliths) is paired with `module-conductance` (merges over-split sibling files).
+5. **Defer transient work, never security.** Bottom-up multi-file refactors temporarily produce unused imports or unwired helpers. Loki borrows SQL's `DEFERRABLE INITIALLY DEFERRED` model to admit those mid-refactor obligations and settle them at the turn or pre-PR boundary, while Tier-0 security rules and executed witnesses always block immediately.
+6. **Immutable verifier boundary.** Loki reads `.loki/loki.json` from committed `HEAD`, never the working tree, locks policy hashes and suppression counts in `.git/loki-verifier.lock`, and blocks shell writes that try to route around edit hooks.
 
-Evaluated on [SlopCodeBench](https://github.com/SprocketLab/slop-code-bench)
-across 36 Python problems and 196 checkpoints with `gpt-6.1-sol` at `medium`
-reasoning effort on `codex 0.159.2`. Model, effort, agent binary, and the
-unmodified `just-solve` prompt matched the published leaderboard run, with zero
-benchmark-specific rules or thresholds. The only addition was Loki strict write
-hooks with `slop.block: true`, hygiene checks, and `shell-writes`.
+## Measured results on SlopCodeBench
 
-| Metric | Direction | Published baseline | Codex + Loki Strict | Change |
-| --- | --- | ---: | ---: | ---: |
-| Strict Solve | Higher is better | 14.80% | **15.82%** | **+1.02 pp** |
-| Iso Solve | Higher is better | 29.08% | **31.63%** | **+2.55 pp** |
-| Cost / checkpoint | Lower is better | $0.91 | **$0.38** | **-58%** |
-| Erosion | Lower is better | 0.7040 | **0.0969** | **-86.2%, 7.3x lower** |
-| Verbosity | Lower is better | 0.2180 | **0.1113** | **-48.9%** |
+Evaluated on [SlopCodeBench](https://github.com/SprocketLab/slop-code-bench) with Opus 5.5 at `high` reasoning effort using the unmodified `just-solve` prompt. Production erosion hit **0.0000** on every checkpoint across both problems.
 
-Mean functions over CC 10 stayed at 0.51 per checkpoint with a median of 0.
-Total spend across all 196 checkpoints was $75.11, with a median of $0.32 per
-checkpoint. Checkpoint pass rates reached 85.1% on core tests at 134/196, 86.2%
-on regressions, and 90.8% on error handling.
+### `dag_execution` (3 checkpoints, 51 hidden tests)
 
-Against the published `just-solve` leaderboard:
+| Run | Hidden tests (cp3) | Prod files / SLOC | Prod `cc_max` / `>10` | Erosion | Verbosity | Strict typing (`cast` / `object` / `def _`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline `pstack` (`med`) | 49 / 51 | 10 / 1,716 | 31 / 10 | 0.2949 | 0.2374 | untyped |
+| **Loki** | **49 / 51** | 14 / 2,454 | **10 / 0** | **0.0000** | **0.1740** | **0** / 2 / **0** |
 
-| Model | Harness | Strict Solve | Iso Solve | $/CKPT | Erosion | Verbosity |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| #1 GPT 5.6 SOL (XHigh) | Codex 0.145.0 | 14.29% | 32.14% | $3.84 | 0.658 | 0.376 |
-| #2 GPT 6 Astra (XHigh) | Codex 0.153.3 | 16.33% | 31.63% | $3.87 | 0.559 | 0.158 |
-| **GPT 6.1 SOL (Medium) + Loki** | **Codex 0.159.2** | **15.82%** | **31.63%** | **$0.38** | **0.097** | **0.111** |
-| #3 Opus 5.5 (Medium) | Claude Code 2.1.280 | 14.29% | 29.59% | $0.99 | 0.700 | 0.347 |
-| #4 GPT 6 Astra (Medium) | Codex 0.159.2 | 14.80% | 29.08% | $1.33 | 0.701 | 0.229 |
-| #5 GPT 6.1 SOL (Medium) | Codex 0.159.2 | 14.80% | 29.08% | $0.91 | 0.704 | 0.218 |
+Loki drove checkpoint erosion to **0.0000** across all three checkpoints, kept every production function at or below CC 10, produced an acyclic 12-module DAG with pure `errors.py` and `types.py` leaves, and capped the largest file at 388 SLOC.
 
-Starting from the 5th-place model, Loki tied #2 GPT 6 Astra (XHigh) on Iso Solve
-at 31.63%, sat one checkpoint behind on Strict Solve at 15.82% vs 16.33%, cost
-10x less at $0.38 vs $3.87 per checkpoint, and beat every published model on
-Erosion at 0.097 vs 0.559 and Verbosity at 0.111 vs 0.158.
+### Unseen problem generalization (`file_backup`, 4 checkpoints, Opus 5.5 high)
 
-All 36 problems in this run are Python on Codex 0.159.2. Full scores and raw
-`result.json` are posted on `SprocketLab/slop-code-bench#55`.
+Tested cold on `file_backup` (filesystem backup and deduplication) to confirm the guardrails generalize outside interpreters and parsers:
 
-Follow-up 36-problem / 196-checkpoint runs with Code-JEPA v2 (`loki/shape-anomaly`
-blocking under `slop.block`) pushed structural quality further:
-- **Loki `v0.4.5`** (blocking `E >= 3.2`): **0.0857 Erosion** (-87.8% vs baseline, all-time best), **0.1085 Verbosity** (-50.2%), 29.08% Iso Solve, 11.73% Strict Solve, $0.45/ckpt.
-- **Loki `v0.4.6`** (blocking `E >= 4.0` + deterministic Color axis + deadcode/clone/async guards): **0.0914 Erosion** (-87.0%), **0.1089 Verbosity** (-50.0%), **64.80% Core Solve**, 12.24% Strict Solve, $0.44/ckpt.
+| Checkpoint | Core solved | Hidden tests | Prod files / SLOC | Prod `cc_max` / `>10` | Prod erosion (`scb-check`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cp1` | pass | 28 / 32 | 4 / 403 | **8 / 0** | **0.0000** |
+| `cp2` | pass | 41 / 50 | 5 / 604 | **8 / 0** | **0.0000** |
+| `cp3` | pass | 54 / 68 | 5 / 681 | **8 / 0** | **0.0000** |
+| `cp4` | pass | 72 / 89 | 6 / 800 | **8 / 0** | **0.0000** |
 
-#### Before and after Loki on the same problem
+Core solve reached **100% (4/4)** in 23 minutes at $9.53 total. Production code had **0.0000 erosion** on every checkpoint, **max CC 8**, **0 typing dodges** (`0` `cast`, `0` `object`, `0` `def _`, `0` `Callable[...]`), and 6 right-sized modules including a dedicated `errors.py` leaf.
 
-On `dag_execution` checkpoint 3 with `gpt-6.1-sol` at `medium` effort on Codex
-0.159.2, an unconstrained run produced 17 functions over CC 10 with erosion
-0.681 and a max CC of 53. With Loki Strict, erosion dropped to 0.029, zero
-functions exceeded CC 10, and the 92-line `evaluate()` monolith became a
-16-line CC 2 dispatch table with small helpers:
+### Head-to-head vs Interlinked CLI
 
-| Metric on `dag_execution` checkpoint 3 | Without Loki | With Loki Strict |
-| --- | ---: | ---: |
-| Checkpoint erosion | 0.681 | **0.029** |
-| Functions with CC > 10 | 17 / 84 | **0 / 148** |
-| Max function CC | 53 | **10** |
-| Longest top function | 92 lines | **24 lines** |
+Tested against [Interlinked CLI](https://github.com/QuentinCody/interlinked-cli) (`82307ea`) as Claude Code hooks in fresh sandboxed repositories. A defect counts only when the right diagnostic appears on every repetition.
+
+| Suite | Loki caught | Interlinked caught | Loki prevented before write | Loki false blocks | Interlinked false blocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Blind holdout** (60 unseen cases, before tuning) | **33** | 12 | **19** | 3 | 2 |
+| Development corpus | **46 / 47** | 20 / 47 | **36** | **0** | 1 |
+| Missing project-local JS tools | **17 / 17** | 13 / 17 | **17** | **0** | 1 |
+| Holdout 1 (tuned) | **41 / 48** | 11 / 48 | **26** | **0** | 1 |
+| Holdout 2 (tuned) | **42 / 60** | 12 / 60 | **29** | **0** | 2 |
+
+Median hook latency was 402 ms vs 389 ms, with p95 at 1.6 s vs 6.4 s. Without project-local JS tools, Loki took 334 ms vs 10.8 s. Full protocol and results live in [benchmarks/README.md](https://github.com/alfredosdpiii/loki/blob/main/benchmarks/README.md) and [artifacts/comprehensive-summary-2026-09-26.md](https://github.com/alfredosdpiii/loki/blob/main/artifacts/comprehensive-summary-2026-09-26.md).
+
+## End-to-end execution pipeline
+
+```mermaid
+flowchart LR
+    A[Agent proposes edit or shell command] --> B{Pre-write gate}
+    B -->|Shell redirect / destructive git / slopsquat| C[Refuse command]
+    B -->|Policy, secrets, security, Ruff, Oxlint, tsc,<br/>CC + cc-gauge + cognitive, coupling, typing,<br/>hygiene + nits, diffguard| D{Settle & Obligations}
+    D -->|Self-healing I001| E[Auto-fix silently]
+    D -->|Deferrable F821/F401/unwired <= 3 edits| F[Record in ObligationLedger]
+    D -->|Tier-0 / witness / blocking finding| G[Refuse write with exact fix hint]
+    D -->|Clean| H[Write lands on disk]
+    F --> H
+    H --> I{Post-write analyzers}
+    I -->|mypy, golangci-lint, Clippy,<br/>Credo, Sobelow, full Oxlint| J[Report net-new findings]
+    H --> K{Stop / Pre-PR gate}
+    K -->|Settle open obligations, diffcov,<br/>CI parity, 3x flake stress, witness,<br/>crash-prefix, calorimeter, env-twin| L[Write SHA-256 pass cache<br/>for git push / gh pr create]
+    M[(Warm per-repo daemon)] -. keeps tsc, dmypy,<br/>nits & caches warm .-> B
+    M -.-> I
+```
+
+## Self-healing, finding settlement, and the obligation ledger
+
+Raw linters and heuristic checks produce noisy, overlapping feedback if surfaced naively. Three mechanisms in `src/settle.rs`, `src/autofix.rs`, and `src/obligations.rs` turn raw findings into a calm, bounded signal.
+
+### Self-healing (`src/settle.rs`, `src/autofix.rs`)
+
+- **Automatic import-sorting repair (`SELF_HEALING = ["I001"]`):** Side-effect-free formatting/import-order violations like Ruff `I001` are repaired automatically with `ruff --fix` rather than burning an agent turn on a denial.
+- **Deterministic CLI auto-fix (`loki fix [--apply]`):** Applies unambiguous, mechanical repairs across modified files in one pass, with dry-run preview by default.
+
+### Ranked finding settlement (`src/settle.rs`)
+
+When multiple analyzers flag the same `(file, line)`, Loki resolves contested sites by strict rank:
+
+1. **Tier-0 immutable & security rules** (`loki/secret`, `loki/sql-injection`, `loki/command-injection`, `loki/path-traversal`, `loki/tls-verification`, `loki/arch-boundary`, `loki/banned-package`, protected paths)
+2. **Executed sandboxed witnesses** (`loki/witness`)
+3. **Compiler and linter errors** (Ruff, mypy, `tsc`, Oxlint, Clippy, Credo, Sobelow, golangci-lint)
+4. **Heuristic and structural checks**
+
+Lower-rank findings on the same line move to `advisory` rather than being dropped silently. Each settlement round caps non-Tier-0 blocking findings at **`ROUND_BUDGET = 8`** so an agent is never flooded with 40 diagnostics at once. After **`MAX_ROUNDS = 2`** rounds on the same site, only Tier-0 rules and executed witnesses continue to block. Tier-0 rules and executed witnesses are never truncated and never demoted.
+
+### SQL-style obligation ledger (`src/obligations.rs`)
+
+Pre-write denials on mid-refactor findings (`F821` undefined name, `F401` unused import, `RUF100`, `loki/unwired-function`) used to discard ~27% of written characters during bottom-up multi-file edits, even though 15 of 16 `F821` symbols are defined within the next few writes.
+
+`ObligationLedger` (persisted in `.git/loki-obligations.jsonl`) implements SQL's `DEFERRABLE INITIALLY DEFERRED` semantics:
+
+- **Admit during active edits:** Deferrable rules are recorded as open obligations keyed by `(file, rule, message)` instead of refusing the write immediately.
+- **Age back to denial:** If an obligation remains unresolved after **`MAX_DEFER_EDITS = 3`** writes to the same file, it ages back into an immediate pre-write denial.
+- **Commit-boundary settlement:** Any obligation still open when the turn stops or `loki pre-pr` runs blocks completion until resolved.
+- **Strict exclusions:** Tier-0 security rules, executed witnesses, protected paths, and syntax errors are never deferred.
+
+## Complexity caps, anti-gaming, and cognitive load
+
+### Hard cyclomatic cap with AST extract hints (`loki/slop-complexity`, `src/slop.rs`, `src/extract_hint.rs`)
+
+- **What it catches:** Any new or modified function with `CC > 10`. Complexity is computed with exact language parsers for Python, TypeScript/JavaScript, Go, and Elixir, and structural token lexing for Rust, Java, Kotlin, C#, C/C++, Swift, Scala, PHP, and Ruby.
+- **Why it matters:** Functions past CC 10 accumulate nested branches, hidden state coupling, and untested edge paths.
+- **How it guides the fix:** When a function exceeds 10, `src/extract_hint.rs` analyzes statement blocks for syntactically balanced slices with minimal live-in and live-out variables, printing the exact line range to extract.
+
+### Anti-CC-shaving gauge (`loki/cc-gauge`, `src/cc_gauge.rs`)
+
+- **What it catches:** Agents gaming the CC 10 cap by extracting single-caller private helpers (`_step_1`, `_eval_rest`) inside the same file or across sibling files.
+- **Why it matters:** Slicing one 18-branch function into four single-caller private helpers leaves the true branching complexity unchanged while adding indirection.
+- **How it works:** Builds both intra-file and package-wide call graphs, computes exact **Tarjan strongly connected components** (so mutual recursion never loops infinitely), and transitively folds every single-caller private helper's branch count back into its caller. If the folded effective CC exceeds **12**, the write is blocked. Public API functions and flat `isinstance`/type-dispatch ladders are excluded so clean polymorphism passes.
 
 <table>
 <tr>
-<th width="50%">Without Loki (<code>pipeline.py:754</code> — CC 53, 92 lines)</th>
-<th width="50%">With Loki Strict (<code>pipeline_runner.py:969</code> — CC 2, 16 lines + helpers)</th>
+<th width="50%">Before: CC-shaving with single-caller helpers (blocked by <code>loki/cc-gauge</code>)</th>
+<th width="50%">After: Coherent semantic dispatch (passes)</th>
+</tr>
+<tr>
+<td valign="top">
+
+```python
+def evaluate(self, node: Expr) -> Value:
+    if isinstance(node, Literal):
+        return self._eval_lit(node)
+    if isinstance(node, Var):
+        return self._eval_var(node)
+    return self._eval_rest(node)
+
+def _eval_rest(self, node: Expr) -> Value:
+    # single-caller private dump: folded back into evaluate()
+    if isinstance(node, Unary): ...
+    if isinstance(node, Binary): ...
+    if isinstance(node, Call): ...
+```
+
+</td>
+<td valign="top">
+
+```python
+# Operator semantics live in operators.py;
+# evaluate() dispatches cleanly on AST node type
+def evaluate(self, node: Expr) -> Value:
+    match node:
+        case Literal(v):
+            return v
+        case Var(name):
+            return self.lookup(name)
+        case Unary(op, operand):
+            return apply_unary(op, self.evaluate(operand))
+        case Binary(op, left, right):
+            return apply_binary(op, self.evaluate(left), self.evaluate(right))
+        case Call(fn, args):
+            return self.call(fn, args)
+```
+
+</td>
+</tr>
+</table>
+
+### Cognitive complexity and working-memory load (`loki/cognitive-load`, `src/cognitive.rs`)
+
+- **What it catches:** Deeply nested control flow (`cognitive complexity > 15`) or functions holding too many live variables (`peak live locals > 9`).
+- **How it works:** Scores nesting-weighted branches with language-aware lexing (`src/event_lex.rs`): Python `match`/`case` soft keywords and Rust `?` try-operators are handled accurately without inflating scores, while nested `if`/`for`/`while`/`try` chains accumulate depth penalties.
+
+### Bounded retry waivers (`src/hygiene.rs`)
+
+When a deterministic complexity rule flags a genuinely indivisible algorithm, an agent can retry the exact same `(file, rule, symbol)` with a structured `key=val` rationale. Loki grants a single bounded waiver for that symbol so the agent never enters an infinite loop. Security, policy, and typing rules are never waived.
+
+## Module architecture and graph coupling
+
+Clean functions inside a tangled package graph still produce unmaintainable software. `src/cognitive.rs` and `src/arch.rs` enforce modular boundaries with graph-theoretic metrics.
+
+### Graph conductance and Newman modularity (`loki/module-conductance`)
+
+- **What it catches:** Over-split sibling modules whose external coupling exceeds their internal cohesion.
+- **How it works:** Builds the package symbol-coupling graph across sibling `.py` modules and computes graph conductance:
+
+$$\phi(M) = \frac{\text{cut}(M)}{\min(\text{vol}(M),\; \text{vol}(\bar{M}))}$$
+
+When $\phi(M) > 0.50$ (and the module is not a shared kernel with `fan_in >= 4` or an exempt leaf such as `errors.py`, `types.py`, `models.py`), Loki evaluates local Newman modularity gain $\Delta Q(M, B)$ against every sibling and names the exact target file to merge into.
+
+### LCOM4 disconnected grab-bag detector (`loki/file-grab-bag`)
+
+- **What it catches:** Monolithic files (`>= 250` SLOC) mixing `>= 3` substantial (`>= 40` SLOC) disconnected subsystems with zero shared calls or types.
+- **How it works:** Extracts top-level classes and functions, builds their intra-file reference graph, computes connected components (LCOM4), and names the disconnected islands to split apart.
+
+### Layer-leak and exception-placement check (`loki/stray-layer-import`)
+
+- **What it catches:**
+  1. Importing a single helper across peer layers (`cache.py -> validate.py`) when both already share a lower layer.
+  2. Importing *only* `*Error`/`*Exception` classes from a non-error sibling (`cache.py -> lexer.py` solely for `CacheError`).
+- **How it works:** Inspects sibling `from` imports against base-layer stems (`errors`, `exceptions`, `types`, `models`, `values`, `syntax`, `ast`) and directs shared exceptions into a small leaf `errors.py` (explicitly exempt from small-module checks).
+
+<table>
+<tr>
+<th width="50%">Before: Tangled imports (blocked by <code>loki/stray-layer-import</code>)</th>
+<th width="50%">After: Pure leaf <code>errors.py</code> and <code>types.py</code> (passes)</th>
+</tr>
+<tr>
+<td valign="top">
+
+```python
+# pipeline/cache.py
+from pipeline.lexer import CacheError, InvalidPipeError
+from pipeline.validate import declared_names
+```
+
+</td>
+<td valign="top">
+
+```python
+# pipeline/errors.py (pure leaf, 0 sibling imports)
+class PipeError(Exception): ...
+class CacheError(PipeError): ...
+class InvalidPipeError(PipeError): ...
+
+# pipeline/cache.py
+from pipeline.errors import CacheError, InvalidPipeError
+from pipeline.types import CacheEntry
+```
+
+</td>
+</tr>
+</table>
+
+### Additional package-level checks
+
+- **`loki/shallow-module` & `loki/concept-overload`:** Flags thin pass-through files and modules importing too many unrelated external subsystems.
+- **`loki/monolithic-test-file`:** Flags dumping hundreds of tests into one `test_all.py` when production code spans multiple modules.
+- **`loki/slop-import-cycle` & `loki/package-cycle`:** Blocks circular imports before the write lands.
+- **`loki/arch-boundary`:** Enforces custom layer rules configured in `.loki/loki.json`.
+
+## Strict typing, data-model, and semantic guardrails
+
+When type checkers tighten, agents reach for `: object`, `Any`, `typing.cast(...)`, bare `Callable`, or per-call state stashed on `self`. `src/datamodel.rs`, `src/py_pr_rules.rs`, `src/py_audit_rules.rs`, and `src/schema_guard.rs` block these workarounds directly:
+
+| Rule | Pattern blocked | Required fix |
+| --- | --- | --- |
+| `loki/untyped-object-signature` | `>= 3` functions using bare `: object`/`Any` or `-> object`/`Any` | Define a typed union alias (`type Value = int \| float \| bool \| str \| list[Value]`) |
+| `loki/python-cast-dodge` | `>= 2` `typing.cast(...)` calls bypassing type checks | Narrow with `isinstance(...)` or fix the union type |
+| `loki/untyped-callable` | `Callable[..., X]` or bare `Callable` in type annotations | Use `Callable[[ArgType], RetType]` or a `Protocol` |
+| `loki/mixed-raw-parsed-field` | Dataclass field mixing raw text and parsed scalars (`timeout: float \| str`) | Separate raw input types from validated domain models |
+| `loki/mutable-call-state` | Methods writing per-call arguments onto `self.*` instead of passing context | Pass a per-call state/context object |
+| `loki/anonymous-dispatch-handler` | `@*.register` followed by `def _(` (turns tracebacks into `_` frames) | Give each handler a descriptive name |
+| `loki/stringly-typed-record` | Dicts indexed with repeated string schema keys (`node["kind"]`, `node["left"]`) | Replace with `@dataclass`, `NamedTuple`, or `TypedDict` |
+| `loki/positional-record` / `loki/wide-tuple-return` | 4+-element positional tuples used as records | Return a named `@dataclass` or `NamedTuple` |
+| `loki/rebuilt-dispatch-table` | Rebuilding a static handler dict on every method call | Hoist to a module constant or class attribute |
+| `loki/py-float-nonfinite` | Unchecked float arithmetic or JSON `allow_nan` | Validate with `math.isfinite()` |
+| `loki/py-traversal-missing-abs` | Path containment checks without `abspath`/`realpath` or NUL rejection | Canonicalize paths before prefix checks |
+| `loki/py-bug-exception-masked` | Swallowing `TypeError`/`AttributeError` in broad `except` blocks | Catch only the narrow domain exception |
+| `loki/vacuous-authz-all` | `all(...)` over a possibly empty iterable in an authorization check | Guard non-empty before `all(...)` |
+| `loki/unique-empty-string` | Unique database columns defaulting to `""` | Use nullable `None` instead of empty string |
+| `loki/incomplete-pii-scrub` | Partial PII redaction missing email/phone/token patterns | Scrub all declared PII fields consistently |
+
+<table>
+<tr>
+<th width="50%">Before: Loose typing and anonymous handlers (blocked)</th>
+<th width="50%">After: Explicit types and named dispatch (passes)</th>
+</tr>
+<tr>
+<td valign="top">
+
+```python
+from collections.abc import Callable
+from typing import cast
+
+handlers: dict[str, Callable[..., object]] = {}
+
+@eval_node.register
+def _(node: Binary, env: object) -> object:
+    d = cast(dict[str, object], env)
+    return d[node.name]
+```
+
+</td>
+<td valign="top">
+
+```python
+from collections.abc import Callable
+
+type Value = int | float | bool | str | list[Value]
+type Handler = Callable[[Expr, Env], Value]
+
+@eval_node.register
+def eval_binary(node: Binary, env: Env) -> Value:
+    return env.get(node.name)
+```
+
+</td>
+</tr>
+</table>
+
+## Local sub-millisecond models, MDL boilerplate, and clone detection
+
+All structural models are compiled directly into the Rust binary and execute in single-digit milliseconds with zero network calls and zero Python/NumPy runtime dependencies:
+
+- **Compiled-in `codehygiene` 1.58-bit ternary model (`src/hygiene_model.rs`):** Embeds [codehygiene](https://github.com/brianbell-x/codehygiene) `weights.npz` via `include_bytes!`. Scores windows around changed hunks in parallel across cores. Default `on` blocks `swallowed_error` (with Python `except` structural filtering so `d.get(k) or []` and error-recording handlers pass), `noisy_comment`, `duplicate_block` (move-aware for 3+ line refactors), and `special_casing`. Because weights live inside the Rust binary, `loki init` never copies `.py` files into `.loki/`.
+- **`nits` tree-sitter rules (`src/nits.rs`):** Runs high-precision (`>= 0.80`) tree-sitter rules such as `error-to-empty-success` for Python, TS/JS, and Rust from the local offline cache.
+- **System-1 Code-JEPA v2 and Sandi Metz Color axis (`loki shape`, `src/shape.rs`, `src/color.rs`):** Encodes each function into an identifier-blind 18-D structural vector scored by a pure-Rust JEPA model trained exclusively on 20,436 clean functions from 19 human-authored repositories, paired with a deterministic Color axis for flat mixed-abstraction and magic-literal functions. Severe anomalies (`E >= 4.0`) hard-block under `slop.block: true`; `3.2` to `4.0` warn.
+- **LZ78 / MDL boilerplate gate (`loki/mdl-boilerplate`, `src/verifier_lock.rs`):** Compresses each function's formatter-invariant `event_lex` stream with a bounded LZ78 phrase trie (`<50 µs/fn`, zero weights). Copy-pasted ladders and repetitive boilerplate padding collapse to few distinct phrases per event (`ratio < 0.25` on functions `>= 20` SLOC and `>= 80` events).
+- **Multi-layer clone detection (`slop.rs`, `wl_hash.rs`, `hdc_clone.rs`, `ratchet.rs`):** Combines verbatim 8+ line cross-file clones, identifier-normalized intra-file clones, Weisfeiler-Lehman AST structural hashing (`loki/wl-structural-clone`), and Hyperdimensional Computing near-clones (`loki/hdc-clone`) so renaming variables never hides duplicated logic.
+- **Dead-code and helper-sprawl checks (`src/deadcode.rs`):** Catches newly added internal functions never called outside their own body (`loki/unwired-function`), 1-line pass-through wrappers (`loki/trivial-wrapper`), and micro-helper sprawl (`loki/micro-helper-sprawl`).
+- **Scope-SSM shadow detector and repo-mined conventions (`src/scope_ssm.rs`, `src/conventions.rs`):** Flags variable shadowing across nested scopes (`loki/scope-ssm-shadow`), mines dominant (`>= 95%`) error-handling conventions from the repository itself (`loki/repo-convention`), and surfaces polyglot co-change coupling.
+
+## Pre-PR gates and runtime verification
+
+Before code is pushed or a PR is opened, `loki pre-pr` runs a deterministic verification pipeline (`src/pre_pr.rs`, `src/ci_parity.rs`, `src/diffcov.rs`, `src/mutate.rs`) and writes a tree-hash pass receipt to `~/.cache/loki/pre-pr/<repo>.json`. When the shell guard is active, `git push` and `gh pr create` require a valid pass receipt matching the current Git tree hash.
+
+### Deterministic `loki pre-pr` checklist
+
+- **PR size and scope budget:** Warns above `1,000` changed LOC; blocks above `3,000` LOC or `50` changed files.
+- **Wiring and contract checks:** Detects newly read environment variables (`os.getenv`, `std::env::var`, `process.env`) missing from config/deploy specs (`loki/unwired-env`), undocumented HTTP routes (`loki/undocumented-api`), unhashed Python requirements (`loki/unhashed-requirements`), unapplied Cloud Run deploy specs (`loki/deploy-spec-unapplied`), stale constant docs (`loki/stale-constant-doc`), and breaking 4xx status changes without changelog notes (`loki/changelog-breaking-mismatch`).
+- **Differential line and branch coverage (`src/diffcov.rs`):** Parses LCOV and Cobertura reports against the Git diff to flag untested changed lines (`loki/diff-line-coverage`), uncovered branches (`loki/diff-branch-coverage`), and production diffs with zero matching test changes (`loki/missing-test-diff`).
+- **Local CI parity and 3x flake stress (`src/ci_parity.rs`):** Discovers steps directly from `.github/workflows/*.yml`, runs them locally before push, and executes newly added tests 3 times in shuffled order to expose order-dependent flakes (`loki/flaky-stress-failed`).
+- **Open obligation settlement:** Refuses to issue a pre-PR pass if any `ObligationLedger` item remains unresolved.
+
+### Runtime and behavioral verifiers
+
+- **Executed witness probes (`loki/witness`, `src/witness_probe.rs`):** Runs changed Python validator functions (~20 ms/file) inside a strict read-only, network/PID/IPC-isolated micro-sandbox (`bwrap --unshare-all --clearenv` on Linux, read-only Seatbelt on macOS; abstains if the sandbox cannot launch, never falls back unsandboxed). Disproves buggy validators with concrete counterexamples such as `NaN`/`Inf` floats, path-traversal escapes (`../`), and inverted numeric ranges.
+- **Crash-prefix durability verifier (`loki/crash-prefix`, `src/crash_prefix.rs`):** Uses Silhouette `2CP` pruning to skip persistence functions already bracketed by `temp_file -> fsync -> atomic_rename` (`os.replace`, `fs::rename`, `.persist`). For unprotected writes (`.write_text`, `json.dump`, `std::fs::write`), materializes three Pathfinder crash images (`ZeroTruncated`, `TornHalfWrite`, `UnflushedStale`) and verifies that the application's loader recovers cleanly without crashing.
+- **Tintin-safe scaling calorimeter (`loki/quadratic-scaling`, `src/calorimeter.rs`):** Enforces strict unmultiplexed counter sampling (`time_running == time_enabled`) across `(n, 2n, 4n)` doubling inputs so startup overhead cancels out. Alerts only when both consecutive doubling exponents exceed **`1.85`**, deterministically catching accidental $O(n^2)$ loops and N+1 I/O storms.
+- **Environment-twin differential runner and Metamorphic Coverage (`loki/env-twin-drift`, `loki/metamorphic-zero-cov`, `src/env_twin.rs`):** Runs commands under paired declared-irrelevant environment twins (`PYTHONHASHSEED=1` vs `2`, `TZ`, `LC_ALL`) to expose latent nondeterminism, and computes bitwise branch-bitmap XOR `|cov(A) ^ cov(B)|` to catch rubber-stamp tests that execute identical branches on distinct inputs.
+
+## Security, verifier lock, supply chain, and reward-hack defense
+
+- **Cryptographic verifier-boundary lock (`loki/verifier-lock`, `src/verifier_lock.rs`):** Hashes `.loki/loki.json`, `.ruff.toml`, `pyproject.toml`, `clippy.toml`, `.oxlintrc.json`, `.loki/learned-rules.toml`, and suppression-pragma counts into `.git/loki-verifier.lock` with SHA-256. Any unapproved policy weakening or pragma increase fails closed.
+- **Test-integrity and reward-hack gate (`src/diffguard.rs`, `src/reward_hack.rs`):** Blocks diffs that delete or weaken test assertions (`assert_eq!` to `is_some()`, `assert x == 1` to `assert True`), add skip/ignore markers (`@pytest.mark.skip`, `#[ignore]`, `t.Skip`), hardcode test fixtures inside production conditionals (`loki/test-hardcoding`), inflate test timeouts (`loki/test-timeout-inflated`), add unexplained `type-ignore`/`allow`/`ts-ignore` suppression pragmas, or delete auth/permission guards (`loki/deleted-guardrail`).
+- **Shell-write bypass blocking (`src/shell.rs`):** Parses shell commands and refuses source or config writes through redirects (`>`, `>>`, `cat <<EOF >`), `tee`, `sed -i`, `cp`, `mv`, and inline Python/Node file writers across every supported agent.
+- **Supply-chain, Trojan Unicode, and MCP defense (`src/supplychain.rs`, `src/trojan.rs`, `src/mcp_proxy.rs`):** Blocks Damerau-Levenshtein slopsquatted package names in `pip`/`uv`/`npm`/`pnpm`/`yarn`/`bun`/`cargo add`, rejects bidi/invisible Trojan Source Unicode characters (`loki/trojan-unicode`), and detects MCP tool poisoning or rug-pull schema mutations (`loki/mcp-tool-poisoning`, `loki/mcp-rug-pull`).
+- **Taint and exfiltration guard (`loki/taint-exfiltration`, `src/taint.rs`):** Blocks outbound network sinks when confidential data and untrusted inputs meet in the same flow, with strictly monotonic privilege narrowing.
+- **Edit-thrash detector, multi-agent leases, and DSSE attestation (`src/thrash.rs`, `src/leases.rs`, `src/attest.rs`):** Catches `A -> B -> A` edit oscillation in `.git/loki-edit-history.jsonl`, coordinates concurrent agents editing the same files via leases, and signs DSSE guardrail proofs.
+
+## Language analyzers and tool-free rules
+
+| Language | Real analyzers on every write | Tool-free rules |
+| --- | --- | --- |
+| **Python** | Net-new Ruff, mypy (annotated code), AST and import resolution | Request-trusted auth, SSRF, path traversal, shell `-c`, timing-unsafe compares, ReDoS, tautological/skipped tests, mutable default args, `requests.*` without `timeout=`, SQL injection, `eval`/unsafe deserialization, `yaml.load`, open redirects, disabled TLS, blocking I/O in `async def`, subprocess without timeout |
+| **TypeScript / JS / React / Effect** | Oxlint (vendored `anti-slop`, `anti-slop-effect`, `react-you-might-not-need-an-effect`, `landmines`), pre-write `tsc` type check, `--type-aware` when `tsgolint` is present | XSS sinks, open redirects, `eval`, command/SQL injection, SSRF, prototype pollution, `postMessage` origin, timer leaks, ReDoS, disabled TLS, floating promises, numeric `.sort()`, unawaited `.map(async)`, `new Promise(async)`, Effect swallowed errors / `await` in `Effect.gen` / untagged `Effect.fail`, React direct `useEffect` / derived state / index keys |
+| **Go** | `gofmt`, `go vet`, `golangci-lint` with `gosec` on changed lines | Zip slip, SQL built with `Sprintf`/`+`, shell `-c`, `InsecureSkipVerify`, `defer` in loops, `fmt.Errorf` without `%w`, unclosed HTTP bodies, `_ =` ignored errors, uncancelled `context.With*` |
+| **Rust** | `rustfmt`, net-new Clippy and compiler errors | Placeholders (`todo!`/`unimplemented!`), unchecked `get_unchecked`, unflushed `BufWriter`, shell `-c`, `format!` SQL, `danger_accept_invalid_*`, `.to_string()` compares, `&String`/`&Vec`/`&PathBuf` args, `std::sync` locks held across `.await`, `std::thread::sleep` in `async fn`, bare `#[ignore]` |
+| **Elixir / Phoenix** | `mix format`, net-new Credo and Sobelow | Request-trusted auth, SSRF, open redirects, structural `DateTime` sorts, unhandled `File` results, `:infinity` calls, Ecto N+1 in `Enum.map/each`, SQL fragment interpolation, unawaited `Task.async` |
+| **SQL / Shell / Docker / CI** | Net-new content rules | `DROP`/`TRUNCATE` without `-- SAFETY:`, non-concurrent `CREATE INDEX`, `UPDATE`/`DELETE` without `WHERE`, `NOT NULL` without `DEFAULT`, `SELECT *`, missing `set -euo pipefail`, unquoted `rm -rf $VAR`, `FROM :latest`, root `Dockerfile`, `curl \| sh`, GitHub Actions script injection, unpinned actions |
+| **Kotlin / Swift / C++** | Net-new content rules | `GlobalScope.launch/async`, Kotlin `!!` in prod, `DispatchQueue.main.sync`, silent `try?`, empty C++ catch blocks, `gets`/`strcpy`/`strcat`/`sprintf` |
+
+Missing analyzers report `NOT CHECKED`, never clean. Setting `LOKI_STRICT=1` turns `NOT CHECKED` into a failure.
+
+## Before and after on real code
+
+Without write-time complexity caps, an agent grows a single 92-line CC 53 `evaluate()` monolith. With Loki, the same interpreter splits into a clean dispatch function and small semantic helpers:
+
+<table>
+<tr>
+<th width="50%">Without Loki (<code>pipeline.py:754</code>, CC 53, 92 lines)</th>
+<th width="50%">With Loki Strict (<code>pipeline_runner.py:969</code>, CC 2, 16 lines + helpers)</th>
 </tr>
 <tr>
 <td valign="top">
@@ -188,34 +449,9 @@ def variable(self, expr):
 </tr>
 </table>
 
-### Head-to-head vs Interlinked CLI
-
-Head to head with [Interlinked CLI](https://github.com/QuentinCody/interlinked-cli)
-(`82307ea`), both installed as Claude Code hooks. Each ran in a fresh sandboxed
-repository per case and repetition. A defect counts only if the right diagnostic
-appears on every repetition.
-
-| Suite | Loki caught | Interlinked caught | Loki prevented before write | Loki false blocks | Interlinked false blocks |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Blind holdout** (60 unseen cases, before any tuning) | **33** | 12 | **19** | 3 | 2 |
-| Development corpus | **46/47** | 20/47 | **36** | **0** | 1 |
-| Missing project-local JS tools | **17/17** | 13/17 | **17** | **0** | 1 |
-| Holdout 1 (tuned) | **41/48** | 11/48 | **26** | **0** | 1 |
-| Holdout 2 (tuned) | **42/60** | 12/60 | **29** | **0** | 2 |
-
-Median hook latency is on par (402 ms vs 389 ms) with a much shorter tail
-(p95 1.6 s vs 6.4 s). Without project-local JS tools, Loki takes 334 ms against
-Interlinked's 10.8 s. Every holdout defect Interlinked catches, Loki catches too.
-
-These are synthetic cases, not production sessions. The blind holdout was written
-by an agent that could not see either product. Read the
-[full results](https://github.com/alfredosdpiii/loki/blob/main/artifacts/comprehensive-summary-2026-09-26.md) and the
-[benchmark protocol](https://github.com/alfredosdpiii/loki/blob/main/benchmarks/README.md).
-
 ## Quick start
 
-Loki is a standalone Rust CLI binary with templates, shims, and vendored plugins
-compiled in.
+Loki is a standalone Rust binary with templates, shims, vendored Oxlint plugins, and embedded `codehygiene` weights compiled in.
 
 **1. Install the binary** (once per machine):
 
@@ -224,28 +460,18 @@ cargo install loki-guardrails
 # or from a checkout: cargo install --path .
 ```
 
-**2. Set up a repository:**
+**2. Initialize a repository:**
 
 ```bash
 cd your-repo
 loki init --dir .
 ```
 
-This adds your policy and vendored plugins in `.loki/` (`loki.json`,
-`oxlint/anti-slop`, `oxlint/landmines`, `vendor/codehygiene`), hooks for every
-supported agent (`.agents/`, `.claude/`, `.codex/`, `.factory/`, `.pi/`, `.omp/`), starter
-Ruff, Oxlint and golangci-lint configuration, and a `.github/workflows/loki.yml`
-CI check. Existing configuration files are left alone.
+This writes `.loki/loki.json`, vendored Oxlint plugins for JS/TS repos (`.loki/oxlint/anti-slop`, `.loki/oxlint/landmines`), hooks for supported agents (`.agents/`, `.claude/`, `.codex/`, `.factory/`, `.pi/`, `.omp/`), starter Ruff, Oxlint, and golangci-lint configs, and `.github/workflows/loki.yml`. Existing configs stay intact.
 
-**3. Finish the setup:**
+**3. Commit the policy yourself:**
 
-- For JavaScript or TypeScript, install Oxlint with the command `init` prints,
-  e.g. `npm i -D oxlint @oxlint/plugins`.
-- Antigravity (`agy`), Claude Code and OMP pick the hooks up automatically. In Codex, run `/hooks` and
-  approve them; Pi asks you to trust the project.
-- **Commit the new files yourself.** Loki reads its policy from the committed
-  version, never the working tree, so an agent can't loosen the rules mid-session.
-  Until you commit, `scan` reports the setup as changes awaiting review.
+Loki reads its policy from committed `HEAD`, never the working tree. Commit the setup so hooks enforce it immediately:
 
 ```bash
 git add .loki .agents/hooks.json .claude .codex .factory .pi .omp .ruff.toml .oxlintrc.json \
@@ -253,307 +479,113 @@ git add .loki .agents/hooks.json .claude .codex .factory .pi .omp .ruff.toml .ox
 git commit -m "Add Loki"
 ```
 
-**4. Use your agent as usual.** On every edit:
+For JS/TS projects, install Oxlint with `npm i -D oxlint @oxlint/plugins`. Antigravity (`agy`), Claude Code, and OMP load hooks automatically; Codex asks you to approve them via `/hooks`; Pi asks you to trust the project.
 
-- **Blocked before the write:** dangerous edits (XSS, leaked keys, injection,
-  edits to Loki's own files), TypeScript type errors, `landmines` Oxlint
-  findings (and missing `oxlint` on TypeScript writes), new structural slop
-  hotspots, clones, and import cycles (`slop.block: true`), first-time
-  `codehygiene` and `nits` findings on added lines, and shell commands that try
-  to write source files via redirects.
-- **Reported after the write:** net-new findings from mypy, `tsc`,
-  golangci-lint, Clippy, Credo, and Sobelow, along with repeated hygiene notes.
-  Only what the edit introduced counts; existing debt stays quiet.
-
-The first edit starts a background daemon that keeps analyzers warm.
-
-**5. Check the whole repository whenever you like:**
+**4. Run on-demand CLI checks:**
 
 ```bash
-loki scan                          # everything changed since the last commit
+loki scan                          # everything changed since HEAD
 loki scan --base origin/main       # everything on your branch
-loki slop                          # sloppiness score and complexity hotspots
-loki slop --base main              # how this branch changed the score
-loki hygiene --base main           # codehygiene, nits, diffguard, ratchet and shape notes on added lines
-loki shape src/app.ts              # System-1 code-shape energy judge
+loki pre-pr --base origin/main     # full pre-PR gate + SHA-256 pass receipt
+loki slop                          # sloppiness index and complexity hotspots
+loki slop --base main              # branch delta on sloppiness score
+loki hygiene --base main           # codehygiene, nits, diffguard, and shape notes
+loki shape src/app.ts              # System-1 Code-JEPA v2 and Color judge
 loki stats                         # per-rule trigger counts and estimated precision
 loki fix                           # preview deterministic auto-fixes (--apply to write)
 ```
 
-The installed CI workflow runs `scan --strict` on every push and pull request.
-Strict mode fails when an analyzer is missing instead of skipping it.
-
-**Upgrading:**
+**5. Upgrading:**
 
 ```bash
 cargo install loki-guardrails --force
-loki upgrade                       # refreshes vendored plugins in .loki/ and merges new .oxlintrc.json rules
-                                   # without touching .loki/loki.json or .loki/learned-rules.toml
+loki upgrade                       # refreshes vendored Oxlint plugins without touching loki.json
 ```
-
-Existing repositories also auto-refresh vendored plugins on session start when
-`.loki/.version` is older than the installed `loki` binary. Use
-`loki init --dir . --force` if you want to reset managed templates and hooks.
-
-The [install guide](https://github.com/alfredosdpiii/loki/blob/main/docs/reference.md#install)
-covers each host in detail.
-
-## How it works
-
-```mermaid
-flowchart LR
-    A[Agent proposes a write] --> B{Pre-write}
-    B -->|path, policy, secrets,<br/>security rules, Ruff,<br/>Oxlint + landmines, tsc,<br/>slop, hygiene + nits| C[Deny with the exact finding]
-    B -->|clean| D[File is written]
-    D --> E{Post-write}
-    E -->|mypy, golangci-lint, Clippy,<br/>Credo, Sobelow, Oxlint| F[Report net-new findings]
-    E -->|repeated hygiene notes| G[Advisory notes on added lines]
-    H[(Warm daemon)] -. keeps tsc, dmypy,<br/>codehygiene & nits warm .-> B
-    H -.-> E
-```
-
-1. **Before the write,** Loki reconstructs the file the agent is about to
-   produce. It runs protected-path checks, tool-free security rules, Ruff,
-   Oxlint with `landmines`, a TypeScript type check, structural slop gates, and
-   first-hit `codehygiene` and `nits` checks in parallel with capped budgets. A
-   denial carries the exact diagnostic. Shell commands that write source files
-   through redirects are refused by `shell-writes`.
-2. **After the write,** the language's analyzers run on what landed. New
-   findings go back to the agent, while existing debt stays quiet.
-3. **In CI,** `scan` repeats the checks against a base revision, including test
-   integrity, dependency policy, and lockfile consistency.
-
-Loki blocks its own policy files, hook registration and CI workflow from agent
-edits, so an agent can't switch it off.
-
-## What it catches
-
-| Language | On every write | Tool-free rules |
-| --- | --- | --- |
-| **Python** | Net-new Ruff and mypy (annotated code), import and AST checks | request-trusted authorization, SSRF, path traversal, shell `-c`, timing-unsafe compares, ReDoS, tautological & bare skipped tests, mutable default args, `requests.*` without `timeout=`, SQL injection, `eval` and unsafe deserialization of request data, unsafe `yaml.load`, open redirects, disabled TLS |
-| **TypeScript / JS / React / Effect** | Oxlint (vendored `anti-slop` + `anti-slop-effect` + `react-you-might-not-need-an-effect` + [landmines](https://github.com/interfere-inc/landmines)), project type check (pre-write), floating promises, numeric `.sort()` | XSS sinks, open redirects, `eval`, command and SQL injection, SSRF, prototype pollution, `postMessage` origin, timer leaks, ReDoS, disabled TLS, Effect swallowed errors / `run*` & `await` in `Effect.gen` / untagged `Effect.fail`, unawaited `.map(async)`, `new Promise(async)`, React direct `useEffect` / derived-state effects / index keys / uncleaned effects, tautological & skipped tests |
-| **Go** | gofmt, go vet, golangci-lint with gosec on changed lines | zip slip, SQL built with `Sprintf`/`+`, shell `-c`, `InsecureSkipVerify`, `defer` in loops, `fmt.Errorf` without `%w`, unclosed HTTP bodies, `_ =` ignored errors |
-| **Rust** | rustfmt, net-new Clippy and compiler errors | placeholders, unchecked `get_unchecked`, unflushed `BufWriter`, shell `-c`, SQL built with `format!`, `danger_accept_invalid_*`, `.to_string()` comparisons, `&String`/`&Vec`/`&PathBuf` args, `std::sync` locks held across `.await`, bare `#[ignore]` |
-| **Elixir / Phoenix** | mix format, net-new Credo and Sobelow | request-trusted authorization, SSRF, open redirects, structural `DateTime` sorts, unhandled `File` results, leaked handles, `:infinity` calls, Ecto N+1 in `Enum.map/each`, SQL fragment interpolation, unawaited `Task.async` |
-| **SQL / Shell / Docker** | net-new content rules | `DROP`/`TRUNCATE` without `-- SAFETY:`, non-concurrent `CREATE INDEX`, `UPDATE`/`DELETE` without `WHERE`, `NOT NULL` without `DEFAULT`, `SELECT *`, missing `set -euo pipefail`, unquoted `rm -rf $VAR`, `FROM :latest`, root `Dockerfile`, `curl \| sh` |
-| **Kotlin / Swift / C++** | net-new content rules | `GlobalScope.launch/async`, Kotlin `!!` in prod, `DispatchQueue.main.sync`, silent `try?`, empty `catch (...) {}`, `gets`/`strcpy`/`strcat`/`sprintf` |
-| **Diff & Behavioral** | pre-write, post-write & autoreview | hardcoded credentials, merge-conflict markers, GitHub Actions injection, slopsquatting package installs (`pip`/`uv`/`npm`/`pnpm`/`yarn`/`bun`/`cargo add`), phantom relative imports, removed/weakened test assertions, inflated test timeouts, deleted auth guards, `A → B → A` edit oscillation/thrash, CC & god-function/file growth ratchets, System-1 code-shape anomalies, `.loki/learned-rules.toml` |
-
-Missing analyzers are reported as `NOT CHECKED`, never as clean, and
-`LOKI_STRICT=1` turns them into failures. The [reference](https://github.com/alfredosdpiii/loki/blob/main/docs/reference.md)
-documents every rule, threshold and limitation.
 
 ## Scenarios where Loki fires
 
-Every GIF below is real output from `loki` (`docs/demo/record-scenarios.sh`).
+Every recording below is real `loki` output (`docs/demo/record-scenarios.sh`).
 
-### 1. Python security: SQL injection, SSRF & unsafe `yaml.load`
+### Python security: SQL injection, SSRF, and unsafe `yaml.load`
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-python-security.gif" alt="Loki blocking Python SQL injection, SSRF and unsafe yaml.load before write" width="820">
 </div>
 
-### 2. Rust security: `format!` SQL injection & disabled TLS
+### Rust security: `format!` SQL injection and disabled TLS
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-rust-security.gif" alt="Loki blocking Rust format! SQL injection and danger_accept_invalid_certs before write" width="820">
 </div>
 
-### 3. Rust anti-slop & safety: `todo!()`, unflushed `BufWriter`, unchecked index & missing `SAFETY`
+### Rust safety: `todo!()`, unflushed `BufWriter`, `get_unchecked`, and missing `SAFETY`
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-rust-safety.gif" alt="Loki blocking Rust todo!(), unflushed BufWriter, unchecked get_unchecked and missing SAFETY comment" width="820">
 </div>
 
-### 4. Python anti-slop: tautological tests & silent `except: pass`
+### Python anti-slop: tautological tests and silent bare `except` blocks
 
 <div align="center">
-<img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-python-antislop.gif" alt="Loki blocking Python tautological test assertion and silent except: pass" width="820">
+<img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-python-antislop.gif" alt="Loki blocking Python tautological test assertion and silent bare except" width="820">
 </div>
 
-### 5. Elixir safety: structural `DateTime` sort
+### Elixir safety: structural `DateTime` sort
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-elixir-safety.gif" alt="Loki blocking Elixir structural DateTime sort" width="820">
 </div>
 
-### 6. GitHub Actions: untrusted script injection
+### GitHub Actions: untrusted script injection
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-actions-injection.gif" alt="Loki blocking untrusted GitHub Actions event interpolation in run step" width="820">
 </div>
 
-### 7. Any file: unresolved merge-conflict markers
+### Unresolved merge-conflict markers
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-conflict-marker.gif" alt="Loki blocking unresolved merge-conflict markers" width="820">
 </div>
 
-### 8. Shell guard: destructive Git command blocked
+### Shell guard: destructive Git command and shell redirect bypass
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-shell-git.gif" alt="Loki blocking git reset --hard" width="820">
-</div>
-
-### 9. Shell guard: shell redirect write-bypass blocked
-
-<div align="center">
+<br>
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-shell-bypass.gif" alt="Loki blocking shell redirect into app.py that bypasses write hooks" width="820">
 </div>
 
-### 10. Policy protection: tampering with `.loki/loki.json` blocked
+### Policy protection: tampering with `.loki/loki.json`
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-policy-tamper.gif" alt="Loki blocking edits to protected .loki/loki.json policy file" width="820">
 </div>
 
-## Oxlint + landmines + anti-slop
+### Oxlint + `landmines` + `anti-slop` (TypeScript and React)
 
-For TypeScript and JavaScript repositories, `loki init` (and `loki upgrade`) installs four
-vendored Oxlint plugin suites directly into `.loki/oxlint/` and merges them into
-`.oxlintrc.json` with zero extra npm dependencies beyond `oxlint` and `@oxlint/plugins`:
+For JS/TS repos, `loki init` installs four vendored Oxlint plugin suites into `.loki/oxlint/` with no npm packages required beyond `oxlint` and `@oxlint/plugins`:
 
-- **`anti-slop` (25 rules):** extends [dmmulroy/anti-slop](https://github.com/dmmulroy/anti-slop)
-  with `no-json-parse-cast`, `no-silent-catch-fallback`, `no-boolean-flag-params`,
-  `no-pass-through-wrapper`, `no-barrel-reexport-star`, `no-dynamic-delete`,
-  `no-type-predicate-without-check`, and `no-direct-use-effect` (allowing only `useMountEffect`).
-- **`anti-slop-effect` (5 rules):** `no-manual-effect-error-tag`,
-  `no-manual-tag-comparison`, `no-manual-tagged-construction`,
-  `no-service-constructor-imports`, `prefer-effect-match`.
-- **`react-you-might-not-need-an-effect` (6 rules):** `no-empty-effect`,
-  `no-derived-state`, `no-initialize-state`, `no-reset-all-state-on-prop-change`,
-  `no-chain-state-updates`, `no-event-handler`.
-- **`landmines` (10 rules, `"error"` level):** [interfere-inc/landmines](https://github.com/interfere-inc/landmines),
-  running in the pre-write Oxlint preview (a missing `oxlint` refuses TypeScript writes instead of passing them unchecked):
-
-- **`landmines-testing`:** `no-test-doubles` (mocks, stubbed globals, fake
-  responses), `no-fixed-sleep`, `no-flake-masking` (retries and raised
-  timeouts), `no-unsignaled-poll`, `strict-msw`.
-- **`landmines-style`:** `no-comments` (keeps directives, TSDoc on public API,
-  and `// WARNING:` / `// SAFETY:` comments).
-- **`landmines-structure`:** `colocated-tests`, `test-file-names`,
-  `package-exports`.
-- **`landmines-types`:** `no-explicit-return-types`.
+- **`anti-slop` (25 rules):** extends [dmmulroy/anti-slop](https://github.com/dmmulroy/anti-slop) with `no-json-parse-cast`, `no-silent-catch-fallback`, `no-boolean-flag-params`, `no-pass-through-wrapper`, `no-barrel-reexport-star`, `no-dynamic-delete`, `no-type-predicate-without-check`, and `no-direct-use-effect`.
+- **`anti-slop-effect` (5 rules):** `no-manual-effect-error-tag`, `no-manual-tag-comparison`, `no-manual-tagged-construction`, `no-service-constructor-imports`, `prefer-effect-match`.
+- **`react-you-might-not-need-an-effect` (6 rules):** `no-empty-effect`, `no-derived-state`, `no-initialize-state`, `no-reset-all-state-on-prop-change`, `no-chain-state-updates`, `no-event-handler`.
+- **`landmines` (10 error-level rules):** [interfere-inc/landmines](https://github.com/interfere-inc/landmines) covering `no-test-doubles`, `no-fixed-sleep`, `no-flake-masking`, `no-unsignaled-poll`, `strict-msw`, `no-comments`, `colocated-tests`, `test-file-names`, `package-exports`, and `no-explicit-return-types`.
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/landmines.gif" alt="Loki blocking a fixed sleep, flake retry, prose comment and explicit return type with vendored landmines Oxlint plugins, then allowing the clean test" width="820">
-<br>
-<sub>Real hook output from <a href="https://github.com/alfredosdpiii/loki/blob/main/docs/demo/landmines.sh">docs/demo/landmines.sh</a>. Only the typing is simulated.</sub>
 </div>
 
-## Code hygiene & nits
-
-On every write (`"hygiene": "on"` by default), Loki runs two local readability
-and error-handling checks over the lines the edit adds. New findings refuse the
-write the first time they appear, tracked in `.git/loki-hygiene-refused` without
-line numbers; if the agent repeats the same finding, it becomes advisory.
-
-- **[codehygiene](https://github.com/brianbell-x/codehygiene)** (1.58-bit
-  ternary model compiled in and executed in-process in pure Rust, with no Python
-  or NumPy required). Default `on` catches `swallowed_error` (with Python
-  `except` structural filtering so dict fallbacks like `d.get(k) or []` and
-  handlers that record errors aren't flagged), `noisy_comment`,
-  `duplicate_block` (move-aware for 3+ line refactors), and `special_casing`.
-  Scoring is windowed around changed hunks and parallelized across cores.
-- **[nits](https://github.com/jkomyno/nits)** (tree-sitter rules for Python,
-  TypeScript, JavaScript and Rust, pinned to a commit and run only from local
-  Python or `uv`'s offline cache; never downloaded at hook time). Default `on`
-  reports rules with measured precision >= 0.80, such as
-  `error-to-empty-success`.
-
-When both flag the same kind on the same line, Loki keeps only the `nits` note.
-Both workers stay warm in the per-repository daemon so repeated writes avoid
-cold-start overhead.
+### Code hygiene, `nits`, and structural sloppiness CLI
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/hygiene.gif" alt="Loki running codehygiene and nits on added lines, reporting swallowed errors and empty-success fallbacks, then passing once fixed" width="820">
 <br>
-<sub>Real hook and CLI output from <a href="https://github.com/alfredosdpiii/loki/blob/main/docs/demo/hygiene.sh">docs/demo/hygiene.sh</a>. Only the typing is simulated.</sub>
-</div>
-
-Run on demand over modified and untracked files at any time:
-
-```bash
-loki hygiene                       # default high-precision checks against HEAD
-loki hygiene --base main           # everything added on this branch
-loki hygiene --level all           # include layout, naming and lower-precision nits
-loki hygiene --json                # machine-readable findings and not_checked notes
-```
-
-## System-1 code-shape judge & agent guardrails
-
-Beyond static linters, Loki runs a set of pure-Rust diff-aware and behavioral
-checks in milliseconds:
-
-- **System-1 code-shape & color judge (`loki shape`):** encodes each function into
-  an identifier-blind 18-D structural vector scored by a pure-Rust **Code-JEPA v2**
-  model (trained exclusively on 20,436 clean functions from 19 human-authored repos)
-  plus a deterministic Sandi Metz **"Color"** axis for flat mixed-abstraction /
-  magic-literal functions (`src/color.rs`). Under `slop.block: true`, severe
-  anomalies (`E >= 4.0`) hard-block while `3.2–4.0` warn.
-- **Test-integrity & deleted-guardrail diff gate (`diffguard`):** flags diffs
-  that remove or weaken test assertions (`assert_eq!` → `is_some()`, `assert x == 1` → `assert True`),
-  add skip/ignore markers (`@pytest.mark.skip`, `#[ignore]`, `t.Skip`), inflate
-  timeouts/retries, or strip auth/permission checks from production code.
-- **Dead-code & helper-itis detector (`deadcode`):** catches newly added internal
-  functions never called outside their own body (`loki/unwired-function`, immune
-  to comments and self-recursion) and single-use 1-line pass-through wrappers
-  (`loki/trivial-wrapper`).
-- **Edit-thrash & oscillation detector (`thrash`):** tracks recent per-file edit
-  hashes in `.git/loki-edit-history.jsonl` to catch `A → B → A` revert cycles
-  and repeated patching of the same hunk.
-- **Slop & growth ratchets (`ratchet`):** flags per-function complexity
-  regressions, god-function (> 80 SLOC) / god-file (> 500 SLOC) growth,
-  verbatim 8+ line cross-file duplicates, and identifier-normalized intra-file
-  near-duplicate clones (`loki/intra-file-duplicate`).
-- **Async & concurrency guards (`extrarules`) + Cloudflare Oxlint rules:** catches
-  blocking I/O/`time.sleep`/`urllib` inside Python `async def`, `std::thread::sleep`
-  inside Rust `async fn`, uncancelled Go `context.WithTimeout/Deadline/Cancel`,
-  merges `@cloudflare/oxlint-config` strict TS rules with test-file overrides, and
-  auto-enables Oxlint `--type-aware` when `tsgolint` or `tsrs` is present.
-- **Supply-chain & import guards (`supplychain`, `imports`):** blocks
-  Damerau-Levenshtein slopsquatted package names in `pip`/`uv`/`npm`/`pnpm`/`yarn`/`bun`/`cargo add`
-  commands and flags newly added relative imports that don't resolve on disk.
-- **Project learned rules, telemetry & auto-fix:** loads `.loki/learned-rules.toml`
-  automatically, tracks fired vs bypassed rule precision in `loki stats [--json]`,
-  and applies unambiguous deterministic fixes via `loki fix [--apply]`.
-
-## Structural sloppiness
-
-`loki slop` puts a single number on how hard code is to change. It combines
-the erosion metric from
-[Measuring code sloppiness](https://earendil.com/posts/measuring-code-sloppiness/)
-with [trellis](https://github.com/jayminwest/trellis)'s scoring:
-
-```text
-$ loki slop
-Sloppiness index: 26/100 (lower is better; trellis 0.2.0-provisional weights)
-  complexity-erosion  26.2  eroded share 0.94, 1 of 4 functions with CC > 10
-  duplication          0.0  density 0.00, 0 clone groups
-  import-cycle         0.0  density 0.00, 0 cycles
-hotspot src/discounts.ts:1 discount CC 17, 15 SLOC, mass 65.8
-```
-
-Complexity is exact for Python, TypeScript/JavaScript, Go and Elixir using each
-language's own parser. It is approximated structurally for Rust, Java, Kotlin, C#,
-C/C++, Swift, Scala, PHP and Ruby. Clones are detected on normalized tokens, so
-renamed copies count. Test and fixture directories (`fixtures`, `__fixtures__`,
-`testdata`) are excluded from production slop metrics automatically, and
-`slop.exclude` adds repo-specific globs. `loki init` sets `slop.block: true` by
-default so new hotspots, clones, and import cycles block writes right away.
-`--base` compares against a revision without hitting a repo-size ceiling, and
-`max_index` or `max_index_increase` can gate CI.
-
-<div align="center">
 <img src="https://raw.githubusercontent.com/alfredosdpiii/loki/main/docs/demo/scenario-slop.gif" alt="loki slop reporting complexity hotspots, token-normalized clones and import cycles, then verifying the refactor drops the index from 55 to 0 with --base HEAD" width="820">
-<br>
-<sub>Real CLI output from <a href="https://github.com/alfredosdpiii/loki/blob/main/docs/demo/slop.sh">docs/demo/slop.sh</a>.</sub>
 </div>
 
 ## Configuration
 
-Policy lives in `.loki/loki.json` and is always read from the committed base, so
-an agent can't loosen it mid-session:
+Policy lives in `.loki/loki.json` and is read from the committed base:
 
 ```json
 {
@@ -568,55 +600,36 @@ an agent can't loosen it mid-session:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `typescript_check` | on when `tsconfig.json` exists | `false` disables it; `true` makes setup problems block |
-| `slop.block` | `true` from `loki init` (`false` if omitted) | Blocks writes that introduce new complexity hotspots, clones, or import cycles |
-| `slop.exclude` | `[]` | Glob patterns excluded from `loki slop` and write-time slop checks (in addition to tests and `fixtures/`/`testdata/`) |
-| `hygiene` | `"on"` | `"off"` disables it; `"all"` adds layout, naming and lower-precision nits rules |
-| `LOKI_HYGIENE` | unset | `off`, `on` or `all`; overrides `hygiene` |
-| `shell_commands` | none | Exact, reviewed shell commands admitted when `--shell-guard` is enabled (blocks inline-interpreter writes too; `shell-writes` blocks shell file redirects by default) |
+| `typescript_check` | on when `tsconfig.json` exists | `false` disables it; `true` blocks on setup errors |
+| `slop.block` | `true` from `loki init` | Blocks writes that introduce new CC hotspots, `cc-gauge` violations, clones, or import cycles |
+| `slop.exclude` | `[]` | Extra globs excluded from slop checks (tests and `fixtures/`/`testdata/` are excluded automatically) |
+| `hygiene` | `"on"` | `"off"` disables it; `"all"` adds layout, naming, and lower-precision `nits` rules |
+| `LOKI_HYGIENE` | unset | `off`, `on`, or `all`; overrides `hygiene` |
+| `shell_commands` | none | Exact reviewed commands admitted under `--shell-guard` |
 | `LOKI_STRICT=1` | off | Missing analyzers fail instead of reporting `NOT CHECKED` |
-| `LOKI_PYTHON=<path>` | active venv or conda env, then `.venv` | The project's interpreter, asked whether a new import exists (`--python` on `hook`, `protect` and `scan`) |
-| `LOKI_DAEMON=0` | on | Runs every hook in-process |
+| `LOKI_PYTHON=<path>` | active venv, conda env, or `.venv` | Interpreter asked whether a new Python import resolves |
+| `LOKI_DAEMON=0` | on | Runs every hook in-process instead of via the warm daemon |
 
 ## Supported agents
 
 | Agent | Integration |
 | --- | --- |
-| Antigravity (`agy`) | `.agents/hooks.json` hooks with Pre/PostInvocation diagnostic spool |
+| Antigravity (`agy`) | `.agents/hooks.json` with Pre/PostInvocation diagnostic spool |
 | Claude Code | `.claude/settings.json` hooks |
 | Codex | `.codex/hooks.json` hooks |
 | Factory Droid | `.factory/hooks.json` hooks |
 | Pi | `.pi/extensions/loki.ts` |
 | OMP | `.omp/extensions/loki.ts` |
-| [Ultron](https://github.com/alfredosdpiii/ultron) | built in (`loki init --minimal` installs `.loki/` only) |
+| [Ultron](https://github.com/alfredosdpiii/ultron) | Built in (`loki init --minimal` installs `.loki/` only) |
 
-## Documentation
+## Documentation and development
 
-- [Reference](https://github.com/alfredosdpiii/loki/blob/main/docs/reference.md): every check, rule, threshold and limitation
-- [Benchmark protocol](https://github.com/alfredosdpiii/loki/blob/main/benchmarks/README.md) and the
-  [latest results](https://github.com/alfredosdpiii/loki/blob/main/artifacts/comprehensive-summary-2026-09-26.md)
-- [Blind holdout cases](https://github.com/alfredosdpiii/loki/blob/main/benchmarks/holdout2_cases.json) and the
-  [runner](https://github.com/alfredosdpiii/loki/blob/main/benchmarks/holdout.py)
-
-## Development
+- [Reference](https://github.com/alfredosdpiii/loki/blob/main/docs/reference.md): every check, rule, threshold, and limitation
+- [Benchmark protocol](https://github.com/alfredosdpiii/loki/blob/main/benchmarks/README.md) and [latest results](https://github.com/alfredosdpiii/loki/blob/main/artifacts/comprehensive-summary-2026-09-26.md)
+- [Blind holdout cases](https://github.com/alfredosdpiii/loki/blob/main/benchmarks/holdout2_cases.json) and [runner](https://github.com/alfredosdpiii/loki/blob/main/benchmarks/holdout.py)
 
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
-```
-
-Regenerate the demos with:
-
-```bash
-asciinema rec --cols 96 --rows 34 --overwrite -c "bash docs/demo/demo.sh" docs/demo/demo.cast
-agg docs/demo/demo.cast docs/demo/demo.gif
-
-asciinema rec --cols 96 --rows 34 --overwrite -c "bash docs/demo/hygiene.sh" docs/demo/hygiene.cast
-agg docs/demo/hygiene.cast docs/demo/hygiene.gif
-
-asciinema rec --cols 96 --rows 34 --overwrite -c "bash docs/demo/landmines.sh" docs/demo/landmines.cast
-agg docs/demo/landmines.cast docs/demo/landmines.gif
-
-bash docs/demo/record-scenarios.sh
 ```
