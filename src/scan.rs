@@ -596,6 +596,67 @@ pub fn format_sarif(violations: &[(String, Vec<String>)]) -> String {
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
+fn scan_structural_file(
+    root: &Path,
+    language: &str,
+    rel: &str,
+    after: &str,
+    out: &mut Vec<String>,
+) {
+    out.extend(crate::cc_gauge::check_cc_gauge_in_package(
+        root,
+        rel,
+        after,
+        crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+    ));
+    out.extend(crate::cognitive::check_cognitive_load(rel, after));
+    if language != "python" {
+        return;
+    }
+    if let Some(hit) = crate::cognitive::check_module_conductance(root, rel, after) {
+        out.push(hit);
+    }
+    if let Some(hit) = crate::cognitive::check_file_grab_bag(rel, after) {
+        out.push(hit);
+    }
+    out.extend(crate::cognitive::check_stray_layer_import(root, rel, after));
+    for f in crate::datamodel::check_loose_python_types(rel, "", after) {
+        out.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::datamodel::check_mutable_call_state(rel, "", after) {
+        out.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::datamodel::check_anonymous_dispatch_handlers(rel, "", after) {
+        out.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+}
+
+fn scan_structural(
+    root: &Path,
+    config: &Config,
+    grouped: &[(&str, Vec<PathBuf>)],
+    violations: &mut Vec<(String, Vec<String>)>,
+) {
+    if !crate::config::slop_block(config).unwrap_or(false) {
+        return;
+    }
+    let mut found = Vec::new();
+    for (language, files) in grouped {
+        for abs in files {
+            let Ok(rel_path) = abs.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy();
+            if let Ok(after) = std::fs::read_to_string(abs) {
+                scan_structural_file(root, language, &rel, &after, &mut found);
+            }
+        }
+    }
+    if !found.is_empty() {
+        violations_entry(violations, "structural").extend(found);
+    }
+}
+
 pub fn scan_with_format(
     root: &Path,
     config: &Config,
@@ -631,6 +692,7 @@ pub fn scan_with_format(
         online,
         &mut violations,
     )?;
+    scan_structural(root, &config, &grouped, &mut violations);
     if format == "sarif" {
         println!("{}", format_sarif(&violations));
         return Ok(i32::from(!violations.is_empty()));

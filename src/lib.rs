@@ -380,21 +380,29 @@ pub fn finding_key(root: &Path, finding: &str) -> (String, String) {
     }
 }
 
-fn is_known_preview_tool(harness: &str, name: &str) -> bool {
+fn is_patch_preview_tool(harness: &str, name: &str) -> bool {
     matches!(
         (harness, name),
-        ("claude" | "codex" | "cursor", "Write" | "Edit")
-            | ("claude" | "cursor", "MultiEdit")
-            | (
-                "windsurf",
-                "Write" | "Edit" | "write_to_file" | "replace_file_content"
-            )
-            | ("opencode", "Write" | "Edit" | "write" | "edit")
-            | ("factory", "Create" | "Edit")
-            | ("agy", "write_file" | "edit_file")
-            | ("pi", "write" | "edit")
-            | ("omp" | "ultron", "write")
+        ("codex", "apply_patch") | ("opencode", "patch")
     )
+}
+
+fn is_known_preview_tool(harness: &str, name: &str) -> bool {
+    is_patch_preview_tool(harness, name)
+        || matches!(
+            (harness, name),
+            ("claude" | "codex" | "cursor", "Write" | "Edit")
+                | ("claude" | "cursor", "MultiEdit")
+                | (
+                    "windsurf",
+                    "Write" | "Edit" | "write_to_file" | "replace_file_content"
+                )
+                | ("opencode", "Write" | "Edit" | "write" | "edit")
+                | ("factory", "Create" | "Edit")
+                | ("agy", "write_file" | "edit_file")
+                | ("pi", "write" | "edit")
+                | ("omp" | "ultron", "write")
+        )
 }
 
 fn extract_write_content(
@@ -616,6 +624,148 @@ fn extract_preview_call<'a>(
     Ok(Some((name, data)))
 }
 
+fn apply_codex_hunk(
+    lines: &mut Vec<String>,
+    old_chunk: &[String],
+    new_chunk: &[String],
+    cursor: &mut usize,
+) -> Result<(), CheckError> {
+    if old_chunk.is_empty() && new_chunk.is_empty() {
+        return Ok(());
+    }
+    if old_chunk.is_empty() {
+        let pos = (*cursor).min(lines.len());
+        lines.splice(pos..pos, new_chunk.iter().cloned());
+        *cursor = pos + new_chunk.len();
+        return Ok(());
+    }
+    let find_from = |start: usize| {
+        (start + old_chunk.len() <= lines.len())
+            .then(|| {
+                (start..=lines.len() - old_chunk.len())
+                    .find(|&i| lines[i..i + old_chunk.len()] == *old_chunk)
+            })
+            .flatten()
+    };
+    let pos = find_from(*cursor)
+        .or_else(|| find_from(0))
+        .ok_or_else(|| CheckError::Value("patch hunk did not match file".into()))?;
+    lines.splice(pos..pos + old_chunk.len(), new_chunk.iter().cloned());
+    *cursor = pos + new_chunk.len();
+    Ok(())
+}
+
+fn parse_hunk_slice(slice: &[&str]) -> (Vec<String>, Vec<String>) {
+    let old_chunk = slice
+        .iter()
+        .filter_map(|l| l.strip_prefix(' ').or_else(|| l.strip_prefix('-')))
+        .map(String::from)
+        .collect();
+    let new_chunk = slice
+        .iter()
+        .filter_map(|l| l.strip_prefix(' ').or_else(|| l.strip_prefix('+')))
+        .map(String::from)
+        .collect();
+    (old_chunk, new_chunk)
+}
+
+fn apply_codex_update(old_text: &str, body: &[&str]) -> Result<String, CheckError> {
+    let had_trailing_nl = old_text.ends_with('\n');
+    let mut lines: Vec<String> = old_text.lines().map(String::from).collect();
+    let mut cursor = 0usize;
+    for slice in body.split(|&l| l == "@@" || l.starts_with("@@ ")) {
+        let (old_chunk, new_chunk) = parse_hunk_slice(slice);
+        apply_codex_hunk(&mut lines, &old_chunk, &new_chunk, &mut cursor)?;
+    }
+    let mut out = lines.join("\n");
+    if had_trailing_nl || !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn reconstruct_added_file(body: &[&str]) -> String {
+    let added: Vec<&str> = body.iter().filter_map(|l| l.strip_prefix('+')).collect();
+    let mut text = added.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+fn reconstruct_patch_op(
+    root: &Path,
+    op: &str,
+    src_rel: &str,
+    dst_rel: String,
+    body: &[&str],
+) -> Result<Option<rules::Change>, CheckError> {
+    if op == "Delete" {
+        return Ok(None);
+    }
+    let (old, content) = if op == "Add" {
+        (String::new(), reconstruct_added_file(body))
+    } else {
+        let old = std::fs::read_to_string(root.join(src_rel))
+            .map_err(|_| CheckError::Value("edit preview requires an existing file".into()))?;
+        let new = apply_codex_update(&old, body)?;
+        (old, new)
+    };
+    if content.len() > PREVIEW_LIMIT {
+        return Err(CheckError::Value("preview exceeds 4 MiB".into()));
+    }
+    Ok(Some((dst_rel, old, content)))
+}
+
+fn preview_codex_patch_changes(
+    root: &Path,
+    data: &Map<String, Value>,
+) -> Result<Option<Vec<rules::Change>>, CheckError> {
+    let Some(patch) = data
+        .get("command")
+        .or_else(|| data.get("input"))
+        .or_else(|| data.get("patch"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let mut lines: Vec<&str> = patch.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    if lines.len() < 3 || lines[0] != "*** Begin Patch" || lines[lines.len() - 1] != "*** End Patch"
+    {
+        return Ok(None);
+    }
+    let mut changes: Vec<rules::Change> = Vec::new();
+    let mut idx = 1usize;
+    let end = lines.len() - 1;
+    while idx < end {
+        let Some(op) = patch_header_op(lines[idx]) else {
+            return Err(CheckError::Value("unknown patch operation".into()));
+        };
+        let src_rel = &lines[idx][format!("*** {op} File: ").len()..];
+        idx += 1;
+        let dst_rel = if op == "Update" && idx < end && lines[idx].starts_with("*** Move to: ") {
+            let moved = lines[idx]["*** Move to: ".len()..].to_string();
+            idx += 1;
+            moved
+        } else {
+            src_rel.to_string()
+        };
+        let body_start = idx;
+        while idx < end && patch_header_op(lines[idx]).is_none() {
+            idx += 1;
+        }
+        if let Some(change) =
+            reconstruct_patch_op(root, op, src_rel, dst_rel, &lines[body_start..idx])?
+        {
+            changes.push(change);
+        }
+    }
+    Ok(Some(changes))
+}
+
 /// `preview_changes`: the exact post-write content of a host write or edit.
 fn preview_changes(
     root: &Path,
@@ -629,6 +779,9 @@ fn preview_changes(
     };
     if !is_known_preview_tool(harness, name) {
         return Ok(None);
+    }
+    if is_patch_preview_tool(harness, name) {
+        return preview_codex_patch_changes(root, data);
     }
     let (relative, before, old) = load_preview_base(root, paths)?;
     let Some(content) = compute_preview_content(&old, &before, data, name, harness, deadline)?
@@ -1025,16 +1178,13 @@ fn run_javascript_preview(
 
 fn handle_preview_error(
     error: CheckError,
-    javascript: bool,
+    _javascript: bool,
     previewed: bool,
     violations: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) -> Result<bool, CheckError> {
     if !recoverable(&error) {
         return Err(error);
-    }
-    if !javascript {
-        return Ok(true);
     }
     evidence::finding("preview-unavailable", None);
     let suffix = if previewed {

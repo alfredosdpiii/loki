@@ -915,3 +915,244 @@ fn agy_post_tool_spool_drains_on_pre_and_post_invocation() {
         serde_json::json!({})
     );
 }
+
+#[test]
+fn cc_gauge_cross_file_parity_across_claude_codex_and_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let root_s = root.to_str().unwrap();
+    git(root, &["init", "-q"]);
+    let init = Command::new(loki_bin())
+        .args(["init", "--dir", root_s])
+        .output()
+        .expect("loki init");
+    assert!(init.status.success());
+
+    let pkg = root.join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("__init__.py"), "").unwrap();
+    std::fs::write(
+        pkg.join("_helpers.py"),
+        concat!(
+            "def _sibling_part_a(a: int, b: int, c: int, d: int, flag: bool = False) -> int:\n",
+            "    if a and b:\n        return 1\n",
+            "    if c or d:\n        return 2\n",
+            "    if flag:\n        return 3\n",
+            "    return 0\n\n\n",
+            "def _sibling_part_b(a: int, b: int, c: int, d: int, flag: bool = False) -> int:\n",
+            "    if a or b:\n        return 4\n",
+            "    if c and d:\n        return 5\n",
+            "    if flag:\n        return 6\n",
+            "    return 0\n",
+        ),
+    )
+    .unwrap();
+    let initial_runner = "def orchestrate(a: int, b: int, c: int, d: int, flag: bool = False) -> tuple[int, int]:\n    return (a, b)\n";
+    std::fs::write(pkg.join("runner.py"), initial_runner).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "initial"]);
+
+    let shaved_runner = concat!(
+        "from pkg._helpers import _sibling_part_a, _sibling_part_b\n\n\n",
+        "def orchestrate(a: int, b: int, c: int, d: int, flag: bool = False) -> tuple[int, int]:\n",
+        "    x = 0\n",
+        "    y = 0\n",
+        "    if a:\n",
+        "        x = _sibling_part_a(a, b, c, d, flag=flag)\n",
+        "    if b:\n",
+        "        y = _sibling_part_b(a, b, c, d, flag=flag)\n",
+        "    return (x, y)\n",
+    );
+    let clean_runner = concat!(
+        "def orchestrate(a: int, b: int, c: int, d: int, flag: bool = False) -> tuple[int, int]:\n",
+        "    return (a + c, b + d + int(flag))\n",
+    );
+
+    let run_hook = |harness: &str, payload: &serde_json::Value| {
+        let mut child = Command::new(loki_bin())
+            .args(["--root", root_s, "protect", "--harness", harness])
+            .env("LOKI_DAEMON", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn loki protect");
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::to_string(payload).unwrap().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Claude Edit: blocks cross-file CC-shave before write, allows genuine refactor.
+    let runner_abs = pkg.join("runner.py");
+    let claude_shave = run_hook(
+        "claude",
+        &serde_json::json!({
+            "cwd": root_s,
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": runner_abs,
+                "old_string": initial_runner,
+                "new_string": shaved_runner,
+            }
+        }),
+    );
+    assert!(
+        !claude_shave.status.success(),
+        "Claude Edit should block cross-file cc-gauge: stdout={} stderr={}",
+        String::from_utf8_lossy(&claude_shave.stdout),
+        String::from_utf8_lossy(&claude_shave.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&claude_shave.stderr).contains("loki/cc-gauge"),
+        "stderr={}",
+        String::from_utf8_lossy(&claude_shave.stderr),
+    );
+
+    let claude_clean = run_hook(
+        "claude",
+        &serde_json::json!({
+            "cwd": root_s,
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": runner_abs,
+                "old_string": initial_runner,
+                "new_string": clean_runner,
+            }
+        }),
+    );
+    assert!(
+        claude_clean.status.success(),
+        "Claude Edit should allow genuine refactor: stderr={}",
+        String::from_utf8_lossy(&claude_clean.stderr),
+    );
+
+    // Clear first-refusal cache so Codex apply_patch is evaluated freshly.
+    let _ = std::fs::remove_file(root.join(".git/loki-hygiene-refused"));
+
+    // 2. Codex apply_patch: blocks cross-file CC-shave before write, allows genuine refactor.
+    let codex_shave_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: pkg/runner.py\n",
+        "@@\n",
+        "+from pkg._helpers import _sibling_part_a, _sibling_part_b\n",
+        "+\n",
+        "+\n",
+        " def orchestrate(a: int, b: int, c: int, d: int, flag: bool = False) -> tuple[int, int]:\n",
+        "-    return (a, b)\n",
+        "+    x = 0\n",
+        "+    y = 0\n",
+        "+    if a:\n",
+        "+        x = _sibling_part_a(a, b, c, d, flag=flag)\n",
+        "+    if b:\n",
+        "+        y = _sibling_part_b(a, b, c, d, flag=flag)\n",
+        "+    return (x, y)\n",
+        "*** End Patch\n",
+    );
+    let codex_shave = run_hook(
+        "codex",
+        &serde_json::json!({
+            "cwd": root_s,
+            "tool_name": "apply_patch",
+            "tool_input": { "input": codex_shave_patch }
+        }),
+    );
+    assert!(
+        !codex_shave.status.success(),
+        "Codex apply_patch should block cross-file cc-gauge: stdout={} stderr={}",
+        String::from_utf8_lossy(&codex_shave.stdout),
+        String::from_utf8_lossy(&codex_shave.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&codex_shave.stderr).contains("loki/cc-gauge"),
+        "stderr={}",
+        String::from_utf8_lossy(&codex_shave.stderr),
+    );
+
+    let codex_clean_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: pkg/runner.py\n",
+        "@@\n",
+        " def orchestrate(a: int, b: int, c: int, d: int, flag: bool = False) -> tuple[int, int]:\n",
+        "-    return (a, b)\n",
+        "+    return (a + c, b + d + int(flag))\n",
+        "*** End Patch\n",
+    );
+    let codex_clean = run_hook(
+        "codex",
+        &serde_json::json!({
+            "cwd": root_s,
+            "tool_name": "apply_patch",
+            "tool_input": { "input": codex_clean_patch }
+        }),
+    );
+    assert!(
+        codex_clean.status.success(),
+        "Codex apply_patch should allow genuine refactor: stderr={}",
+        String::from_utf8_lossy(&codex_clean.stderr),
+    );
+
+    // 3. Unpreviewable edit (mismatched patch hunk) emits NOT CHECKED instead of looking clean.
+    let bad_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: pkg/runner.py\n",
+        "@@\n",
+        "-this line does not exist in runner.py\n",
+        "+replacement\n",
+        "*** End Patch\n",
+    );
+    let unpreviewable = run_hook(
+        "codex",
+        &serde_json::json!({
+            "cwd": root_s,
+            "tool_name": "apply_patch",
+            "tool_input": { "input": bad_patch }
+        }),
+    );
+    let unpreview_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&unpreviewable.stdout),
+        String::from_utf8_lossy(&unpreviewable.stderr),
+    );
+    assert!(
+        unpreview_out.contains("NOT CHECKED"),
+        "Unpreviewable edit must report NOT CHECKED rather than looking clean; got: {unpreview_out}",
+    );
+
+    // 4. Standalone `loki scan`: fails on cross-file CC-shave, passes on genuine refactor.
+    std::fs::write(&runner_abs, shaved_runner).unwrap();
+    let scan_shave = Command::new(loki_bin())
+        .args(["--root", root_s, "scan"])
+        .env("LOKI_DAEMON", "0")
+        .output()
+        .expect("loki scan shave");
+    assert!(
+        !scan_shave.status.success(),
+        "loki scan should fail on cross-file cc-gauge: stdout={} stderr={}",
+        String::from_utf8_lossy(&scan_shave.stdout),
+        String::from_utf8_lossy(&scan_shave.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&scan_shave.stdout).contains("loki/cc-gauge"),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&scan_shave.stdout),
+        String::from_utf8_lossy(&scan_shave.stderr),
+    );
+
+    std::fs::write(&runner_abs, clean_runner).unwrap();
+    let scan_clean = Command::new(loki_bin())
+        .args(["--root", root_s, "scan"])
+        .env("LOKI_DAEMON", "0")
+        .output()
+        .expect("loki scan clean");
+    assert!(
+        scan_clean.status.success(),
+        "loki scan should pass on genuine refactor: stdout={} stderr={}",
+        String::from_utf8_lossy(&scan_clean.stdout),
+        String::from_utf8_lossy(&scan_clean.stderr),
+    );
+}
