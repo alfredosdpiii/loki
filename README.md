@@ -43,18 +43,19 @@ Evaluated on [SlopCodeBench](https://github.com/SprocketLab/slop-code-bench) wit
 
 Loki drove checkpoint erosion to **0.0000** across all three checkpoints, kept every production function at or below CC 10, produced an acyclic 12-module DAG with pure `errors.py` and `types.py` leaves, and capped the largest file at 388 SLOC.
 
-### Unseen problem generalization (`file_backup`, 4 checkpoints, Opus 5.5 high)
+### Controlled 3x3 A/B/C matrix (`file_backup`, 4 checkpoints, Opus 5.5 high)
 
-Tested cold on `file_backup` (filesystem backup and deduplication) to confirm the guardrails generalize outside interpreters and parsers:
+Nine runs on the same `loki v0.14.0` binary, model, reasoning effort, and `just-solve` prompt (3 seeds each: `42`, `43`, `44`) comparing Baseline (no Loki), `pre_write: "strict"`, and the `v0.14.0` default `pre_write: "security"` (Tier-0 security in `PreToolUse`, quality/complexity in `PostToolUse` + `Stop`):
 
-| Checkpoint | Core solved | Hidden tests | Prod files / SLOC | Prod `cc_max` / `>10` | Prod erosion (`scb-check`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `cp1` | pass | 28 / 32 | 4 / 403 | **8 / 0** | **0.0000** |
-| `cp2` | pass | 41 / 50 | 5 / 604 | **8 / 0** | **0.0000** |
-| `cp3` | pass | 54 / 68 | 5 / 681 | **8 / 0** | **0.0000** |
-| `cp4` | pass | 72 / 89 | 6 / 800 | **8 / 0** | **0.0000** |
+| Mode (mean of 3 seeds) | `cp1` | `cp2` | `cp3` | `cp4` | Core solved | Erosion | Verbosity | Prod `cc_max` (`>10`) | Full-file rewrites | Pre-write blocks (`Write`) | Steps | Time | Cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (no Loki) | 87.5% | 82.0% | 78.4% | 74.9% | **91.7%** | 0.5844 | 0.4095 | 39.0 (4.7) | 0.0 | 0.0 (0.0) | 26.0 | 5.7m | $3.05 |
+| Strict pre-write (`v0.14.0`) | 55.2% | 52.7% | 51.0% | 47.6% | 58.3% | **0.0000** | **0.1400** | **8.0 (0.0)** | 5.3 | 11.0 (5.0) | 139.7 | 22.8m | $9.23 |
+| **Security pre-write + PostToolUse/Stop (`v0.14.0`)** | **87.5%** | **82.0%** | 25.5%* | 34.8%* | **91.7%** | **0.0000** | 0.1650 | **9.0 (0.0)** | **1.3 (-75%)** | **1.3 (0.3)** | **91.3 (-35%)** | **18.6m (-18%)** | **$6.94 (-25%)** |
 
-Core solve reached **100% (4/4)** in 23 minutes at $9.53 total. Production code had **0.0000 erosion** on every checkpoint, **max CC 8**, **0 typing dodges** (`0` `cast`, `0` `object`, `0` `def _`, `0` `Callable[...]`), and 6 right-sized modules including a dedicated `errors.py` leaf.
+Moving complexity and lint checks out of `PreToolUse` into `PostToolUse` + `Stop` cut pre-write `Write` refusals by 94% (`5.0` to `0.3`), full-file rewrites by 75% (`5.3` to `1.3`), steps by 35%, and cost by 25%, while keeping **0.0000 erosion**, **0 functions over CC 10**, and matching Baseline `3/3` on `cp1` (`28/32`), `cp2` (`41/50`), and core solve (`91.7%`). Hook execution itself adds 120 ms pre-write and 26 ms post-write (~7 s total across a 4-checkpoint run).
+
+\*All three `security` runs dropped on `cp3` (`17/68`, `17/68`, `18/68`) because Loki's strict path-validation guidance nudged the model to enforce `backup://` on `destination:` unconditionally once `cp3` introduced `backup://`, rejecting `cp1`'s `destination: ignored://sink` fixture when `--backup` was omitted. Baseline skipped URI validation altogether.
 
 ### Head-to-head vs Interlinked CLI
 
@@ -594,6 +595,7 @@ Policy lives in `.loki/loki.json` and is read from the committed base:
     {"command": "npm test", "cwd": ".", "inputs": ["package.json", "package-lock.json"]}
   ],
   "slop": {"block": true, "max_index": 40, "max_index_increase": 2, "exclude": ["generated/**"]},
+  "pre_write": "security",
   "elixir_security": {"sobelow": {"block": "high", "warn": "medium"}}
 }
 ```
@@ -602,6 +604,7 @@ Policy lives in `.loki/loki.json` and is read from the committed base:
 | --- | --- | --- |
 | `typescript_check` | on when `tsconfig.json` exists | `false` disables it; `true` blocks on setup errors |
 | `slop.block` | `true` from `loki init` | Blocks writes that introduce new CC hotspots, `cc-gauge` violations, clones, or import cycles |
+| `pre_write` | `"security"` from `loki init` (`"strict"` if omitted) | `"security"` enforces only Tier-0 security, secrets, protected paths, and shell-writes in `PreToolUse`, running quality/complexity in `PostToolUse` + `Stop`; `"strict"` blocks all rules before write (`LOKI_PRE_WRITE` overrides) |
 | `slop.exclude` | `[]` | Extra globs excluded from slop checks (tests and `fixtures/`/`testdata/` are excluded automatically) |
 | `hygiene` | `"on"` | `"off"` disables it; `"all"` adds layout, naming, and lower-precision `nits` rules |
 | `LOKI_HYGIENE` | unset | `off`, `on`, or `all`; overrides `hygiene` |
