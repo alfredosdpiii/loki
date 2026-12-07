@@ -512,6 +512,60 @@ fn count_object_signatures(text: &str) -> (usize, usize) {
     (first_line, count)
 }
 
+fn has_bare_callable_token(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"Callable";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        let Some(pos) = code[i..].find("Callable") else {
+            break;
+        };
+        let start = i + pos;
+        let end = start + needle.len();
+        let prev_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let next = bytes.get(end).copied();
+        let next_ok = next.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'['));
+        if prev_ok && next_ok {
+            return true;
+        }
+        i = end;
+    }
+    false
+}
+
+fn has_untyped_callable(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("from ")
+        || trimmed.starts_with("import ")
+        || trimmed.contains("isinstance(")
+    {
+        return false;
+    }
+    let code = strip_comment(trimmed, true);
+    if !code.contains("Callable") {
+        return false;
+    }
+    if code.contains("Callable[...") {
+        return true;
+    }
+    (code.contains(':') || code.contains("->") || code.starts_with("type "))
+        && has_bare_callable_token(code)
+}
+
+fn count_untyped_callables(text: &str) -> (usize, usize) {
+    let mut first_line = 0usize;
+    let mut count = 0usize;
+    for (idx, raw) in py::splitlines(text, false).into_iter().enumerate() {
+        if has_untyped_callable(raw.trim()) {
+            first_line = if first_line == 0 { idx + 1 } else { first_line };
+            count += 1;
+        }
+    }
+    (first_line, count)
+}
+
 fn count_cast_calls(text: &str) -> (usize, usize) {
     let mut first_line = 0usize;
     let mut count = 0usize;
@@ -618,6 +672,22 @@ pub fn check_loose_python_types(
         out.push(DataModelFinding {
             line: cast_line,
             rule: "loki/python-cast-dodge",
+            message,
+        });
+    }
+    let (callable_line, callables) = count_untyped_callables(after);
+    if callables > count_untyped_callables(before).1 {
+        let message = format!(
+            concat!(
+                "{} untyped `Callable` / `Callable[..., ...]` annotation(s) erase handler ",
+                "parameter types | Fix: specify exact parameter types (`Callable[[Arg], Ret]`) ",
+                "or define a `Protocol`.",
+            ),
+            callables,
+        );
+        out.push(DataModelFinding {
+            line: callable_line,
+            rule: "loki/untyped-callable",
             message,
         });
     }
@@ -956,6 +1026,26 @@ def eval_c(val: object) -> object:
             "{hits:?}"
         );
         assert!(check_loose_python_types("eval.py", src, src).is_empty());
+
+        let bad_callable = "\
+from collections.abc import Callable
+handlers: dict[str, Callable[..., int]] = {}
+bare: dict[str, Callable] = {}
+";
+        let callable_hits = check_loose_python_types("dispatch.py", "", bad_callable);
+        assert!(
+            callable_hits
+                .iter()
+                .any(|h| h.rule == "loki/untyped-callable"),
+            "{callable_hits:?}"
+        );
+        let ok_callable = "\
+from collections.abc import Callable
+handlers: dict[str, Callable[[str, int], bool]] = {}
+zero_arg: Callable[[], None]
+is_fn = isinstance(handlers, Callable)
+";
+        assert!(check_loose_python_types("dispatch.py", "", ok_callable).is_empty());
     }
 
     #[test]

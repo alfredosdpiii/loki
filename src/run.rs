@@ -183,13 +183,14 @@ fn shape_anomaly_blocks(note: &str) -> bool {
         .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
 }
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 24] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 25] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
     ": loki/stringly-typed-record:",
     ": loki/untyped-record-field:",
     ": loki/untyped-object-signature:",
+    ": loki/untyped-callable:",
     ": loki/python-cast-dodge:",
     ": loki/mixed-raw-parsed-field:",
     ": loki/mutable-call-state:",
