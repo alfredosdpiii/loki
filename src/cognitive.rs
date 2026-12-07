@@ -639,6 +639,13 @@ fn best_merge_neighbor<'a>(
         .map(|(_, name)| name)
 }
 
+fn is_python_entrypoint(source: &str) -> bool {
+    source.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("if __name__") && trimmed.contains("__main__")
+    })
+}
+
 /// Graph conductance `phi(M)` + local Newman modularity `delta-Q(A, B)` check.
 /// Flags over-split Python modules (`phi > 0.50`, not a shared kernel with `fan_in >= 4`)
 /// and names the strongest cohesive sibling merge target.
@@ -647,7 +654,7 @@ pub fn check_module_conductance(root: &Path, rel: &str, after: &str) -> Option<S
         return None;
     }
     let file_name = Path::new(rel).file_name()?.to_str()?;
-    if is_exempt_small_module(file_name) {
+    if is_exempt_small_module(file_name) || is_python_entrypoint(after) {
         return None;
     }
     let (idx, nodes) = collect_package_modules(root, rel, after)?;
@@ -1126,6 +1133,10 @@ mod tests {
             hit.as_deref()
                 .is_some_and(|m| m.contains("loki/module-conductance:") && m.contains("cache.py")),
             "{hit:?}"
+        );
+        let entrypoint = format!("{store}\nif __name__ == \"__main__\":\n    pass\n");
+        assert!(
+            check_module_conductance(dir.path(), "pkg/backup_scheduler.py", &entrypoint).is_none()
         );
     }
 

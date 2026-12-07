@@ -16,12 +16,14 @@ const MAX_TEST_FILES_SCANNED: usize = 60;
 const MAX_TEST_FILE_BYTES: u64 = 128 * 1024;
 const MIN_HARDCODE_STR_LEN: usize = 8;
 
-const SKIP_MARKERS: [&str; 9] = [
+const SKIP_MARKERS: [&str; 11] = [
     "@pytest.mark.skip",
     "@unittest.skip",
     "pytest.skip(",
+    "self.skipTest(",
     "#[ignore",
-    ".skip(",
+    "test.skip(",
+    "describe.skip(",
     "xit(",
     "xdescribe(",
     "it.skip(",
@@ -395,6 +397,14 @@ mod tests {
         let hits = check_assertion_weakening("tests/test_billing.py", Some(before), after);
         assert!(hits.iter().any(|f| f.contains("test skipped")));
         assert!(hits.iter().any(|f| f.contains("weak presence/truthiness")));
+        let domain_skip =
+            "def test_total():\n    ev = self.skip(1, 'A')\n    assert_eq!(total(2, 3), 5)\n";
+        let domain_hits =
+            check_assertion_weakening("tests/test_billing.py", Some(before), domain_skip);
+        assert!(
+            !domain_hits.iter().any(|f| f.contains("test skipped")),
+            "{domain_hits:?}"
+        );
     }
 
     #[test]
