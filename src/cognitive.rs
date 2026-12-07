@@ -810,8 +810,62 @@ pub fn check_file_grab_bag(rel: &str, source: &str) -> Option<String> {
 fn is_base_layer_stem(stem: &str) -> bool {
     matches!(
         stem,
-        "errors" | "types" | "models" | "model" | "values" | "nodes" | "consts" | "syntax" | "ast"
+        "errors"
+            | "exceptions"
+            | "types"
+            | "models"
+            | "model"
+            | "values"
+            | "nodes"
+            | "consts"
+            | "syntax"
+            | "ast"
     )
+}
+
+fn is_exception_symbol(sym: &str) -> bool {
+    sym.ends_with("Error") || sym.ends_with("Exception")
+}
+
+fn stray_peer_import_finding(
+    dir: &Path,
+    rel: &str,
+    pkg_name: &str,
+    own_imports: &BTreeMap<String, Vec<String>>,
+    peer: &str,
+    syms: &[String],
+) -> Option<String> {
+    if is_base_layer_stem(peer) || syms.is_empty() {
+        return None;
+    }
+    if syms.iter().all(|s| is_exception_symbol(s)) {
+        return Some(format!(
+            concat!(
+                "{}:1: loki/stray-layer-import: imports only exception class(es) ({}) ",
+                "from non-error module `{}.py` | Fix: move shared exceptions into a small ",
+                "leaf `errors.py` module (exempt from small-module checks).",
+            ),
+            rel,
+            syms.join(", "),
+            peer,
+        ));
+    }
+    if syms.len() != 1 {
+        return None;
+    }
+    let peer_src = std::fs::read_to_string(dir.join(format!("{peer}.py"))).ok()?;
+    let peer_imports = sibling_imports_map(&peer_src, pkg_name);
+    let base = own_imports
+        .keys()
+        .find(|k| *k != peer && peer_imports.contains_key(*k))?;
+    Some(format!(
+        concat!(
+            "{}:1: loki/stray-layer-import: imports single symbol `{}` across peer ",
+            "module `{}.py` while both depend on `{}.py` | Fix: move `{}` into `{}.py` ",
+            "or a shared lower layer.",
+        ),
+        rel, syms[0], peer, base, syms[0], base,
+    ))
 }
 
 fn parse_sibling_from_import(trimmed: &str, pkg_name: &str) -> Option<(String, Vec<String>)> {
@@ -859,32 +913,12 @@ pub fn check_stray_layer_import(root: &Path, rel: &str, after: &str) -> Vec<Stri
         return Vec::new();
     };
     let own_imports = sibling_imports_map(after, pkg_name);
-    let mut findings = Vec::new();
-
-    for (peer, syms) in &own_imports {
-        if syms.len() != 1 || is_base_layer_stem(peer) {
-            continue;
-        }
-        let Ok(peer_src) = std::fs::read_to_string(dir.join(format!("{peer}.py"))) else {
-            continue;
-        };
-        let peer_imports = sibling_imports_map(&peer_src, pkg_name);
-        let shared = own_imports
-            .keys()
-            .find(|k| *k != peer && peer_imports.contains_key(*k));
-        if let Some(base) = shared {
-            let msg = format!(
-                concat!(
-                    "{}:1: loki/stray-layer-import: imports single symbol `{}` across peer ",
-                    "module `{}.py` while both depend on `{}.py` | Fix: move `{}` into `{}.py` ",
-                    "or a shared lower layer.",
-                ),
-                rel, syms[0], peer, base, syms[0], base,
-            );
-            findings.push(msg);
-        }
-    }
-    findings
+    own_imports
+        .iter()
+        .filter_map(|(peer, syms)| {
+            stray_peer_import_finding(dir, rel, pkg_name, &own_imports, peer, syms)
+        })
+        .collect()
 }
 
 fn count_py_files_in(dir: &Path, want_tests: bool) -> usize {
@@ -1142,6 +1176,19 @@ mod tests {
                 .any(|m| m.contains("loki/stray-layer-import:") && m.contains("pipefile.py")),
             "{stray:?}"
         );
+
+        let cache_err = "from piperun.lexer import CacheError, InvalidPipeError\n";
+        let err_stray = check_stray_layer_import(dir.path(), "piperun/cache.py", cache_err);
+        assert!(
+            err_stray
+                .iter()
+                .any(|m| m.contains("loki/stray-layer-import:") && m.contains("errors.py")),
+            "{err_stray:?}"
+        );
+        let ok_err = "from piperun.errors import CacheError, InvalidPipeError\n";
+        assert!(check_stray_layer_import(dir.path(), "piperun/cache.py", ok_err).is_empty());
+        let ok_mixed = "from piperun.lexer import Lexer, PipeSyntaxError\n";
+        assert!(check_stray_layer_import(dir.path(), "piperun/parser.py", ok_mixed).is_empty());
 
         let big_test = "def test_case():\n    assert True\n".repeat(210);
         std::fs::write(tests.join("test_all.py"), &big_test).expect("write test");

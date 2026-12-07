@@ -53,7 +53,10 @@ fn init_installs_policy_hooks_and_vendored_plugins() {
         root.join(".loki/oxlint/landmines/plugins/testing.ts")
             .is_file()
     );
-    assert!(root.join(".loki/vendor/codehygiene/__init__.py").is_file());
+    assert!(
+        !root.join(".loki/vendor/codehygiene/__init__.py").exists(),
+        "pure-Rust hygiene model embeds weights; init should not install vendor/codehygiene Python files"
+    );
     assert!(root.join(".oxlintrc.json").is_file());
     assert!(root.join(".claude/settings.json").is_file());
     assert!(root.join(".codex/hooks.json").is_file());

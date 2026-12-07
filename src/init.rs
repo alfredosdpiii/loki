@@ -112,13 +112,6 @@ const LANDMINES: [(&str, &[u8]); 18] = [
     asset!("vendor/landmines/rules/test-file-names.ts"),
 ];
 
-/// `vendor/codehygiene`, installed as `.loki/vendor/codehygiene`.
-const CODEHYGIENE: [(&str, &[u8]); 3] = [
-    asset!("vendor/codehygiene/UPSTREAM.md"),
-    asset!("vendor/codehygiene/__init__.py"),
-    asset!("vendor/codehygiene/weights.npz"),
-];
-
 /// An error loki.py's `init` catches (`OSError`, `ValueError`): printed as `loki: {error}`, exit 1.
 pub type InitError = String;
 
@@ -383,12 +376,6 @@ fn install_vendored_assets(target: &Path, force: bool) -> Result<(), InitError> 
         &target.join(".loki/oxlint/landmines"),
         force,
     )?;
-    copy_owned_tree(
-        &CODEHYGIENE,
-        "vendor/codehygiene/",
-        &target.join(".loki/vendor/codehygiene"),
-        force,
-    )?;
     let config_path = target.join(".loki/loki.json");
     if !config_path.exists() {
         write(&config_path, TEMPLATE)?;
@@ -432,14 +419,6 @@ pub fn upgrade_assets(root: &Path, force: bool) -> Result<bool, InitError> {
     }
     if loki_dir.join("oxlint").is_dir() || root.join(".oxlintrc.json").is_file() {
         refresh_oxlint_plugins(root, &loki_dir)?;
-    }
-    if loki_dir.join("vendor/codehygiene").is_dir() {
-        copy_owned_tree(
-            &CODEHYGIENE,
-            "vendor/codehygiene/",
-            &loki_dir.join("vendor/codehygiene"),
-            true,
-        )?;
     }
     write(&version_file, format!("{}\n", crate::VERSION).as_bytes())?;
     Ok(true)
@@ -616,12 +595,6 @@ pub fn install_target_for_host(target: &str, host: &str, force: bool) -> Result<
         install_vendored_assets(&target, force)?;
         install_oxlint_config(&target)?;
     } else {
-        copy_owned_tree(
-            &CODEHYGIENE,
-            "vendor/codehygiene/",
-            &target.join(".loki/vendor/codehygiene"),
-            force,
-        )?;
         let config_path = target.join(".loki/loki.json");
         if !config_path.exists() {
             write(&config_path, TEMPLATE)?;
