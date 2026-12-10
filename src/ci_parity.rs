@@ -32,6 +32,8 @@ const REMOTE_ONLY_CI_MARKERS: [&str; 8] = [
     "actions/",
 ];
 
+const PYTHON_VENV_TOOLS: [&str; 4] = ["pytest", "ruff", "mypy", "pip-audit"];
+
 /// One extracted CI `run:` step from `.github/workflows/*.yml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowStep {
@@ -41,6 +43,8 @@ pub struct WorkflowStep {
     /// Effective `working-directory`: the step's own, else the job's `defaults.run`, else the
     /// workflow's `defaults.run`. `None` runs at the repository root.
     pub working_directory: Option<String>,
+    /// Exact version pinned by an earlier `pip install <tool>==<ver>` in the same job.
+    pub pinned_version: Option<String>,
 }
 
 const SHELL_META_TOKENS: [&str; 9] = [";", "&&", "||", "|", "$(", "`", ">", "<", "&"];
@@ -50,6 +54,7 @@ fn classify_workflow_cmd(
     cmd: &str,
     has_services: bool,
     working_directory: Option<String>,
+    pinned_version: Option<String>,
 ) -> WorkflowStep {
     let has_shell_meta = SHELL_META_TOKENS.iter().any(|m| cmd.contains(m));
     let is_remote =
@@ -63,6 +68,26 @@ fn classify_workflow_cmd(
         command: cmd.to_string(),
         local_safe: is_safe,
         working_directory,
+        pinned_version,
+    }
+}
+
+fn record_pip_pins(line: &str, pins: &mut BTreeMap<String, String>) {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let is_pip_install = tokens
+        .windows(2)
+        .any(|pair| matches!(pair[0], "pip" | "pip3") && pair[1] == "install");
+    if !is_pip_install {
+        return;
+    }
+    for token in tokens {
+        let cleaned = token.trim_matches(|c| c == '\'' || c == '"');
+        let Some((pkg, ver)) = cleaned.split_once("==") else {
+            continue;
+        };
+        if PYTHON_VENV_TOOLS.contains(&pkg) && !ver.is_empty() {
+            pins.insert(pkg.to_string(), ver.to_string());
+        }
     }
 }
 
@@ -80,6 +105,7 @@ fn job_steps(
 ) {
     let job_dir = run_default_dir(job).or_else(|| workflow_dir.cloned());
     let has_services = !job["services"].is_badvalue() && !job["services"].is_null();
+    let mut pins: BTreeMap<String, String> = BTreeMap::new();
     for step in job["steps"].as_vec().into_iter().flatten() {
         let Some(run) = step["run"].as_str() else {
             continue;
@@ -93,11 +119,18 @@ fn job_steps(
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
         {
+            record_pip_pins(line, &mut pins);
+            let pin = line
+                .split_whitespace()
+                .next()
+                .and_then(|tool| pins.get(tool))
+                .cloned();
             out.push(classify_workflow_cmd(
                 workflow_name,
                 line,
                 has_services,
                 dir.clone(),
+                pin,
             ));
         }
     }
@@ -169,6 +202,188 @@ fn display_dir(working_directory: Option<&str>) -> &str {
     working_directory.unwrap_or(".")
 }
 
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+/// Candidate project directories for resolving a local tool binary: ancestors of existing
+/// path arguments inside `root` (most specific first), then `cwd`, then `root`.
+fn tool_search_dirs(root: &Path, cwd: &Path, args: &[String]) -> Vec<PathBuf> {
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let real_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let mut dirs = Vec::new();
+    for arg in args.iter().filter(|a| !a.is_empty() && !a.starts_with('-')) {
+        let Ok(real) = cwd.join(arg).canonicalize() else {
+            continue;
+        };
+        if !real.starts_with(&real_root) {
+            continue;
+        }
+        let start = if real.is_dir() {
+            real.as_path()
+        } else {
+            real.parent().unwrap_or(real.as_path())
+        };
+        for ancestor in start.ancestors() {
+            if !ancestor.starts_with(&real_root) || ancestor == real_cwd {
+                break;
+            }
+            push_unique_dir(&mut dirs, ancestor.to_path_buf());
+        }
+    }
+    push_unique_dir(&mut dirs, real_cwd);
+    push_unique_dir(&mut dirs, real_root);
+    dirs
+}
+
+fn abs_exe(exe: PathBuf) -> String {
+    let abs = std::path::absolute(&exe).unwrap_or(exe);
+    abs.to_string_lossy().into_owned()
+}
+
+fn find_venv_tool(dir: &Path, tool: &str) -> Option<String> {
+    [".venv", "venv"]
+        .into_iter()
+        .map(|venv| dir.join(venv).join("bin").join(tool))
+        .find(|exe| exe.is_file())
+        .map(abs_exe)
+}
+
+/// Resolves a CI step's executable to a project-local venv or `node_modules/.bin` binary
+/// when available, so monorepo subdirectories use their pinned toolchain instead of PATH.
+fn resolve_ci_tool(root: &Path, cwd: &Path, argv: &[String]) -> Option<String> {
+    let tool = argv.first()?.as_str();
+    let dirs = tool_search_dirs(root, cwd, &argv[1..]);
+    if PYTHON_VENV_TOOLS.contains(&tool) {
+        return dirs.iter().find_map(|dir| find_venv_tool(dir, tool));
+    }
+    if tool == "oxlint" {
+        return dirs
+            .iter()
+            .map(|dir| dir.join(NPM_INSTALL_DIR).join(".bin").join(tool))
+            .find(|exe| exe.is_file())
+            .map(abs_exe);
+    }
+    None
+}
+
+fn version_matches(output: &str, expected: &str) -> bool {
+    output.split_whitespace().any(|tok| {
+        let trimmed = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
+        trimmed == expected || trimmed.strip_prefix('v') == Some(expected)
+    })
+}
+
+/// Returns `Some(reason)` when a job pinned `<tool>==<ver>` and the resolved executable
+/// reports a different version.
+fn check_pinned_version(
+    tool_name: &str,
+    exe: &str,
+    expected: &str,
+    cwd: &Path,
+    deadline: Deadline,
+) -> Option<String> {
+    let timeout = deadline.capped(5.0).timeout().ok()?;
+    let probe = vec![exe.to_string(), "--version".to_string()];
+    let out = proc::run(&probe, cwd, None, &[], timeout).ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    let combined = format!("{}\n{}", proc::text(&out.stdout), proc::text(&out.stderr));
+    if version_matches(&combined, expected) {
+        return None;
+    }
+    let actual = combined
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("unknown")
+        .trim();
+    Some(format!(
+        "CI pins {tool_name}=={expected}, local tool reports `{actual}`"
+    ))
+}
+
+fn run_single_ci_step(
+    root: &Path,
+    step: &WorkflowStep,
+    deadline: Deadline,
+    blocking: &mut Vec<String>,
+    not_checked: &mut Vec<String>,
+) {
+    if !step.local_safe {
+        not_checked.push(format!(
+            "NOT CHECKED remote CI step ({}): {}",
+            step.workflow, step.command
+        ));
+        return;
+    }
+
+    let mut argv: Vec<String> = step.command.split_whitespace().map(String::from).collect();
+    if argv.is_empty() {
+        return;
+    }
+
+    let wd = step.working_directory.as_deref();
+    let cwd = match step_dir(root, wd) {
+        Ok(cwd) => cwd,
+        Err(why) => {
+            not_checked.push(format!(
+                "NOT CHECKED CI step ({}) `{}`: {why}",
+                step.workflow, step.command
+            ));
+            return;
+        }
+    };
+
+    if matches!(argv[0].as_str(), "npm" | "npx") && !cwd.join(NPM_INSTALL_DIR).is_dir() {
+        not_checked.push(format!(
+            "NOT CHECKED CI step ({}) `{}`: {}/node_modules is absent; CI installs \
+             dependencies first, run `npm ci` there to check this step",
+            step.workflow,
+            step.command,
+            display_dir(wd)
+        ));
+        return;
+    }
+
+    let tool_name = argv[0].clone();
+    if let Some(local_exe) = resolve_ci_tool(root, &cwd, &argv) {
+        argv[0] = local_exe;
+    }
+    if let Some(expected) = step.pinned_version.as_deref()
+        && let Some(why) = check_pinned_version(&tool_name, &argv[0], expected, &cwd, deadline)
+    {
+        not_checked.push(format!(
+            "NOT CHECKED CI step ({}) `{}`: {why}",
+            step.workflow, step.command
+        ));
+        return;
+    }
+
+    let Ok(timeout) = deadline.capped(45.0).timeout() else {
+        not_checked.push(format!("NOT CHECKED CI step `{}`: deadline", step.command));
+        return;
+    };
+
+    match proc::run(&argv, &cwd, None, &[], timeout) {
+        Ok(out) if out.code != 0 => {
+            let snippet = output_snippet(&out);
+            let dir_label = display_dir(wd);
+            let msg = format!(
+                "loki/ci-parity-failed ({}): `{}` in {dir_label} exited {}\n{snippet}",
+                step.workflow, step.command, out.code
+            );
+            blocking.push(msg);
+        }
+        Err(err) => {
+            not_checked.push(format!("NOT CHECKED CI step `{}`: {err:?}", step.command));
+        }
+        Ok(_) => {}
+    }
+}
+
 /// Executes local-safe CI workflow steps in their working directories and marks remote-only,
 /// unresolvable or not-installed steps `NOT CHECKED`.
 pub fn run_ci_parity_steps(
@@ -178,61 +393,7 @@ pub fn run_ci_parity_steps(
     not_checked: &mut Vec<String>,
 ) {
     for step in discover_workflow_steps(root) {
-        if !step.local_safe {
-            not_checked.push(format!(
-                "NOT CHECKED remote CI step ({}): {}",
-                step.workflow, step.command
-            ));
-            continue;
-        }
-        let argv: Vec<String> = step.command.split_whitespace().map(String::from).collect();
-        if argv.is_empty() {
-            continue;
-        }
-        let wd = step.working_directory.as_deref();
-        let cwd = match step_dir(root, wd) {
-            Ok(cwd) => cwd,
-            Err(why) => {
-                not_checked.push(format!(
-                    "NOT CHECKED CI step ({}) `{}`: {why}",
-                    step.workflow, step.command
-                ));
-                continue;
-            }
-        };
-        if matches!(argv[0].as_str(), "npm" | "npx") && !cwd.join(NPM_INSTALL_DIR).is_dir() {
-            not_checked.push(format!(
-                "NOT CHECKED CI step ({}) `{}`: {}/node_modules is absent; CI installs \
-                 dependencies first, run `npm ci` there to check this step",
-                step.workflow,
-                step.command,
-                display_dir(wd)
-            ));
-            continue;
-        }
-        let Ok(timeout) = deadline.capped(45.0).timeout() else {
-            not_checked.push(format!("NOT CHECKED CI step `{}`: deadline", step.command));
-            continue;
-        };
-        match proc::run(&argv, &cwd, None, &[], timeout) {
-            Ok(out) if out.code != 0 => {
-                let snippet = crate::diag::compress_test_output(
-                    &format!("{}\n{}", proc::text(&out.stdout), proc::text(&out.stderr)),
-                    12,
-                );
-                blocking.push(format!(
-                    "loki/ci-parity-failed ({}): `{}` in {} exited {}\n{snippet}",
-                    step.workflow,
-                    step.command,
-                    display_dir(wd),
-                    out.code
-                ));
-            }
-            Err(err) => {
-                not_checked.push(format!("NOT CHECKED CI step `{}`: {err:?}", step.command));
-            }
-            Ok(_) => {}
-        }
+        run_single_ci_step(root, &step, deadline, blocking, not_checked);
     }
 }
 

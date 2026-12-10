@@ -298,3 +298,129 @@ fn stress_runs_pytest_where_its_config_lives_with_relative_paths() {
         "paths relative to backend/: {argv}"
     );
 }
+
+const PINNED_RUFF_WF: &str = "\
+jobs:
+  backend-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pip install ruff==0.9.4
+      - run: ruff check backend/
+      - run: ruff format --check backend/
+  other:
+    runs-on: ubuntu-latest
+    steps:
+      - run: ruff check .
+";
+
+/// A stand-in for a venv `ruff`: prints `version` on `--version`, records other calls,
+/// and exits with `code`.
+fn fake_ruff(bin: &Path, version: &str, code: i32) {
+    let script = [
+        "#!/bin/sh".to_string(),
+        format!("if [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi"),
+        "echo \"$@\" >> \"$(dirname \"$0\")/calls\"".to_string(),
+        format!("exit {code}"),
+    ]
+    .join("\n");
+    write_exe(bin, &format!("{script}\n"));
+}
+
+#[test]
+fn parses_pip_pins() {
+    let steps = ci_parity::parse_workflow_yaml("ci.yml", PINNED_RUFF_WF);
+    assert_eq!(
+        step(&steps, "ruff check backend/")
+            .pinned_version
+            .as_deref(),
+        Some("0.9.4")
+    );
+    assert_eq!(
+        step(&steps, "ruff format --check backend/")
+            .pinned_version
+            .as_deref(),
+        Some("0.9.4")
+    );
+    assert_eq!(
+        step(&steps, "ruff check .").pinned_version,
+        None,
+        "pins do not leak across jobs"
+    );
+}
+
+const BACKEND_RUFF_WF: &str = "\
+jobs:
+  backend-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pip install ruff==0.9.4
+      - run: ruff check backend/
+      - run: ruff format --check backend/
+";
+
+#[test]
+fn uses_subdir_venv() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join(".github/workflows/ci.yml"),
+        BACKEND_RUFF_WF,
+    );
+    write(&dir.path().join("backend/app.py"), "x = 1\n");
+    fake_ruff(&dir.path().join("backend/.venv/bin/ruff"), "ruff 0.9.4", 0);
+
+    let (blocking, not_checked) = run_ci(dir.path());
+    assert!(blocking.is_empty(), "{blocking:?}");
+    assert_eq!(
+        not_checked.len(),
+        1,
+        "only `pip install` is remote-only: {not_checked:?}"
+    );
+    let calls = std::fs::read_to_string(dir.path().join("backend/.venv/bin/calls"))
+        .expect("backend venv ruff ran");
+    assert!(calls.contains("check backend/"), "{calls}");
+    assert!(calls.contains("format --check backend/"), "{calls}");
+}
+
+#[test]
+fn blocks_failed_venv() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join(".github/workflows/ci.yml"),
+        BACKEND_RUFF_WF,
+    );
+    write(&dir.path().join("backend/app.py"), "x = 1\n");
+    fake_ruff(&dir.path().join("backend/.venv/bin/ruff"), "ruff 0.9.4", 1);
+
+    let (blocking, _) = run_ci(dir.path());
+    assert_eq!(blocking.len(), 2, "{blocking:?}");
+    assert!(
+        blocking.iter().all(|b| b.contains("loki/ci-parity-failed")),
+        "{blocking:?}"
+    );
+}
+
+#[test]
+fn skips_version_mismatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join(".github/workflows/ci.yml"),
+        BACKEND_RUFF_WF,
+    );
+    write(&dir.path().join("backend/app.py"), "x = 1\n");
+    fake_ruff(&dir.path().join("backend/.venv/bin/ruff"), "ruff 0.15.2", 1);
+
+    let (blocking, not_checked) = run_ci(dir.path());
+    assert!(
+        blocking.is_empty(),
+        "version mismatch must not falsely block: {blocking:?}"
+    );
+    let mismatch_notes: Vec<&String> = not_checked
+        .iter()
+        .filter(|n| n.contains("CI pins ruff==0.9.4") && n.contains("ruff 0.15.2"))
+        .collect();
+    assert_eq!(mismatch_notes.len(), 2, "{not_checked:?}");
+    assert!(
+        !dir.path().join("backend/.venv/bin/calls").exists(),
+        "mismatched ruff must not run lint checks"
+    );
+}
