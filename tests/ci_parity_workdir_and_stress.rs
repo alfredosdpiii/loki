@@ -1,0 +1,300 @@
+//! `loki pre-pr` CI parity honours GitHub Actions working directories, and the
+//! changed-test stress run reports missing plugins or usage errors as NOT CHECKED.
+
+use loki::ci_parity::{self, WorkflowStep};
+use loki::proc::Deadline;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(path, text).expect("write");
+}
+
+fn write_exe(path: &Path, text: &str) {
+    write(path, text);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+fn step<'a>(steps: &'a [WorkflowStep], command: &str) -> &'a WorkflowStep {
+    steps
+        .iter()
+        .find(|s| s.command == command)
+        .unwrap_or_else(|| panic!("no step `{command}` in {steps:?}"))
+}
+
+const WORKFLOW: &str = "\
+name: ci
+defaults:
+  run:
+    working-directory: top
+jobs:
+  chatbot:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: btf-chatbot
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - run: npm test
+      - name: lint elsewhere
+        working-directory: web
+        run: |
+          npm run lint
+          npm run typecheck
+  plain:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test
+";
+
+#[test]
+fn workflow_steps_carry_effective_working_directory() {
+    let steps = ci_parity::parse_workflow_yaml("btf-chatbot.yml", WORKFLOW);
+    assert_eq!(
+        step(&steps, "npm test").working_directory.as_deref(),
+        Some("btf-chatbot"),
+        "job default overrides workflow default"
+    );
+    assert_eq!(
+        step(&steps, "npm run lint").working_directory.as_deref(),
+        Some("web"),
+        "step-level working-directory overrides job default"
+    );
+    assert_eq!(
+        step(&steps, "npm run typecheck")
+            .working_directory
+            .as_deref(),
+        Some("web"),
+        "every line of a multiline run block keeps the step's directory"
+    );
+    assert_eq!(
+        step(&steps, "cargo test").working_directory.as_deref(),
+        Some("top"),
+        "workflow default applies when the job sets none"
+    );
+    assert!(step(&steps, "npm test").local_safe);
+}
+
+fn npm_available() -> bool {
+    std::process::Command::new("npm")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn npm_project(root: &Path, dir: &str, test_script: &str, with_node_modules: bool) {
+    write(
+        &root.join(dir).join("package.json"),
+        &format!(r#"{{"name":"x","version":"1.0.0","scripts":{{"test":"{test_script}"}}}}"#),
+    );
+    if with_node_modules {
+        std::fs::create_dir_all(root.join(dir).join("node_modules")).expect("node_modules");
+    }
+}
+
+fn run_ci(root: &Path) -> (Vec<String>, Vec<String>) {
+    let mut blocking = Vec::new();
+    let mut not_checked = Vec::new();
+    ci_parity::run_ci_parity_steps(root, Deadline::after(60.0), &mut blocking, &mut not_checked);
+    (blocking, not_checked)
+}
+
+const JOB_DEFAULT_WF: &str = "\
+jobs:
+  chatbot:
+    defaults:
+      run:
+        working-directory: btf-chatbot
+    steps:
+      - run: npm test
+";
+
+#[test]
+fn ci_parity_runs_step_in_job_default_working_directory() {
+    if !npm_available() {
+        eprintln!("skipping: npm not on PATH");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join(".github/workflows/ci.yml"), JOB_DEFAULT_WF);
+    npm_project(dir.path(), "btf-chatbot", "true", true);
+    let (blocking, not_checked) = run_ci(dir.path());
+    assert!(
+        blocking.is_empty(),
+        "npm test must run in btf-chatbot: {blocking:?}"
+    );
+    assert!(not_checked.is_empty(), "{not_checked:?}");
+}
+
+#[test]
+fn ci_parity_runs_step_in_step_level_working_directory_and_still_blocks_failures() {
+    if !npm_available() {
+        eprintln!("skipping: npm not on PATH");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join(".github/workflows/ci.yml"),
+        "jobs:\n  web:\n    steps:\n      - run: npm test\n        working-directory: web\n",
+    );
+    npm_project(dir.path(), "web", "exit 3", true);
+    let (blocking, not_checked) = run_ci(dir.path());
+    assert_eq!(
+        blocking.len(),
+        1,
+        "a failing step in its directory blocks: {blocking:?}"
+    );
+    assert!(
+        blocking[0].contains("loki/ci-parity-failed"),
+        "{blocking:?}"
+    );
+    assert!(
+        !blocking[0].contains("Missing script"),
+        "the step ran in web/, not the root: {blocking:?}"
+    );
+    assert!(not_checked.is_empty(), "{not_checked:?}");
+}
+
+#[test]
+fn ci_parity_reports_missing_node_modules_as_not_checked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join(".github/workflows/ci.yml"), JOB_DEFAULT_WF);
+    npm_project(dir.path(), "btf-chatbot", "false", false);
+    let (blocking, not_checked) = run_ci(dir.path());
+    assert!(
+        blocking.is_empty(),
+        "absent dependencies never block: {blocking:?}"
+    );
+    assert_eq!(not_checked.len(), 1, "{not_checked:?}");
+    assert!(not_checked[0].contains("NOT CHECKED"), "{not_checked:?}");
+    assert!(not_checked[0].contains("node_modules"), "{not_checked:?}");
+}
+
+#[test]
+fn ci_parity_refuses_working_directory_outside_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("repo");
+    write(
+        &root.join(".github/workflows/ci.yml"),
+        "jobs:\n  a:\n    steps:\n      - run: cargo test\n        working-directory: ../\n      - run: cargo clippy\n        working-directory: /tmp\n",
+    );
+    let (blocking, not_checked) = run_ci(&root);
+    assert!(blocking.is_empty(), "{blocking:?}");
+    assert_eq!(not_checked.len(), 2, "{not_checked:?}");
+    assert!(
+        not_checked
+            .iter()
+            .all(|n| n.contains("outside the repository")),
+        "{not_checked:?}"
+    );
+}
+
+/// A stand-in for the project's pytest: `--help` advertises the given plugin flags,
+/// any other call records its cwd and argv and exits with `code`.
+fn fake_pytest(bin: &Path, help: &str, code: i32) {
+    write_exe(
+        bin,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '{help}'; exit 0; fi\n\
+             pwd > \"$(dirname \"$0\")/calls\"\necho \"$@\" >> \"$(dirname \"$0\")/calls\"\nexit {code}\n"
+        ),
+    );
+}
+
+const WITH_PLUGINS: &str = "  --count=COUNT  repeat\n  --randomly-seed=SEED  shuffle";
+
+fn stress(root: &Path, changed: &[&str]) -> (Vec<String>, Vec<String>) {
+    let changed: Vec<String> = changed.iter().map(|s| (*s).to_string()).collect();
+    let mut blocking = Vec::new();
+    let mut not_checked = Vec::new();
+    ci_parity::run_stress_tests(
+        root,
+        &changed,
+        Deadline::after(30.0),
+        &mut blocking,
+        &mut not_checked,
+    );
+    (blocking, not_checked)
+}
+
+#[test]
+fn stress_without_pytest_repeat_is_not_checked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fake_pytest(
+        &dir.path().join(".venv/bin/pytest"),
+        "  --randomly-seed=SEED",
+        4,
+    );
+    write(
+        &dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    );
+    let (blocking, not_checked) = stress(dir.path(), &["tests/test_a.py"]);
+    assert!(
+        blocking.is_empty(),
+        "a missing plugin is not a flake: {blocking:?}"
+    );
+    assert_eq!(not_checked.len(), 1, "{not_checked:?}");
+    assert!(not_checked[0].contains("pytest-repeat"), "{not_checked:?}");
+    assert!(
+        !dir.path().join(".venv/bin/calls").exists(),
+        "the stress run must not start without its plugins"
+    );
+}
+
+#[test]
+fn stress_usage_error_is_not_checked_but_test_failure_blocks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join(".venv/bin/pytest");
+    write(
+        &dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    );
+
+    fake_pytest(&bin, WITH_PLUGINS, 4);
+    let (blocking, not_checked) = stress(dir.path(), &["tests/test_a.py"]);
+    assert!(blocking.is_empty(), "exit 4 is a usage error: {blocking:?}");
+    assert!(
+        not_checked.iter().any(|n| n.contains("exited 4")),
+        "{not_checked:?}"
+    );
+
+    fake_pytest(&bin, WITH_PLUGINS, 1);
+    let (blocking, not_checked) = stress(dir.path(), &["tests/test_a.py"]);
+    assert_eq!(blocking.len(), 1, "{blocking:?} {not_checked:?}");
+    assert!(
+        blocking[0].contains("loki/flaky-stress-failed"),
+        "{blocking:?}"
+    );
+    assert!(blocking[0].contains("--count=3"), "{blocking:?}");
+}
+
+#[test]
+fn stress_runs_pytest_where_its_config_lives_with_relative_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = dir.path().join("backend");
+    write(
+        &backend.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\n",
+    );
+    write(
+        &backend.join("tests/test_b.py"),
+        "def test_b():\n    pass\n",
+    );
+    fake_pytest(&backend.join(".venv/bin/pytest"), WITH_PLUGINS, 0);
+    let (blocking, not_checked) = stress(dir.path(), &["backend/tests/test_b.py", "README.md"]);
+    assert!(blocking.is_empty(), "{blocking:?}");
+    assert!(not_checked.is_empty(), "{not_checked:?}");
+    let calls = std::fs::read_to_string(backend.join(".venv/bin/calls")).expect("pytest ran");
+    let mut lines = calls.lines();
+    let cwd = std::fs::canonicalize(lines.next().expect("cwd")).expect("canonical cwd");
+    assert_eq!(cwd, std::fs::canonicalize(&backend).expect("backend"));
+    let argv = lines.next().expect("argv");
+    assert!(argv.contains("--count=3"), "{argv}");
+    assert!(
+        argv.ends_with(" tests/test_b.py"),
+        "paths relative to backend/: {argv}"
+    );
+}

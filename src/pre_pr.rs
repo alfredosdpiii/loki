@@ -5,13 +5,11 @@
 //! - Local CI-parity runner & 3x shuffled new-test stress (via [`crate::ci_parity`])
 //! - Tree-hash pass cache (`.loki/pre-pr-pass.json`) for shell-guard `git push` / `gh pr create` gating.
 
-use crate::ci_parity::run_ci_parity_steps;
-pub use crate::ci_parity::{
-    WorkflowStep, changed_test_stress_cmd, discover_workflow_steps, parse_workflow_yaml,
-};
+pub use crate::ci_parity::{WorkflowStep, discover_workflow_steps, parse_workflow_yaml};
+use crate::ci_parity::{run_ci_parity_steps, run_stress_tests};
 use crate::diffcov;
 use crate::git::git_output;
-use crate::proc::{self, Deadline};
+use crate::proc::Deadline;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -601,28 +599,6 @@ fn collect_git_diff_inputs(
     (numstat, diff_u0, changed)
 }
 
-fn run_optional_stress_tests(
-    root: &Path,
-    changed_files: &[String],
-    deadline: Deadline,
-    blocking: &mut Vec<String>,
-) {
-    let Some(cmd) = changed_test_stress_cmd(changed_files) else {
-        return;
-    };
-    let Ok(timeout) = deadline.capped(30.0).timeout() else {
-        return;
-    };
-    if let Ok(out) = proc::run(&cmd, root, None, &[], timeout)
-        && out.code != 0
-    {
-        blocking.push(format!(
-            "loki/flaky-stress-failed: `{}` failed under 3x randomized run",
-            cmd.join(" ")
-        ));
-    }
-}
-
 /// Runs the full deterministic `loki pre-pr` suite against `opts.base`.
 pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
     let deadline = Deadline::after(90.0);
@@ -665,7 +641,13 @@ pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
         run_ci_parity_steps(root, deadline, &mut blocking, &mut not_checked);
     }
     if opts.stress_tests {
-        run_optional_stress_tests(root, &changed_files, deadline, &mut blocking);
+        run_stress_tests(
+            root,
+            &changed_files,
+            deadline,
+            &mut blocking,
+            &mut not_checked,
+        );
     }
 
     let tree_sha256 = current_tree_sha256(root);

@@ -101,7 +101,7 @@ fn pre_pr_cli_runs_and_emits_structured_json() {
 }
 
 #[test]
-fn pre_pr_detects_deploy_spec_drift_and_stress_cmd() {
+fn pre_pr_detects_deploy_spec_drift() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("infra")).expect("mkdir infra");
     std::fs::write(
@@ -120,9 +120,4 @@ fn pre_pr_detects_deploy_spec_drift_and_stress_cmd() {
             .iter()
             .any(|w| w.contains("loki/deploy-spec-unapplied"))
     );
-
-    let stress = pre_pr::changed_test_stress_cmd(&["tests/unit/test_queue.py".into()])
-        .expect("python stress cmd");
-    assert_eq!(stress[0], "pytest");
-    assert!(stress.iter().any(|s| s == "--count=3"));
 }
