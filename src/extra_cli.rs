@@ -689,6 +689,7 @@ pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
         "release" => Some(cmd_release(&root, rest)),
         "mine-candidates" => Some(cmd_mine_candidates(&root, rest)),
         "rule-backtest" => Some(cmd_rule_backtest(&root, rest)),
+        "witness" => Some(crate::witness_cli::cmd_witness(&root, rest)),
         _ => None,
     }
 }

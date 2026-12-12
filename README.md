@@ -346,6 +346,15 @@ Before code is pushed or a PR is opened, `loki pre-pr` runs a deterministic veri
 
 ### Runtime and behavioral verifiers
 
+- **Advisory contract witness CLI (`loki [--root DIR] witness CONTRACT.json [--json]`, `src/witness_cli.rs`):** Opt-in, advisory-only check (separate from hooks, `loki/witness` probes, and `loki pre-pr`; stores no state) for **trusted standalone** Python 3 JSON-stdin programs inside Linux `bwrap --unshare-all --clearenv` (read-only `/usr` runtime, private `/tmp`, no host root/`/home`/project mounts, no fallback). Relative `CONTRACT.json` paths resolve solely under `--root` (absolute paths are used as given), and `program` must be a relative non-symlink `.py` file under `--root`. Strict schema (`program`, `input`, simple unescaped `pointer` with no `~`, inclusive `i32` `minimum`/`maximum`, optional `compounds` of up to **6** existing sibling object keys — at most 60 generated cases; oversize contracts are rejected before execution). Assumes valid/in-range inputs accept with **exit `0`** and invalid inputs reject with **exit `2` and empty stdout** (uncaught exit `1` or exit `2` with stdout are mismatches). Each case runs twice fresh, skipping redundant compound failures, and outputs reproducible JSON Patch ops; CLI exits `0` on `pass` or advisory `mismatch` (reported as distinct statuses) and `2` on usage/schema/IO error or inconclusive `not_checked`:
+
+  ```bash
+  cat > contract.json <<'EOF'
+  {"program":"check.py","input":{"jobs":[{"id":"j1","limit":2}]},"pointer":"/jobs/0/limit","minimum":0,"maximum":10,"compounds":["/jobs/0/id"]}
+  EOF
+  loki --root . witness contract.json --json
+  ```
+
 - **Executed witness probes (`loki/witness`, `src/witness_probe.rs`):** Runs changed Python validator functions (~20 ms/file) inside a strict read-only, network/PID/IPC-isolated micro-sandbox (`bwrap --unshare-all --clearenv` on Linux, read-only Seatbelt on macOS; abstains if the sandbox cannot launch, never falls back unsandboxed). Disproves buggy validators with concrete counterexamples such as `NaN`/`Inf` floats, path-traversal escapes (`../`), and inverted numeric ranges.
 - **Crash-prefix durability verifier (`loki/crash-prefix`, `src/crash_prefix.rs`):** Uses Silhouette `2CP` pruning to skip persistence functions already bracketed by `temp_file -> fsync -> atomic_rename` (`os.replace`, `fs::rename`, `.persist`). For unprotected writes (`.write_text`, `json.dump`, `std::fs::write`), materializes three Pathfinder crash images (`ZeroTruncated`, `TornHalfWrite`, `UnflushedStale`) and verifies that the application's loader recovers cleanly without crashing.
 - **Tintin-safe scaling calorimeter (`loki/quadratic-scaling`, `src/calorimeter.rs`):** Enforces strict unmultiplexed counter sampling (`time_running == time_enabled`) across `(n, 2n, 4n)` doubling inputs so startup overhead cancels out. Alerts only when both consecutive doubling exponents exceed **`1.85`**, deterministically catching accidental $O(n^2)$ loops and N+1 I/O storms.
@@ -498,6 +507,7 @@ loki hygiene --base main           # codehygiene, nits, diffguard, and shape not
 loki shape src/app.ts              # System-1 Code-JEPA v2 and Color judge
 loki stats                         # per-rule trigger counts and estimated precision
 loki fix                           # preview deterministic auto-fixes (--apply to write)
+loki witness contract.json --json  # advisory sandboxed contract witness for a Python JSON-stdin CLI
 ```
 
 **5. Upgrading:**

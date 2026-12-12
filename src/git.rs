@@ -629,6 +629,39 @@ pub fn base_policy(
 
 const PROTECTED_CHANGE: &str = ": protected content changed";
 
+pub(crate) const GENERATED_INDEX_CACHES: &[&str] = &[".loki/symbols.json", ".loki/graph.json"];
+
+const EPHEMERAL_STATE_FILES: &[&str] = &[
+    ".loki/read-context-seen.json",
+    ".loki/pkg-cache.json",
+    ".loki/analyzer-cache.json",
+    ".loki/leases.json",
+    ".loki/leases.lock",
+];
+
+pub(crate) fn is_untracked_in_repo(
+    root: &Path,
+    relative: &str,
+    deadline: Deadline,
+) -> Result<bool, CheckError> {
+    if let Some(gap) = repository_gap(root, deadline)? {
+        return Err(invalid(gap));
+    }
+    if !git_output(root, &["ls-files", "-z", "--", relative], deadline, None)?.is_empty() {
+        return Ok(false);
+    }
+    let Some(head) = resolve_base_commit(root, None, deadline)? else {
+        return Ok(true);
+    };
+    Ok(git_output(
+        root,
+        &["ls-tree", "-z", &head, "--", relative],
+        deadline,
+        None,
+    )?
+    .is_empty())
+}
+
 /// Whether `finding` reports a changed `.loki/` policy file: a check against the committed policy reports that
 /// (and nothing else) until `.loki/` is committed.
 pub fn is_policy_change(finding: &str) -> bool {
@@ -645,18 +678,12 @@ pub fn protected_change_violations(
     base: &Config,
 ) -> Result<Vec<String>, CheckError> {
     let patterns = config::protected_patterns(base).map_err(invalid)?;
-    const EPHEMERAL_CACHES: &[&str] = &[
-        ".loki/symbols.json",
-        ".loki/graph.json",
-        ".loki/read-context-seen.json",
-        ".loki/pkg-cache.json",
-        ".loki/analyzer-cache.json",
-        ".loki/leases.json",
-        ".loki/leases.lock",
-    ];
     Ok(changes
         .iter()
-        .filter(|c| !EPHEMERAL_CACHES.contains(&c.path.as_str()))
+        .filter(|c| {
+            !GENERATED_INDEX_CACHES.contains(&c.path.as_str())
+                && !EPHEMERAL_STATE_FILES.contains(&c.path.as_str())
+        })
         .filter(|c| patterns.iter().any(|p| path_matches(&c.path, p)))
         .map(|c| {
             crate::evidence::finding("protected-content", Some(&c.path));
@@ -916,4 +943,82 @@ pub fn materialize_base(
         &mut batch_bytes,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EPHEMERAL_STATE_FILES, FileChange, GENERATED_INDEX_CACHES, is_untracked_in_repo,
+        protected_change_violations,
+    };
+    use crate::config::Config;
+    use crate::proc::Deadline;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn ephemeral_cache_exclusions() {
+        let changes: Vec<FileChange> = GENERATED_INDEX_CACHES
+            .iter()
+            .chain(EPHEMERAL_STATE_FILES.iter())
+            .chain(std::iter::once(&".loki/loki.json"))
+            .map(|path| FileChange {
+                path: (*path).into(),
+                before: None,
+                after: Some(b"{}".to_vec()),
+                before_mode: None,
+                after_mode: Some("100644".into()),
+            })
+            .collect();
+        let violations = protected_change_violations(&changes, &Config::default()).expect("check");
+        assert_eq!(
+            violations,
+            vec![".loki/loki.json: protected content changed"]
+        );
+    }
+
+    #[test]
+    fn untracked_repo_probe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let deadline = Deadline::after(10.0);
+        let probe = |target: &Path| is_untracked_in_repo(target, ".loki/symbols.json", deadline);
+
+        assert!(probe(root).is_err(), "non-git directory must fail closed");
+        git(root, &["init", "-q"]);
+        fs::create_dir_all(root.join(".loki")).expect("mkdir");
+        fs::write(root.join(".loki/symbols.json"), "{}").expect("write");
+        assert!(probe(root).expect("unborn"), "unborn HEAD untracked file");
+
+        for (args, label) in [
+            (&["add", ".loki/symbols.json"][..], "staged"),
+            (&["commit", "-q", "-m", "track"][..], "committed"),
+            (
+                &["rm", "--cached", "-q", ".loki/symbols.json"][..],
+                "in HEAD",
+            ),
+        ] {
+            git(root, args);
+            assert!(!probe(root).expect(label), "{label} must not be untracked");
+        }
+        let sub = root.join("nested");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        assert!(probe(&sub).is_err(), "subdirectory root must fail closed");
+    }
 }

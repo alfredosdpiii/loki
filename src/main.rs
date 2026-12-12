@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 mod extra_cli;
 mod shell_cli;
+mod witness_cli;
 
 const COMMANDS: [&str; 14] = [
     "verify-installation",
@@ -27,7 +28,7 @@ const COMMANDS: [&str; 14] = [
     "daemon",
     "init",
 ];
-const TOP_USAGE: &str = "usage: loki [-h] [--version] [--root ROOT]\n            {verify-installation,explain,context,elixir,apply,shell,shell-writes,protect,hook,scan,slop,hygiene,daemon,init,verify,pre-pr,mcp-serve,mcp-proxy,attest,conventions,sandbox,claim,release,mine-candidates,rule-backtest,stats,fix,shape,audit-rules,read-context} ...";
+const TOP_USAGE: &str = "usage: loki [-h] [--version] [--root ROOT]\n            {verify-installation,explain,context,elixir,apply,shell,shell-writes,protect,hook,scan,slop,hygiene,daemon,init,verify,pre-pr,mcp-serve,mcp-proxy,attest,conventions,sandbox,claim,release,mine-candidates,rule-backtest,stats,fix,shape,audit-rules,read-context,witness} ...";
 
 const USAGES: &[(&str, &str)] = &[
     (

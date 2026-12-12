@@ -5,7 +5,7 @@ use crate::config::{self, Config};
 use crate::{CheckError, MAX_VIOLATIONS, hook_report, protect_path, resolve};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// What a finished check found: findings that block, then warnings (advisories and `NOT CHECKED` notes, in the
 /// order the checks made them, each once). Blocking findings stop at [`MAX_VIOLATIONS`].
@@ -532,6 +532,90 @@ fn run_parallel_hook_checks(
     Ok(messages)
 }
 
+fn maybe_generated_cache(path: &str) -> bool {
+    let name = Path::new(path).file_name();
+    name.is_some()
+        && crate::git::GENERATED_INDEX_CACHES
+            .iter()
+            .any(|cache| Path::new(cache).file_name() == name)
+}
+
+fn is_ordinary_file(meta: &std::fs::Metadata) -> bool {
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn exact_generated_cache(resolved_root: &Path, path: &str) -> Option<(PathBuf, &'static str)> {
+    if !maybe_generated_cache(path)
+        || crate::valid_path(path).is_err()
+        || path.ends_with('/')
+        || path.ends_with('\\')
+        || Path::new(path)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    let lexical = crate::lexical_path(resolved_root, path);
+    if lexical != crate::abspath(resolved_root, path) {
+        return None;
+    }
+    let relative = lexical.strip_prefix(resolved_root).ok()?;
+    let matched = crate::git::GENERATED_INDEX_CACHES
+        .iter()
+        .copied()
+        .find(|&cache| relative == Path::new(cache))?;
+    Some((lexical, matched))
+}
+
+fn is_untracked_generated_cache(
+    resolved_root: &Path,
+    path: &str,
+    deadline: crate::proc::Deadline,
+) -> bool {
+    let Some((lexical, matched)) = exact_generated_cache(resolved_root, path) else {
+        return false;
+    };
+    let raw_target = resolved_root.join(path);
+    if resolve(&raw_target) != lexical {
+        return false;
+    }
+    let loki_dir_ok = std::fs::symlink_metadata(resolved_root.join(".loki"))
+        .is_ok_and(|meta| meta.file_type().is_dir());
+    let target_ok =
+        std::fs::symlink_metadata(&raw_target).is_ok_and(|meta| is_ordinary_file(&meta));
+    loki_dir_ok
+        && target_ok
+        && crate::git::is_untracked_in_repo(resolved_root, matched, deadline).unwrap_or(false)
+}
+
+fn filter_generated_caches<'a>(
+    root: &Path,
+    paths: &'a [String],
+    deadline: crate::proc::Deadline,
+) -> std::borrow::Cow<'a, [String]> {
+    if !paths.iter().any(|path| maybe_generated_cache(path)) {
+        return std::borrow::Cow::Borrowed(paths);
+    }
+    let resolved_root = resolve(root);
+    std::borrow::Cow::Owned(
+        paths
+            .iter()
+            .filter(|path| !is_untracked_generated_cache(&resolved_root, path, deadline))
+            .cloned()
+            .collect(),
+    )
+}
+
 /// `hook`'s check of written files: protected paths, then (when none is protected) the write guardrails, the
 /// TypeScript checks, written slop and each file's analyzers. `python` is `--python`.
 pub fn hook_violations(
@@ -542,11 +626,18 @@ pub fn hook_violations(
     deadline: crate::proc::Deadline,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, CheckError> {
-    let mut messages = protected(root, config, paths)?;
+    let checked_paths = filter_generated_caches(root, paths, deadline);
+    if !paths.is_empty() && checked_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut messages = protected(root, config, &checked_paths)?;
     if !messages.is_empty() {
         return Ok(messages);
     }
-    let targets: Vec<PathBuf> = paths.iter().map(|p| crate::abspath(root, p)).collect();
+    let targets: Vec<PathBuf> = checked_paths
+        .iter()
+        .map(|p| crate::abspath(root, p))
+        .collect();
     messages.extend(crate::hook::write_guardrail_violations(
         &targets,
         root,
@@ -605,7 +696,7 @@ pub fn hook_violations(
             .collect();
         crate::telemetry::record_notes_with_stage(&gd, &adv, "hook", "warned");
         if messages.is_empty() {
-            crate::telemetry::record_clean(&gd, "hook", paths);
+            crate::telemetry::record_clean(&gd, "hook", &checked_paths);
         }
     }
     Ok(messages)
