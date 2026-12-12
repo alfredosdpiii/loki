@@ -533,26 +533,344 @@ fn is_py_soft_keyword_stmt(bytes: &[u8], pos: usize, prev: Option<&Event>) -> bo
         )
 }
 
-fn lex_identifier(bytes: &[u8], start: usize, lang: Lang, em: &mut Emitter) -> usize {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelimKind {
+    CallParen,
+    DefParen,
+    GroupParen,
+    Bracket,
+    GenericBracket,
+    Brace,
+    Angle,
+}
+
+struct LexCtx {
+    delims: Vec<DelimKind>,
+    qmark_stack: Vec<bool>,
+    type_base_depth: Option<usize>,
+    type_ends_on_brace: bool,
+    pending_def: bool,
+    pending_class: bool,
+    pending_decl_type: bool,
+    just_closed_def_paren: bool,
+    in_rust_closure_params: bool,
+    line_head_ty: u8,
+    line_saw_assign: bool,
+    line_saw_lambda: bool,
+}
+
+impl LexCtx {
+    fn new() -> Self {
+        Self {
+            delims: Vec::with_capacity(16),
+            qmark_stack: vec![false],
+            type_base_depth: None,
+            type_ends_on_brace: false,
+            pending_def: false,
+            pending_class: false,
+            pending_decl_type: false,
+            just_closed_def_paren: false,
+            in_rust_closure_params: false,
+            line_head_ty: 0,
+            line_saw_assign: false,
+            line_saw_lambda: false,
+        }
+    }
+
+    fn in_type_context(&self) -> bool {
+        self.type_base_depth.is_some()
+            || self
+                .delims
+                .iter()
+                .any(|d| matches!(d, DelimKind::Angle | DelimKind::GenericBracket))
+    }
+
+    fn push_delim(&mut self, kind: DelimKind) {
+        self.delims.push(kind);
+        self.qmark_stack.push(false);
+    }
+
+    fn pop_delim_matching(
+        &mut self,
+        matches_kind: impl Fn(DelimKind) -> bool,
+    ) -> Option<DelimKind> {
+        let pos = self.delims.iter().rposition(|&d| matches_kind(d))?;
+        let popped = self.delims[pos];
+        self.delims.truncate(pos);
+        self.qmark_stack.truncate(pos + 1);
+        if self.type_base_depth.is_some_and(|d| self.delims.len() < d) {
+            self.type_base_depth = None;
+            self.type_ends_on_brace = false;
+        }
+        Some(popped)
+    }
+
+    fn unwind_angles(&mut self) {
+        while self.delims.last() == Some(&DelimKind::Angle) {
+            self.delims.pop();
+            self.qmark_stack.pop();
+        }
+        if self.type_base_depth.is_some_and(|d| self.delims.len() < d) {
+            self.type_base_depth = None;
+            self.type_ends_on_brace = false;
+        }
+    }
+
+    fn exit_type_at_depth(&mut self) {
+        if self.type_base_depth.is_some_and(|d| self.delims.len() <= d) {
+            self.type_base_depth = None;
+            self.type_ends_on_brace = false;
+        }
+    }
+
+    fn set_qmark(&mut self, active: bool) {
+        if let Some(top) = self.qmark_stack.last_mut() {
+            *top = active;
+        }
+    }
+
+    fn reset_line(&mut self) {
+        self.exit_type_at_depth();
+        self.pending_def = false;
+        self.pending_class = false;
+        self.pending_decl_type = false;
+        self.just_closed_def_paren = false;
+        self.line_head_ty = 0;
+        self.line_saw_assign = false;
+        self.line_saw_lambda = false;
+        self.set_qmark(false);
+    }
+
+    fn record_token(&mut self, ty: u8) {
+        if self.line_head_ty == 0 && !matches!(ty, ev::COMMENT | ev::NL | ev::OPEN | ev::CLOSE) {
+            self.line_head_ty = ty;
+        }
+    }
+
+    fn on_keyword(&mut self, lang: Lang, kw: u8, ident: &[u8]) {
+        match kw {
+            ev::DEF => {
+                self.pending_def = true;
+                self.pending_class = false;
+            }
+            ev::CLASS => {
+                self.pending_class = true;
+                if lang == Lang::Rs && ident == b"where" && self.type_base_depth.is_none() {
+                    self.type_base_depth = Some(self.delims.len());
+                    self.type_ends_on_brace = true;
+                }
+            }
+            ev::DECL if lang != Lang::Py => self.pending_decl_type = true,
+            ev::LAMBDA => self.line_saw_lambda = true,
+            ev::INOP if lang != Lang::Py => self.pending_decl_type = false,
+            _ => {}
+        }
+    }
+
+    fn on_lparen(&mut self, prev_ty: u8) {
+        let kind = if std::mem::take(&mut self.pending_def) {
+            DelimKind::DefParen
+        } else if matches!(prev_ty, ev::CALL | ev::METHOD | ev::RP | ev::RB) {
+            DelimKind::CallParen
+        } else {
+            DelimKind::GroupParen
+        };
+        self.push_delim(kind);
+    }
+
+    fn on_rparen(&mut self, lang: Lang) {
+        self.unwind_angles();
+        let popped = self.pop_delim_matching(|d| {
+            matches!(
+                d,
+                DelimKind::CallParen | DelimKind::DefParen | DelimKind::GroupParen
+            )
+        });
+        self.just_closed_def_paren = popped == Some(DelimKind::DefParen)
+            || (lang == Lang::Ts && popped == Some(DelimKind::GroupParen));
+    }
+
+    fn on_colon(&mut self, lang: Lang, prev_ty: u8, was_closed_def_paren: bool) {
+        if lang == Lang::Py && self.type_base_depth.is_some_and(|d| self.delims.len() <= d) {
+            self.type_base_depth = None;
+            self.type_ends_on_brace = false;
+            return;
+        }
+        if self.type_base_depth.is_some() {
+            return;
+        }
+        let enters = match lang {
+            Lang::Py => self.py_colon_enters_type(prev_ty),
+            Lang::Rs => {
+                self.delims.last() == Some(&DelimKind::DefParen)
+                    || self.in_rust_closure_params
+                    || std::mem::take(&mut self.pending_decl_type)
+            }
+            Lang::Ts => self.ts_colon_enters_type(prev_ty, was_closed_def_paren),
+        };
+        if enters {
+            self.type_base_depth = Some(self.delims.len());
+            self.type_ends_on_brace = lang == Lang::Ts && was_closed_def_paren;
+        }
+    }
+
+    fn py_colon_enters_type(&self, prev_ty: u8) -> bool {
+        self.delims.last() == Some(&DelimKind::DefParen)
+            || (self.delims.is_empty()
+                && matches!(self.line_head_ty, ev::NAME | ev::SELF_KW)
+                && !self.line_saw_assign
+                && !self.line_saw_lambda
+                && matches!(prev_ty, ev::NAME | ev::ATTR | ev::RB))
+    }
+
+    fn ts_colon_enters_type(&mut self, prev_ty: u8, was_closed_def_paren: bool) -> bool {
+        if self.qmark_stack.last().copied().unwrap_or(false) {
+            self.set_qmark(false);
+            return false;
+        }
+        let in_def = self.delims.last() == Some(&DelimKind::DefParen);
+        let in_arrow = self.delims.last() == Some(&DelimKind::GroupParen)
+            && matches!(prev_ty, ev::NAME | ev::QMARK);
+        in_def || in_arrow || was_closed_def_paren || std::mem::take(&mut self.pending_decl_type)
+    }
+
+    fn on_rust_pipe(&mut self, prev_ty: u8) {
+        if self.in_rust_closure_params {
+            self.in_rust_closure_params = false;
+            self.exit_type_at_depth();
+            return;
+        }
+        let can_open = !self.in_type_context()
+            && matches!(
+                prev_ty,
+                ev::BOS
+                    | ev::LP
+                    | ev::LB
+                    | ev::OPEN
+                    | ev::ASSIGN
+                    | ev::COMMA
+                    | ev::RETURN
+                    | ev::ARROW
+                    | ev::SEMI
+                    | ev::COLON
+            );
+        if can_open {
+            self.in_rust_closure_params = true;
+        }
+    }
+}
+
+fn prev_sig_ty(out: &[Event]) -> u8 {
+    out.iter()
+        .rev()
+        .find(|e| e.ty != ev::COMMENT)
+        .map_or(ev::BOS, |e| e.ty)
+}
+
+fn is_upper_snake(ident: &[u8]) -> bool {
+    ident.len() >= 2
+        && ident.iter().any(u8::is_ascii_uppercase)
+        && ident
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+fn is_generic_stopper(ch: u8, next: u8, lang: Lang, nested: bool) -> bool {
+    matches!(ch, b';' | b'{' | b'}')
+        || (ch == b'&' && next == b'&')
+        || (ch == b'|' && next == b'|')
+        || (matches!(ch, b'=' | b'!') && next == b'=')
+        || (!nested && ch == b'?')
+        || (!nested && lang != Lang::Rs && ch == b'+')
+}
+
+fn scan_generic_angle_end(bytes: &[u8], start: usize, lang: Lang) -> Option<usize> {
+    let limit = (start + 160).min(bytes.len());
+    let mut depth = 1usize;
+    let mut nested = 0usize;
+    let mut pos = start + 1;
+    while pos < limit {
+        let ch = bytes[pos];
+        let next = bytes.get(pos + 1).copied().unwrap_or(0);
+        if matches!(ch, b'=' | b'-') && next == b'>' {
+            pos += 2;
+            continue;
+        }
+        if is_generic_stopper(ch, next, lang, nested > 0) {
+            return None;
+        }
+        match ch {
+            b'<' => depth += 1,
+            b'>' if depth == 1 => return Some(pos + 1),
+            b'>' => depth -= 1,
+            b'(' | b'[' => nested += 1,
+            b')' | b']' => nested = nested.checked_sub(1)?,
+            _ => {}
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn next_non_ws_byte(bytes: &[u8], mut pos: usize) -> Option<(usize, u8)> {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    bytes.get(pos).copied().map(|b| (pos, b))
+}
+
+fn generic_angle_followed_by_lparen(bytes: &[u8], start: usize, lang: Lang) -> bool {
+    scan_generic_angle_end(bytes, start, lang)
+        .and_then(|end| next_non_ws_byte(bytes, end))
+        .is_some_and(|(_, ch)| ch == b'(')
+}
+
+fn is_generic_angle_open(bytes: &[u8], idx: usize, lang: Lang, prev_ty: u8, ctx: &LexCtx) -> bool {
+    if lang == Lang::Py {
+        return false;
+    }
+    let Some(end) = scan_generic_angle_end(bytes, idx, lang) else {
+        return false;
+    };
+    if ctx.in_type_context()
+        || ctx.pending_def
+        || ctx.pending_class
+        || (lang == Lang::Rs && prev_ty == ev::DOT)
+    {
+        return true;
+    }
+    let Some((pos, ch)) = next_non_ws_byte(bytes, end) else {
+        return false;
+    };
+    ch == b'(' || (lang == Lang::Rs && ch == b':' && bytes.get(pos + 1) == Some(&b':'))
+}
+
+fn lex_identifier(
+    bytes: &[u8],
+    start: usize,
+    lang: Lang,
+    ctx: &mut LexCtx,
+    em: &mut Emitter,
+) -> usize {
     let len = bytes.len();
     let mut pos = start + 1;
     while pos < len && is_ident_char(bytes[pos]) {
         pos += 1;
     }
     let ident = &bytes[start..pos];
+    ctx.just_closed_def_paren = false;
 
     if pos < len
         && (bytes[pos] == b'"' || (bytes[pos] == b'\'' && lang == Lang::Py))
         && ident.len() <= 2
-    {
-        let is_prefix = ident
+        && ident
             .iter()
-            .all(|ch| matches!(ch.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u'));
-        if is_prefix {
-            let next = skip_string(bytes, pos, bytes[pos], &mut em.line);
-            em.push(ev::STR);
-            return next;
-        }
+            .all(|ch| matches!(ch.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u'))
+    {
+        let next = skip_string(bytes, pos, bytes[pos], &mut em.line);
+        em.push(ev::STR);
+        ctx.record_token(ev::STR);
+        return next;
     }
     if lang == Lang::Rs
         && pos < len
@@ -561,87 +879,143 @@ fn lex_identifier(bytes: &[u8], start: usize, lang: Lang, em: &mut Emitter) -> u
         && let Some(next) = skip_rust_raw_string(bytes, pos, &mut em.line)
     {
         em.push(ev::STR);
+        ctx.record_token(ev::STR);
         return next;
     }
 
+    let prev_ty = prev_sig_ty(&em.out);
     let after_dot = em.out.last().is_some_and(|e| e.ty == ev::DOT);
     if !after_dot && let Some(kw) = match_keyword(lang, ident) {
         let is_soft_py = lang == Lang::Py && matches!(kw, ev::MATCH | ev::CASE);
         if !is_soft_py || is_py_soft_keyword_stmt(bytes, pos, em.out.last()) {
             em.push(kw);
+            ctx.record_token(kw);
+            ctx.on_keyword(lang, kw, ident);
             return pos;
         }
     }
 
-    let mut look = pos;
-    if lang == Lang::Rs
-        && look < len
-        && bytes[look] == b'!'
-        && look + 1 < len
-        && bytes[look + 1] != b'='
-    {
-        look += 1;
-    }
-    while look < len && (bytes[look] == b' ' || bytes[look] == b'\t') {
-        look += 1;
-    }
-    let is_call = look < len && bytes[look] == b'(';
-    let ty = match (after_dot, is_call) {
-        (true, true) => ev::METHOD,
-        (true, false) => ev::ATTR,
-        (false, true) => ev::CALL,
-        (false, false) => ev::NAME,
+    let bang_pos =
+        if lang == Lang::Rs && bytes.get(pos) == Some(&b'!') && bytes.get(pos + 1) != Some(&b'=') {
+            pos + 1
+        } else {
+            pos
+        };
+    let next_sig = next_non_ws_byte(bytes, bang_pos);
+    let direct_call = next_sig.is_some_and(|(_, ch)| ch == b'(');
+    let generic_call = !direct_call
+        && lang != Lang::Py
+        && next_sig
+            .is_some_and(|(p, ch)| ch == b'<' && generic_angle_followed_by_lparen(bytes, p, lang));
+    let is_call = direct_call || generic_call;
+    let is_kwarg_label = !after_dot
+        && !is_call
+        && !ctx.in_type_context()
+        && ctx.delims.last() == Some(&DelimKind::CallParen)
+        && matches!(prev_ty, ev::LP | ev::COMMA)
+        && next_sig
+            .is_some_and(|(p, ch)| ch == b'=' && !matches!(bytes.get(p + 1), Some(b'=' | b'>')));
+
+    let (ty, track_slot) = if after_dot {
+        (if is_call { ev::METHOD } else { ev::ATTR }, false)
+    } else if is_call {
+        (ev::CALL, false)
+    } else if ctx.in_type_context() || is_upper_snake(ident) {
+        (ev::CONST, false)
+    } else if is_kwarg_label {
+        (ev::ATTR, false)
+    } else {
+        (ev::NAME, true)
     };
-    if lang == Lang::Rs && pos < len && bytes[pos] == b'!' && is_call {
-        pos += 1;
+    if bang_pos > pos && direct_call {
+        pos = bang_pos;
     }
-    em.ident(ty, ident, ty == ev::NAME);
+    em.ident(ty, ident, track_slot);
+    ctx.record_token(ty);
     pos
 }
 
-fn lex_operator(bytes: &[u8], idx: usize, lang: Lang, flow: &mut usize, em: &mut Emitter) -> usize {
+fn lex_operator(
+    bytes: &[u8],
+    idx: usize,
+    lang: Lang,
+    flow: &mut usize,
+    ctx: &mut LexCtx,
+    em: &mut Emitter,
+) -> usize {
     use ev::*;
     let len = bytes.len();
     let ch = bytes[idx];
     let c2 = if idx + 1 < len { bytes[idx + 1] } else { 0 };
     let c3 = if idx + 2 < len { bytes[idx + 2] } else { 0 };
+    let prev_ty = prev_sig_ty(&em.out);
+    let was_closed_def_paren = std::mem::take(&mut ctx.just_closed_def_paren);
 
     match ch {
         b'(' => {
+            ctx.on_lparen(prev_ty);
             em.open(LP);
+            ctx.record_token(LP);
             *flow += 1;
             idx + 1
         }
         b')' => {
+            ctx.on_rparen(lang);
             em.close(RP);
             *flow = flow.saturating_sub(1);
             idx + 1
         }
         b'[' => {
+            let kind = if lang == Lang::Py && (ctx.pending_def || ctx.pending_class) {
+                DelimKind::GenericBracket
+            } else {
+                DelimKind::Bracket
+            };
+            ctx.push_delim(kind);
             em.open(LB);
+            ctx.record_token(LB);
             *flow += 1;
             idx + 1
         }
         b']' => {
+            ctx.unwind_angles();
+            ctx.pop_delim_matching(|d| matches!(d, DelimKind::Bracket | DelimKind::GenericBracket));
             em.close(RB);
             *flow = flow.saturating_sub(1);
             idx + 1
         }
         b'{' => {
+            ctx.unwind_angles();
+            if ctx.type_ends_on_brace {
+                ctx.exit_type_at_depth();
+            }
+            if !ctx.in_type_context() {
+                ctx.reset_line();
+            }
+            ctx.in_rust_closure_params = false;
+            ctx.push_delim(DelimKind::Brace);
             em.open(if lang == Lang::Py { LB } else { OPEN });
             *flow += 1;
             idx + 1
         }
         b'}' => {
+            ctx.unwind_angles();
+            ctx.pop_delim_matching(|d| d == DelimKind::Brace);
+            ctx.reset_line();
             em.close(if lang == Lang::Py { RB } else { CLOSE });
             *flow = flow.saturating_sub(1);
             idx + 1
         }
         b',' => {
+            ctx.exit_type_at_depth();
+            ctx.set_qmark(false);
             em.push(COMMA);
             idx + 1
         }
         b';' => {
+            ctx.unwind_angles();
+            ctx.in_rust_closure_params = false;
+            ctx.reset_line();
             em.push(SEMI);
             idx + 1
         }
@@ -650,10 +1024,13 @@ fn lex_operator(bytes: &[u8], idx: usize, lang: Lang, flow: &mut usize, em: &mut
             idx + 2
         }
         b':' if c2 == b'=' => {
+            ctx.exit_type_at_depth();
+            ctx.line_saw_assign = true;
             em.push(ASSIGN);
             idx + 2
         }
         b':' => {
+            ctx.on_colon(lang, prev_ty, was_closed_def_paren);
             em.push(COLON);
             idx + 1
         }
@@ -674,6 +1051,9 @@ fn lex_operator(bytes: &[u8], idx: usize, lang: Lang, flow: &mut usize, em: &mut
             idx + 2
         }
         b'?' => {
+            if lang == Lang::Ts && next_non_ws_byte(bytes, idx + 1).is_none_or(|(_, b)| b != b':') {
+                ctx.set_qmark(true);
+            }
             em.push(QMARK);
             idx + 1
         }
@@ -682,10 +1062,16 @@ fn lex_operator(bytes: &[u8], idx: usize, lang: Lang, flow: &mut usize, em: &mut
             idx + if c3 == b'=' { 3 } else { 2 }
         }
         b'=' if c2 == b'>' => {
+            ctx.exit_type_at_depth();
+            ctx.pending_def = false;
+            ctx.pending_decl_type = false;
             em.push(ARROW);
             idx + 2
         }
         b'=' => {
+            ctx.exit_type_at_depth();
+            ctx.pending_decl_type = false;
+            ctx.line_saw_assign = true;
             em.push(ASSIGN);
             idx + 1
         }
@@ -697,6 +1083,11 @@ fn lex_operator(bytes: &[u8], idx: usize, lang: Lang, flow: &mut usize, em: &mut
             em.push(LOGIC);
             idx + 1
         }
+        b'>' if ctx.delims.last() == Some(&DelimKind::Angle) => {
+            ctx.pop_delim_matching(|d| d == DelimKind::Angle);
+            em.push(CMP);
+            idx + 1
+        }
         b'<' | b'>' if c2 == b'=' => {
             em.push(CMP);
             idx + 2
@@ -706,11 +1097,23 @@ fn lex_operator(bytes: &[u8], idx: usize, lang: Lang, flow: &mut usize, em: &mut
             em.push(if is_aug { AUG } else { ARITH });
             idx + if is_aug { 3 } else { 2 }
         }
-        b'<' | b'>' => {
+        b'<' => {
+            if is_generic_angle_open(bytes, idx, lang, prev_ty, ctx) {
+                ctx.push_delim(DelimKind::Angle);
+            }
+            em.push(CMP);
+            idx + 1
+        }
+        b'>' => {
             em.push(CMP);
             idx + 1
         }
         b'-' if c2 == b'>' => {
+            if ctx.type_base_depth.is_none() {
+                ctx.type_base_depth = Some(ctx.delims.len());
+                ctx.type_ends_on_brace = true;
+            }
+            ctx.pending_def = false;
             em.push(ARROW);
             idx + 2
         }
@@ -737,6 +1140,9 @@ fn lex_operator(bytes: &[u8], idx: usize, lang: Lang, flow: &mut usize, em: &mut
                 em.push(AUG);
                 idx + width + 1
             } else {
+                if ch == b'|' && lang == Lang::Rs {
+                    ctx.on_rust_pipe(prev_ty);
+                }
                 em.push(ARITH);
                 idx + width
             }
@@ -786,6 +1192,7 @@ pub fn lex_events(src: &str, lang: Lang) -> Vec<Event> {
     };
     let mut indents: Vec<usize> = Vec::new();
     let mut flow = 0usize;
+    let mut ctx = LexCtx::new();
     let mut at_line_start = true;
     let mut line_has_tokens = false;
     let mut idx = 0usize;
@@ -808,8 +1215,11 @@ pub fn lex_events(src: &str, lang: Lang) -> Vec<Event> {
         at_line_start = false;
 
         if byte == b'\n' {
-            if lang == Lang::Py && flow == 0 && line_has_tokens {
-                em.push(ev::NL);
+            if lang == Lang::Py && flow == 0 {
+                if line_has_tokens {
+                    em.push(ev::NL);
+                }
+                ctx.reset_line();
             }
             em.line += 1;
             idx += 1;
@@ -844,15 +1254,19 @@ pub fn lex_events(src: &str, lang: Lang) -> Vec<Event> {
         line_has_tokens = true;
         if byte == b'"' || (byte == b'\'' && lang != Lang::Rs) || (byte == b'`' && lang == Lang::Ts)
         {
+            ctx.just_closed_def_paren = false;
             idx = skip_string(bytes, idx, byte, &mut em.line);
             em.push(ev::STR);
+            ctx.record_token(ev::STR);
             continue;
         }
         if byte == b'\'' && lang == Lang::Rs {
+            ctx.just_closed_def_paren = false;
             idx = skip_rust_quote(bytes, idx, &mut em);
             continue;
         }
         if byte.is_ascii_digit() {
+            ctx.just_closed_def_paren = false;
             idx += 1;
             while idx < len
                 && (bytes[idx].is_ascii_alphanumeric()
@@ -862,13 +1276,14 @@ pub fn lex_events(src: &str, lang: Lang) -> Vec<Event> {
                 idx += 1;
             }
             em.push(ev::NUM);
+            ctx.record_token(ev::NUM);
             continue;
         }
         if is_ident_start(byte) {
-            idx = lex_identifier(bytes, idx, lang, &mut em);
+            idx = lex_identifier(bytes, idx, lang, &mut ctx, &mut em);
             continue;
         }
-        idx = lex_operator(bytes, idx, lang, &mut flow, &mut em);
+        idx = lex_operator(bytes, idx, lang, &mut flow, &mut ctx, &mut em);
     }
 
     if lang == Lang::Py {

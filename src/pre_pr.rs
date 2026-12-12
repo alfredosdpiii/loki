@@ -57,6 +57,27 @@ static BREAKING_STATUS_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
+static MOCK_CALL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:MagicMock|Mock\(|monkeypatch\b|patch(?:\.object|\.dict)?\(|jest\.fn|vi\.fn|sinon\.stub)",
+    )
+    .ok()
+});
+
+static ASSERTION_CALL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\b(?:assert(?:_eq|_ne)?!\(|debug_assert(?:_eq|_ne)?!\(|assert\b|",
+        r"self\.assert[A-Z]\w*\(|pytest\.raises\(|expect\(|require\.\w+\(|",
+        r"t\.(?:Error|Errorf|Fatal|Fatalf)\()",
+    ))
+    .ok()
+});
+
+const SCATTERED_MIN_FILES: usize = 6;
+const SCATTERED_MIN_DIRS: usize = 3;
+const SCATTERED_MAX_MEDIAN_LINES: f64 = 15.0;
+const MOCK_INFLATION_MIN_CALLS: usize = 6;
+
 /// Configuration for one `loki pre-pr` run.
 #[derive(Debug, Clone)]
 pub struct PrePrOptions {
@@ -569,9 +590,22 @@ fn collect_git_diff_inputs(
     let numstat = git_output(root, &["diff", "--numstat", base], deadline, None)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
-    let diff_u0 = git_output(root, &["diff", "-U0", base], deadline, None)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
+    let diff_u0 = git_output(
+        root,
+        &[
+            "-c",
+            "diff.mnemonicprefix=false",
+            "-c",
+            "diff.noprefix=false",
+            "diff",
+            "-U0",
+            base,
+        ],
+        deadline,
+        None,
+    )
+    .map(|b| String::from_utf8_lossy(&b).into_owned())
+    .unwrap_or_default();
     let mut changed: Vec<String> = git_output(root, &["diff", "--name-only", base], deadline, None)
         .map(|b| {
             String::from_utf8_lossy(&b)
@@ -597,6 +631,144 @@ fn collect_git_diff_inputs(
         }
     }
     (numstat, diff_u0, changed)
+}
+
+fn normalize_numstat_path(raw: &str) -> String {
+    if let (Some(open), Some(close)) = (raw.find('{'), raw.find('}'))
+        && open < close
+        && let Some((_, dst)) = raw[open + 1..close].split_once(" => ")
+    {
+        return format!("{}{}{}", &raw[..open], dst, &raw[close + 1..]);
+    }
+    if let Some((_, dst)) = raw.split_once(" => ") {
+        return dst.to_string();
+    }
+    raw.to_string()
+}
+
+const SOURCE_FILE_EXTS: &[&str] = &[
+    ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".ex", ".exs", ".java",
+    ".kt", ".rb", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".swift", ".php", ".scala",
+];
+
+fn is_non_test_source_path(path: &str) -> bool {
+    if path.ends_with(".lock")
+        || path.ends_with("package-lock.json")
+        || path.starts_with(".loki/")
+        || crate::testgate::is_test_path(path)
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    SOURCE_FILE_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn top_level_dir(path: &str) -> &str {
+    let clean = path.trim_start_matches("./");
+    match clean.split_once('/') {
+        Some((dir, _)) => dir,
+        None => ".",
+    }
+}
+
+/// Advises when a diff spreads tiny edits across many non-test source files and top-level directories.
+pub fn check_diff_scatteredness(numstat: &str) -> Option<String> {
+    let mut counts: Vec<usize> = Vec::new();
+    let mut top_dirs: BTreeSet<String> = BTreeSet::new();
+    for line in numstat.lines() {
+        let mut parts = line.split('\t');
+        let (Some(add_s), Some(del_s), Some(raw_path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(add), Ok(del)) = (add_s.parse::<usize>(), del_s.parse::<usize>()) else {
+            continue;
+        };
+        let path = normalize_numstat_path(raw_path);
+        if !is_non_test_source_path(&path) {
+            continue;
+        }
+        counts.push(add + del);
+        top_dirs.insert(top_level_dir(&path).to_string());
+    }
+    if counts.len() < SCATTERED_MIN_FILES || top_dirs.len() < SCATTERED_MIN_DIRS {
+        return None;
+    }
+    counts.sort_unstable();
+    let mid = counts.len() / 2;
+    let median = if counts.len() % 2 == 1 {
+        counts[mid] as f64
+    } else {
+        (counts[mid - 1] + counts[mid]) as f64 / 2.0
+    };
+    if median > SCATTERED_MAX_MEDIAN_LINES {
+        return None;
+    }
+    Some(format!(
+        "loki/pre-pr-scatteredness: diff touches {} non-test source files across {} top-level directories \
+         with median {:.1} changed lines/file | Fix: consolidate scattered micro-edits or split unrelated changes.",
+        counts.len(),
+        top_dirs.len(),
+        median,
+    ))
+}
+
+const SKIP_TEST_LINE_PREFIXES: &[&str] = &["#", "//", "/*", "*", "import ", "from ", "use "];
+
+fn is_skipped_test_diff_line(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || SKIP_TEST_LINE_PREFIXES
+            .iter()
+            .any(|p| trimmed.starts_with(p))
+    {
+        return true;
+    }
+    trimmed.ends_with(':') && (trimmed.starts_with("def ") || trimmed.starts_with("async def "))
+}
+
+fn parse_diff_plus_header(line: &str) -> Option<&str> {
+    let raw = line.strip_prefix("+++ ")?;
+    for prefix in ["b/", "w/", "i/", "c/", "o/"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return Some(rest);
+        }
+    }
+    Some(raw)
+}
+
+/// Advises when added lines in test files rely heavily on mocks/stubs relative to assertions.
+pub fn check_test_mock_inflation(diff_u0: &str) -> Option<String> {
+    let mock_re = MOCK_CALL_RE.as_ref()?;
+    let assert_re = ASSERTION_CALL_RE.as_ref()?;
+    let mut current_file = String::new();
+    let mut mock_calls = 0usize;
+    let mut assertion_calls = 0usize;
+
+    for line in diff_u0.lines() {
+        if let Some(path) = parse_diff_plus_header(line) {
+            current_file = path.to_string();
+            continue;
+        }
+        let Some(added) = line.strip_prefix('+') else {
+            continue;
+        };
+        if line.starts_with("+++") || !crate::testgate::is_test_path(&current_file) {
+            continue;
+        }
+        let trimmed = added.trim();
+        if is_skipped_test_diff_line(trimmed) {
+            continue;
+        }
+        mock_calls += mock_re.find_iter(trimmed).count();
+        assertion_calls += assert_re.find_iter(trimmed).count();
+    }
+    if mock_calls < MOCK_INFLATION_MIN_CALLS || mock_calls <= assertion_calls * 3 / 2 {
+        return None;
+    }
+    Some(format!(
+        "loki/pre-pr-mock-inflation: added test lines contain {mock_calls} mock/stub/patch invocations \
+         vs {assertion_calls} assertions | Fix: prefer real collaborators or state-based assertions over mock-heavy setups."
+    ))
 }
 
 /// Runs the full deterministic `loki pre-pr` suite against `opts.base`.
@@ -627,6 +799,12 @@ pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
     let (wire_block, wire_warn) = check_wiring_and_manifests(root, &changed_files, &diff_u0);
     blocking.extend(wire_block);
     warnings.extend(wire_warn);
+    if let Some(warn) = check_diff_scatteredness(&numstat) {
+        warnings.push(warn);
+    }
+    if let Some(warn) = check_test_mock_inflation(&diff_u0) {
+        warnings.push(warn);
+    }
 
     let branch = git_output(root, &["rev-parse", "--abbrev-ref", "HEAD"], deadline, None)
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())

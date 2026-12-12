@@ -1,6 +1,7 @@
 //! SQL `DEFERRABLE INITIALLY DEFERRED` obligation ledger (`.git/loki-obligations.jsonl`).
 //!
-//! Pre-write denials on mid-refactor findings (`F821`, `F401`, `loki/unwired-function`)
+//! Write-time denials on mid-refactor findings (`F821`, `F401`, `RUF100`, `TS2304`, `TS6133`,
+//! `unused_imports`, `dead_code`, `unused_variables`, `loki/unwired-function`)
 //! discard ~27% of written characters verbatim even though 15 of 16 `F821` symbols are
 //! defined within the next few writes. This ledger admits deferrable findings during active
 //! edits, ages any unresolved obligation back to immediate denial after [`MAX_DEFER_EDITS`]
@@ -18,7 +19,17 @@ use crate::settle::parse_site;
 pub const MAX_DEFER_EDITS: u32 = 3;
 
 const LEDGER_FILENAME: &str = "loki-obligations.jsonl";
-const DEFERRABLE_RULES: [&str; 4] = ["F821", "F401", "RUF100", "loki/unwired-function"];
+const DEFERRABLE_RULES: [&str; 9] = [
+    "F821",
+    "F401",
+    "RUF100",
+    "loki/unwired-function",
+    "TS2304",
+    "TS6133",
+    "unused_imports",
+    "dead_code",
+    "unused_variables",
+];
 
 /// One open obligation recorded against a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,5 +214,35 @@ mod tests {
         let loaded = ObligationLedger::load(dir.path());
         assert_eq!(loaded.open.len(), 1);
         assert_eq!(loaded.file_edits.get("a.py"), Some(&1));
+    }
+
+    #[test]
+    fn defers_ts_and_rust_unused_rules() {
+        let mut ledger = ObligationLedger::default();
+        let ts_findings = vec![
+            "app.ts:4: TS2304: Cannot find name 'helper'.".to_string(),
+            "app.ts:8: TS6133: 'tmp' is declared but its value is never read.".to_string(),
+        ];
+        let ts_verdict = ledger.admit("app.ts", &ts_findings);
+        assert_eq!(
+            ts_verdict.deferred.len(),
+            2,
+            "TS2304 and TS6133 should defer"
+        );
+        assert!(ts_verdict.deny.is_empty());
+
+        let rs_findings = vec![
+            "src/a.rs:1: unused_imports: unused import: `std::fmt`".to_string(),
+            "src/a.rs:3: dead_code: function `helper` is never used".to_string(),
+            "src/a.rs:5: unused_variables: unused variable: `x`".to_string(),
+        ];
+        let rs_verdict = ledger.admit("src/a.rs", &rs_findings);
+        assert_eq!(
+            rs_verdict.deferred.len(),
+            3,
+            "Rust unused_imports/dead_code/unused_variables should defer"
+        );
+        assert!(rs_verdict.deny.is_empty());
+        assert_eq!(ledger.commit_blockers().len(), 5);
     }
 }

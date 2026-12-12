@@ -979,18 +979,14 @@ fn parse_oxlint_report(
     Ok(diagnostics)
 }
 
-/// Hygiene and nits notes on the lines a write adds: the first time a note is seen it blocks, after that it is
-/// advisory, since the model's kinds also fire on code that is fine.
-fn preview_hygiene(
+/// Tier-0 security, architecture, schema, infra, and lease checks that always run before write,
+/// including under `pre_write: "security"`.
+fn preview_tier0_security(
     root: &Path,
     config: &config::Config,
     changes: &[rules::Change],
-    deadline: proc::Deadline,
     violations: &mut Vec<String>,
-    warnings: &mut Vec<String>,
 ) {
-    let mut symbol_notes = Vec::new();
-    let git_dir = run::git_dir_for(root);
     let schema_graph = schema_guard::SchemaGraph::load_from_repo(root);
     for (name, before, after) in changes {
         violations.extend(trojan::check_invisible_unicode(name, after));
@@ -998,11 +994,6 @@ fn preview_hygiene(
         violations.extend(trojan::check_slopsquatting(root, name, before, after));
         violations.extend(reward_hack::check_reward_hacking(
             root,
-            name,
-            (!before.is_empty()).then_some(before.as_str()),
-            after,
-        ));
-        violations.extend(pr_rules::check_pr_rules(
             name,
             (!before.is_empty()).then_some(before.as_str()),
             after,
@@ -1023,21 +1014,41 @@ fn preview_hygiene(
             (!before.is_empty()).then_some(before.as_str()),
             after,
         ));
-        let active_session = std::env::var("LOKI_SESSION_ID").unwrap_or_else(|_| "default".into());
-        if let Some(conflict) = leases::check_lease_conflict(root, name, &active_session) {
+        let session = std::env::var("LOKI_SESSION_ID").unwrap_or_else(|_| "default".into());
+        if let Some(conflict) = leases::check_lease_conflict(root, name, &session) {
             violations.push(conflict);
         }
+        violations.extend(
+            arch::check_architecture(config, name, before, after)
+                .into_iter()
+                .map(|f| format!("{name}:{}: {}: {}", f.line, f.rule, f.message)),
+        );
+    }
+}
+
+/// Hygiene and nits notes on the lines a write adds: the first time a note is seen it blocks, after that it is
+/// advisory, since the model's kinds also fire on code that is fine.
+fn preview_hygiene(
+    root: &Path,
+    config: &config::Config,
+    changes: &[rules::Change],
+    deadline: proc::Deadline,
+    violations: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let mut symbol_notes = Vec::new();
+    let git_dir = run::git_dir_for(root);
+    for (name, before, after) in changes {
+        violations.extend(pr_rules::check_pr_rules(
+            name,
+            (!before.is_empty()).then_some(before.as_str()),
+            after,
+        ));
         if let Some(ref gd) = git_dir {
             let flagged = monotone::load_flagged_lines(gd, name);
             if !flagged.is_empty() {
                 warnings.extend(monotone::check_edit_fidelity(name, before, after, &flagged));
             }
-        }
-        for finding in arch::check_architecture(config, name, before, after) {
-            violations.push(format!(
-                "{name}:{}: {}: {}",
-                finding.line, finding.rule, finding.message
-            ));
         }
         for finding in symbols::check_duplicate_symbols(root, name, before, after) {
             symbol_notes.push(format!(
@@ -1252,6 +1263,7 @@ pub fn preview_violations(
         };
         previewed = true;
         violations.extend(rules::content_rule_violations(&changes, false)?);
+        preview_tier0_security(root, config, &changes, &mut violations);
         if !config::pre_write_security_only(config) {
             violations.extend(hook::preview_ruff(root, &changes, deadline)?);
             preview_hygiene(root, config, &changes, deadline, &mut violations, warnings);

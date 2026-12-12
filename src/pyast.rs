@@ -1879,47 +1879,192 @@ impl FunctionMetric {
     }
 }
 
+fn dispatch_subject_key(tree: &Tree, id: usize) -> Option<String> {
+    match tree.kind(id) {
+        "Name" => tree.str(id, "id").map(str::to_string),
+        "Attribute" => {
+            let base = dispatch_subject_key(tree, tree.node(id, "value")?)?;
+            let attr = tree.str(id, "attr")?;
+            Some(format!("{base}.{attr}"))
+        }
+        _ => None,
+    }
+}
+
+fn flat_dispatch_subject(tree: &Tree, test: usize) -> Option<String> {
+    if tree.kind(test) == "Compare" {
+        let ops = tree.list(test, "ops");
+        if ops.len() == 1 && tree.is(ops[0], &["Eq", "In", "Is"]) {
+            return tree
+                .node(test, "left")
+                .and_then(|left| dispatch_subject_key(tree, left));
+        }
+        return None;
+    }
+    if tree.kind(test) == "Call" && tree.func_text(test) == "isinstance" {
+        return tree
+            .list(test, "args")
+            .first()
+            .copied()
+            .and_then(|arg| dispatch_subject_key(tree, arg));
+    }
+    None
+}
+
+fn is_wildcard_case(tree: &Tree, case_node: usize) -> bool {
+    tree.node(case_node, "pattern")
+        .is_some_and(|p| tree.kind(p) == "MatchAs" && tree.node(p, "pattern").is_none())
+}
+
+fn next_elif(tree: &Tree, if_node: usize) -> Option<usize> {
+    let orelse = tree.list(if_node, "orelse");
+    if orelse.len() == 1 && tree.kind(orelse[0]) == "If" && tree.col(orelse[0]) == tree.col(if_node)
+    {
+        Some(orelse[0])
+    } else {
+        None
+    }
+}
+
+fn own_decision_cost(tree: &Tree, node: usize) -> i64 {
+    match tree.kind(node) {
+        "For" | "AsyncFor" | "While" | "IfExp" | "ExceptHandler" => 1,
+        "match_case" => i64::from(!is_wildcard_case(tree, node)),
+        "BoolOp" => tree.list(node, "values").len() as i64 - 1,
+        "comprehension" => 1 + tree.list(node, "ifs").len() as i64,
+        _ => 0,
+    }
+}
+
+fn eval_flat_match(tree: &Tree, node: usize, depth: i64) -> Option<(i64, i64)> {
+    if depth > 1 {
+        return None;
+    }
+    let cases = tree.list(node, "cases");
+    let non_wildcard = cases
+        .iter()
+        .filter(|&&c| !is_wildcard_case(tree, c))
+        .count();
+    if non_wildcard < 4 {
+        return None;
+    }
+    let mut total = 1i64;
+    let mut deepest = depth + 1;
+    if let Some(subject) = tree.node(node, "subject") {
+        let mut scratch = HashMap::new();
+        let (cc, reached) = eval_decision_node(tree, subject, depth, &mut scratch);
+        total += cc;
+        deepest = deepest.max(reached);
+    }
+    for case_node in cases {
+        let (cc, reached) = decisions_in_nodes(tree, &tree.children(case_node), depth + 1);
+        total += cc;
+        deepest = deepest.max(reached);
+    }
+    Some((total, deepest))
+}
+
+fn eval_if_chain(
+    tree: &Tree,
+    root: usize,
+    depth: i64,
+    subject_counts: &mut HashMap<String, i64>,
+) -> (i64, i64) {
+    let (mut total, mut deepest) = (0i64, depth + 1);
+    let mut cur = root;
+    loop {
+        total += 1;
+        if let Some(test) = tree.node(cur, "test") {
+            if depth <= 1
+                && let Some(subject) = flat_dispatch_subject(tree, test)
+            {
+                *subject_counts.entry(subject).or_insert(0) += 1;
+            }
+            let mut scratch = HashMap::new();
+            let (cc, reached) = eval_decision_node(tree, test, depth, &mut scratch);
+            total += cc;
+            deepest = deepest.max(reached);
+        }
+        let (body_cc, body_depth) = decisions_in_nodes(tree, &tree.list(cur, "body"), depth + 1);
+        total += body_cc;
+        deepest = deepest.max(body_depth);
+        if let Some(elif_node) = next_elif(tree, cur) {
+            cur = elif_node;
+            continue;
+        }
+        let orelse = tree.list(cur, "orelse");
+        if !orelse.is_empty() {
+            let (else_cc, else_depth) = decisions_in_nodes(tree, &orelse, depth + 1);
+            total += else_cc;
+            deepest = deepest.max(else_depth);
+        }
+        break;
+    }
+    (total, deepest)
+}
+
+fn eval_decision_node(
+    tree: &Tree,
+    child: usize,
+    depth: i64,
+    subject_counts: &mut HashMap<String, i64>,
+) -> (i64, i64) {
+    if tree.is(child, &["FunctionDef", "AsyncFunctionDef", "Lambda"]) {
+        return (0, depth);
+    }
+    if tree.kind(child) == "If" {
+        return eval_if_chain(tree, child, depth, subject_counts);
+    }
+    if tree.kind(child) == "Match"
+        && let Some(discounted) = eval_flat_match(tree, child, depth)
+    {
+        return discounted;
+    }
+    let next_depth = if tree.is(child, &["For", "AsyncFor", "While", "Try", "With", "Match"]) {
+        depth + 1
+    } else {
+        depth
+    };
+    let (inner_cc, reached) = decisions_in_nodes(tree, &tree.children(child), next_depth);
+    (own_decision_cost(tree, child) + inner_cc, reached)
+}
+
+fn decisions_in_nodes(tree: &Tree, nodes: &[usize], depth: i64) -> (i64, i64) {
+    let (mut total, mut deepest) = (0i64, depth);
+    let mut subject_counts: HashMap<String, i64> = HashMap::new();
+    for &child in nodes {
+        let (count, reached) = eval_decision_node(tree, child, depth, &mut subject_counts);
+        total += count;
+        deepest = deepest.max(reached);
+    }
+    if depth <= 1 {
+        for &arms in subject_counts.values() {
+            if arms >= 4 {
+                total -= arms - 1;
+            }
+        }
+    }
+    (total, deepest)
+}
+
+fn count_non_comment_lines(lines: &[&str], start: i64, end: i64) -> i64 {
+    lines
+        .iter()
+        .skip((start - 1).max(0) as usize)
+        .take((end - start + 1).max(0) as usize)
+        .filter(|line| {
+            let stripped = py::strip(line);
+            !stripped.is_empty() && !stripped.starts_with('#')
+        })
+        .count() as i64
+}
+
 /// Exact McCabe-style complexity; nested functions count for themselves.
 pub fn python_functions(path: &str, text: &str) -> Result<Vec<FunctionMetric>, CheckError> {
     let Some(tree) = parse_memo("python-functions", path, text)? else {
         return Ok(vec![]);
     };
-    let tree = tree.as_ref();
     let lines = py::splitlines(text, false);
-    fn decisions(tree: &Tree, node: usize, depth: i64) -> (i64, i64) {
-        let (mut total, mut deepest) = (0i64, depth);
-        for child in tree.children(node) {
-            if tree.is(child, &["FunctionDef", "AsyncFunctionDef", "Lambda"]) {
-                continue;
-            }
-            let nested = tree.is(
-                child,
-                &["If", "For", "AsyncFor", "While", "Try", "With", "Match"],
-            );
-            if tree.is(
-                child,
-                &["If", "For", "AsyncFor", "While", "IfExp", "ExceptHandler"],
-            ) {
-                total += 1;
-            } else if tree.kind(child) == "match_case" {
-                let pattern = tree.node(child, "pattern");
-                let wildcard = pattern.is_some_and(|p| {
-                    tree.kind(p) == "MatchAs" && tree.node(p, "pattern").is_none()
-                });
-                if !wildcard {
-                    total += 1;
-                }
-            } else if tree.kind(child) == "BoolOp" {
-                total += tree.list(child, "values").len() as i64 - 1;
-            } else if tree.kind(child) == "comprehension" {
-                total += 1 + tree.list(child, "ifs").len() as i64;
-            }
-            let (count, reached) = decisions(tree, child, if nested { depth + 1 } else { depth });
-            total += count;
-            deepest = deepest.max(reached);
-        }
-        (total, deepest)
-    }
     let mut results = Vec::new();
     for node in tree.walk(0) {
         if !tree.is(node, &["FunctionDef", "AsyncFunctionDef"]) {
@@ -1927,24 +2072,15 @@ pub fn python_functions(path: &str, text: &str) -> Result<Vec<FunctionMetric>, C
         }
         let start = tree.line(node);
         let end = tree.end_line(node).filter(|&e| e != 0).unwrap_or(start);
-        let (count, depth) = decisions(tree, node, 0);
-        let sloc = lines
-            .iter()
-            .skip((start - 1).max(0) as usize)
-            .take((end - start + 1).max(0) as usize)
-            .filter(|line| {
-                let stripped = py::strip(line);
-                !stripped.is_empty() && !stripped.starts_with('#')
-            })
-            .count() as i64;
+        let (count, nesting) = decisions_in_nodes(&tree, &tree.children(node), 0);
         results.push(FunctionMetric {
             path: path.to_string(),
             name: tree.str(node, "name").unwrap_or("").to_string(),
             start,
             end,
             complexity: 1 + count,
-            sloc,
-            nesting: depth,
+            sloc: count_non_comment_lines(&lines, start, end),
+            nesting,
         });
     }
     Ok(results)

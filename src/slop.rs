@@ -209,13 +209,10 @@ fn brace_spans(masked: &Text, language: &str) -> Vec<(String, usize, usize)> {
 }
 
 re!(GO_DECISION, r"\bif\b|\bfor\b|\bcase\b|&&|\|\|");
-re!(
-    RUST_DECISION,
-    r"\bif\b|\bwhile\b|\bfor\b|=>|&&|\|\||\?(?![\w?])"
-);
+re!(RUST_DECISION, r"\bif\b|\bwhile\b|\bfor\b|=>|&&|\|\|");
 re!(
     TS_DECISION,
-    r"\bif\b|\bfor\b|\bwhile\b|\bcase\b|\bcatch\b|&&|\|\||\?\?|\?\.|\?(?![.?])"
+    r"\bif\b|\bfor\b|\bwhile\b|\bcase\b|\bcatch\b|&&|\|\||\?\?|\?(?![.?])"
 );
 re!(
     ELIXIR_DECISION,
@@ -256,6 +253,146 @@ fn max_brace_depth(body: &str) -> i64 {
 
 re!(MATCH_WORD, r"\bmatch\b");
 re!(FN_WORD, r"\bfn\b");
+re!(
+    FLAT_BRACE_IF,
+    r"^\s*(?:\}\s*else\s+|else\s+)?if\s+\(?([A-Za-z_][A-Za-z0-9_.]*)\s*===?"
+);
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn word_at(bytes: &[u8], idx: usize, kw: &[u8]) -> bool {
+    let end = idx + kw.len();
+    if end > bytes.len() || &bytes[idx..end] != kw {
+        return false;
+    }
+    let before_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
+    let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+    before_ok && after_ok
+}
+
+fn find_block_open_brace(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut paren = 0i32;
+    for (offset, &byte) in bytes[start..].iter().enumerate() {
+        match byte {
+            b'(' | b'[' => paren += 1,
+            b')' | b']' => paren = (paren - 1).max(0),
+            b'{' if paren == 0 => return Some(start + offset),
+            b';' | b'}' if paren == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn count_arms_in_block(bytes: &[u8], open_brace: usize, is_rust: bool) -> i64 {
+    let mut depth = 1i32;
+    let mut arms = 0i64;
+    let mut idx = open_brace + 1;
+    while idx < bytes.len() && depth > 0 {
+        let byte = bytes[idx];
+        if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth -= 1;
+        } else if depth == 1 && is_rust && byte == b'=' && bytes.get(idx + 1) == Some(&b'>') {
+            arms += 1;
+            idx += 2;
+            continue;
+        } else if depth == 1 && !is_rust && byte == b'c' && word_at(bytes, idx, b"case") {
+            arms += 1;
+        }
+        idx += 1;
+    }
+    arms
+}
+
+fn switch_discount_at(bytes: &[u8], idx: usize, is_rust: bool) -> i64 {
+    let kw: &[u8] = if is_rust { b"match" } else { b"switch" };
+    if !word_at(bytes, idx, kw) {
+        return 0;
+    }
+    let Some(open) = find_block_open_brace(bytes, idx + kw.len()) else {
+        return 0;
+    };
+    let arms = count_arms_in_block(bytes, open, is_rust);
+    if arms < 4 {
+        return 0;
+    }
+    if is_rust { arms - 2 } else { arms - 1 }
+}
+
+fn flat_switch_discount(body: &str, is_rust: bool) -> i64 {
+    let bytes = body.as_bytes();
+    let mut brace_depth = 0usize;
+    let mut discount = 0i64;
+    for idx in 0..bytes.len() {
+        if bytes[idx] == b'{' {
+            brace_depth += 1;
+        } else if bytes[idx] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+        } else if brace_depth <= 2 {
+            discount += switch_discount_at(bytes, idx, is_rust);
+        }
+    }
+    discount
+}
+
+fn line_if_subject(line: &str) -> Option<String> {
+    if line.contains("&&") || line.contains("||") {
+        return None;
+    }
+    let text = Text::new(line);
+    let found = FLAT_BRACE_IF.search(&text, 0)?;
+    found.group(&text, 1).map(str::to_string)
+}
+
+fn advance_brace_stack(stack: &mut Vec<usize>, next_block: &mut usize, text: &str) {
+    for byte in text.bytes() {
+        if byte == b'{' {
+            stack.push(*next_block);
+            *next_block += 1;
+        } else if byte == b'}' {
+            stack.pop();
+        }
+    }
+}
+
+fn flat_if_chain_discount(body: &str) -> i64 {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut next_block = 1usize;
+    let mut counts: HashMap<(usize, String), i64> = HashMap::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        let rest = match trimmed.strip_prefix('}') {
+            Some(tail) => {
+                stack.pop();
+                tail
+            }
+            None => trimmed,
+        };
+        if stack.len() <= 2
+            && let Some(&block_id) = stack.last()
+            && let Some(subject) = line_if_subject(line)
+        {
+            *counts.entry((block_id, subject)).or_insert(0) += 1;
+        }
+        advance_brace_stack(&mut stack, &mut next_block, rest);
+    }
+    counts
+        .into_values()
+        .filter(|&arms| arms >= 4)
+        .map(|arms| arms - 1)
+        .sum()
+}
+
+fn flat_dispatch_discount(language: &str, body: &str) -> i64 {
+    if matches!(language, "elixir" | "ruby") {
+        return 0;
+    }
+    flat_switch_discount(body, language == "rust") + flat_if_chain_discount(body)
+}
 
 fn span_metric(
     path: &str,
@@ -278,6 +415,7 @@ fn span_metric(
     if language == "elixir" {
         count -= FN_WORD.find_strs(&body).len() as i64;
     }
+    count -= flat_dispatch_discount(language, &body);
     let first = masked.newlines_before(*start) as i64 + 1;
     let last = masked.newlines_before((*start).max(end.saturating_sub(1))) as i64 + 1;
     FunctionMetric {
@@ -348,15 +486,38 @@ const out = {};
 for (const [name, text] of Object.entries(files)) {
   const file = ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true);
   const functions = [];
+  const eqSubject = expr => {
+    if (!ts.isBinaryExpression(expr)) return null;
+    const op = expr.operatorToken.kind;
+    if (op !== ts.SyntaxKind.EqualsEqualsEqualsToken && op !== ts.SyntaxKind.EqualsEqualsToken) return null;
+    const left = expr.left;
+    if (ts.isIdentifier(left) || ts.isPropertyAccessExpression(left)) return left.getText(file);
+    return null;
+  };
   const measure = (fn, label) => {
     let complexity = 1, deepest = 0;
     const walk = (node, depth) => {
       if (node !== fn && ts.isFunctionLike(node)) return;
       if (decision.has(node.kind)) complexity++;
       if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) complexity++;
-      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ||
-           ts.isCallExpression(node)) && node.questionDotToken) complexity++;
-      const next = nesting.has(node.kind) ? depth + 1 : depth;
+      if (ts.isSwitchStatement(node) && depth <= 1) {
+        const cases = node.caseBlock.clauses.filter(c => ts.isCaseClause(c)).length;
+        if (cases >= 4) complexity -= cases - 1;
+      }
+      const isElif = ts.isIfStatement(node) && node.parent && ts.isIfStatement(node.parent) && node.parent.elseStatement === node;
+      if (ts.isIfStatement(node) && !isElif && depth <= 1) {
+        const counts = new Map();
+        let cur = node;
+        while (cur && ts.isIfStatement(cur)) {
+          const subj = eqSubject(cur.expression);
+          if (subj) counts.set(subj, (counts.get(subj) || 0) + 1);
+          cur = cur.elseStatement;
+        }
+        for (const arms of counts.values()) {
+          if (arms >= 4) complexity -= arms - 1;
+        }
+      }
+      const next = nesting.has(node.kind) && !isElif ? depth + 1 : depth;
       deepest = Math.max(deepest, next);
       ts.forEachChild(node, child => walk(child, next));
     };
@@ -421,10 +582,40 @@ func measure(fset *token.FileSet, root ast.Node, body *ast.BlockStmt, name strin
 			measure(fset, literal, literal.Body, "<anonymous>", out)
 			return false
 		}
+		outerDepth := 0
+		for _, open := range stack {
+			if nests(open) {
+				outerDepth++
+			}
+		}
 		stack = append(stack, node)
 		switch item := node.(type) {
 		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt:
 			complexity++
+		case *ast.SwitchStmt:
+			if outerDepth <= 1 && item.Body != nil {
+				cases := 0
+				for _, stmt := range item.Body.List {
+					if cc, ok := stmt.(*ast.CaseClause); ok && cc.List != nil {
+						cases++
+					}
+				}
+				if cases >= 4 {
+					complexity -= cases - 1
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			if outerDepth <= 1 && item.Body != nil {
+				cases := 0
+				for _, stmt := range item.Body.List {
+					if cc, ok := stmt.(*ast.CaseClause); ok && cc.List != nil {
+						cases++
+					}
+				}
+				if cases >= 4 {
+					complexity -= cases - 1
+				}
+			}
 		case *ast.CaseClause:
 			if item.List != nil {
 				complexity++
@@ -2236,15 +2427,17 @@ fn written_complexity_notes(
                     .as_ref()
                     .is_none_or(|p| item.complexity > p.complexity)
             {
-                let change = prior
-                    .as_ref()
-                    .map_or(String::new(), |p| format!("{} -> ", p.complexity));
-                let file_lines: Vec<&str> = after[name].lines().collect();
                 let start_usize = usize::try_from(item.start).unwrap_or(1);
                 let end_usize = usize::try_from(item.end).unwrap_or(start_usize);
-                let lo = start_usize.saturating_sub(1).min(file_lines.len());
-                let hi = end_usize.min(file_lines.len()).max(lo);
-                let hint = crate::extract_hint::suggest_extract_method(
+                let observed = match prior.as_ref() {
+                    Some(p) => format!(
+                        "CC={} (was {}) on `{}`",
+                        item.complexity, p.complexity, item.name
+                    ),
+                    None => format!("CC={} on `{}`", item.complexity, item.name),
+                };
+                let expected = format!("CC<={SLOP_COMPLEXITY_GATE}");
+                let fix = crate::extract_hint::suggest_extract_method(
                     slop_language(name).unwrap_or(""),
                     &after[name],
                     start_usize,
@@ -2252,15 +2445,18 @@ fn written_complexity_notes(
                 )
                 .map(|plan| plan.format_hint())
                 .unwrap_or_else(|| {
-                    crate::shape::refactor_hotspot_hint(
-                        &file_lines[lo..hi],
-                        start_usize,
-                        Some("cc"),
-                    )
+                    "flatten nested branches with early returns or a dispatch table; do not extract a wide-cut single-caller helper".to_string()
                 });
-                notes.push(format!(
-                    "{name}:{}: loki/slop-complexity: {} cyclomatic complexity {change}{} (> {SLOP_COMPLEXITY_GATE}); {hint}",
-                    item.start, item.name, item.complexity
+                let diag = crate::diag::ActionableDiag {
+                    path: name,
+                    line: start_usize,
+                    rule: "loki/slop-complexity",
+                    observed: &observed,
+                    expected: &expected,
+                    fix: &fix,
+                };
+                notes.push(diag.format_structural(
+                    "do not extract wide-cut (cut>3) or <=6-line single-caller helpers",
                 ));
             }
         }

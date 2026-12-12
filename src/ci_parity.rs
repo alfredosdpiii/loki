@@ -34,6 +34,16 @@ const REMOTE_ONLY_CI_MARKERS: [&str; 8] = [
 
 const PYTHON_VENV_TOOLS: [&str; 4] = ["pytest", "ruff", "mypy", "pip-audit"];
 
+const PYTHON_DEP_MANIFESTS: [&str; 7] = [
+    "pyproject.toml",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "setup.py",
+    "Pipfile",
+    "uv.lock",
+    "poetry.lock",
+];
+
 /// One extracted CI `run:` step from `.github/workflows/*.yml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowStep {
@@ -253,10 +263,68 @@ fn find_venv_tool(dir: &Path, tool: &str) -> Option<String> {
 
 /// Resolves a CI step's executable to a project-local venv or `node_modules/.bin` binary
 /// when available, so monorepo subdirectories use their pinned toolchain instead of PATH.
+fn main_worktree_root(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let gitdir_path = Path::new(gitdir_raw);
+    let gitdir = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        root.join(gitdir_path)
+    };
+    let common_raw = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common_raw = common_raw.trim();
+    if common_raw.is_empty() {
+        return None;
+    }
+    let common_path = Path::new(common_raw);
+    let common_dir = if common_path.is_absolute() {
+        common_path.to_path_buf()
+    } else {
+        gitdir.join(common_path)
+    };
+    let main_root = common_dir.canonicalize().ok()?.parent()?.to_path_buf();
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    (main_root != real_root).then_some(main_root)
+}
+
+fn npm_script_name(argv: &[String]) -> Option<&str> {
+    if argv.first().map(String::as_str) != Some("npm") {
+        return None;
+    }
+    match argv.get(1).map(String::as_str) {
+        Some("test" | "t") => Some("test"),
+        Some("run") => argv
+            .get(2)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && !s.starts_with('-')),
+        _ => None,
+    }
+}
+
 fn resolve_ci_tool(root: &Path, cwd: &Path, argv: &[String]) -> Option<String> {
     let tool = argv.first()?.as_str();
-    let dirs = tool_search_dirs(root, cwd, &argv[1..]);
+    let mut dirs = tool_search_dirs(root, cwd, &argv[1..]);
     if PYTHON_VENV_TOOLS.contains(&tool) {
+        if let Some(main_root) = main_worktree_root(root) {
+            let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let mirrored: Vec<PathBuf> = dirs
+                .iter()
+                .filter_map(|d| d.strip_prefix(&real_root).ok())
+                .map(|rel| main_root.join(rel))
+                .collect();
+            for d in mirrored {
+                push_unique_dir(&mut dirs, d);
+            }
+            push_unique_dir(&mut dirs, main_root);
+        }
         return dirs.iter().find_map(|dir| find_venv_tool(dir, tool));
     }
     if tool == "oxlint" {
@@ -341,6 +409,17 @@ fn run_single_ci_step(
         not_checked.push(format!(
             "NOT CHECKED CI step ({}) `{}`: {}/node_modules is absent; CI installs \
              dependencies first, run `npm ci` there to check this step",
+            step.workflow,
+            step.command,
+            display_dir(wd)
+        ));
+        return;
+    }
+    if let Some(script) = npm_script_name(&argv)
+        && !testgate::has_real_npm_script(&cwd, script)
+    {
+        not_checked.push(format!(
+            "NOT CHECKED CI step ({}) `{}`: {}/package.json has no `{script}` script",
             step.workflow,
             step.command,
             display_dir(wd)
@@ -435,17 +514,40 @@ fn owner_label(owner: &Path) -> String {
     }
 }
 
-fn pytest_for(root: &Path, dir: &Path) -> Option<Vec<String>> {
-    for base in [dir, root] {
+enum PytestCmd {
+    Project(Vec<String>),
+    System(Vec<String>),
+}
+
+fn has_python_dep_manifest(dir: &Path) -> bool {
+    PYTHON_DEP_MANIFESTS.iter().any(|f| dir.join(f).is_file())
+}
+
+fn pytest_for(root: &Path, dir: &Path) -> Option<PytestCmd> {
+    let mut bases = Vec::new();
+    push_unique_dir(&mut bases, dir.to_path_buf());
+    push_unique_dir(&mut bases, root.to_path_buf());
+    if let Some(main_root) = main_worktree_root(root) {
+        let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if let Ok(rel) = real_dir.strip_prefix(&real_root) {
+            push_unique_dir(&mut bases, main_root.join(rel));
+        }
+        push_unique_dir(&mut bases, main_root);
+    }
+    for base in &bases {
         for venv in [".venv", "venv"] {
-            let exe = base.join(venv).join("bin/pytest");
-            if exe.is_file() {
-                let exe = std::path::absolute(&exe).unwrap_or(exe);
-                return Some(vec![exe.to_string_lossy().into_owned()]);
+            if let Some(cmd) = testgate::venv_pytest_cmd(&base.join(venv)) {
+                return Some(PytestCmd::Project(cmd));
             }
         }
     }
-    testgate::python_pytest_cmd(dir)
+    if let Some(venv) = std::env::var_os("VIRTUAL_ENV")
+        && let Some(cmd) = testgate::venv_pytest_cmd(Path::new(&venv))
+    {
+        return Some(PytestCmd::Project(cmd));
+    }
+    proc::which("pytest").map(|_| PytestCmd::System(vec!["pytest".into()]))
 }
 
 /// pytest-repeat and pytest-randomly plugins `pytest --help` does not advertise.
@@ -492,11 +594,24 @@ fn stress_pytest(
 ) {
     let label = owner_label(owner);
     let cwd = root.join(owner);
-    let Some(pytest) = pytest_for(root, &cwd) else {
-        not_checked.push(format!(
-            "NOT CHECKED flaky-stress ({label}): no pytest found"
-        ));
-        return;
+    let pytest = match pytest_for(root, &cwd) {
+        Some(PytestCmd::Project(cmd)) => cmd,
+        Some(PytestCmd::System(_)) | None
+            if has_python_dep_manifest(&cwd) || has_python_dep_manifest(root) =>
+        {
+            not_checked.push(format!(
+                "NOT CHECKED flaky-stress ({label}): no project virtualenv found \
+                 (skipping system pytest without project dependencies)"
+            ));
+            return;
+        }
+        Some(PytestCmd::System(cmd)) => cmd,
+        None => {
+            not_checked.push(format!(
+                "NOT CHECKED flaky-stress ({label}): no pytest found"
+            ));
+            return;
+        }
     };
     match missing_pytest_plugins(&pytest, &cwd, deadline) {
         Ok(missing) if missing.is_empty() => {}

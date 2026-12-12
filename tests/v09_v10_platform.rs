@@ -76,12 +76,19 @@ def compute(rows, flag, strict):
             total += row
         elif row < 0 and strict:
             total -= row
+        elif row == 0:
+            total += 1
     bonus = 0
     if total > 100:
         bonus = 10
     return total + bonus
 ";
-    let plan = extract_hint::suggest_extract_method("python", src, 1, 11).expect("plan");
+    let Some(plan) = extract_hint::suggest_extract_method("python", src, 1, 13) else {
+        panic!("expected extract plan");
+    };
+    assert!(plan.params.len() <= 3);
+    assert!(plan.returns.len() <= 1);
+    assert!(plan.end_line - plan.start_line + 1 >= 7);
     assert!(plan.cc_delta >= 2);
     let hint = plan.format_hint();
     let diag = ActionableDiag {

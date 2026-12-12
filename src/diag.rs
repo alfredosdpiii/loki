@@ -22,6 +22,10 @@ impl<'a> ActionableDiag<'a> {
             self.path, self.line, self.rule, self.observed, self.expected, self.fix
         )
     }
+
+    pub fn format_structural(&self, avoid: &str) -> String {
+        format!("{} | Avoid: {avoid}", self.format_line())
+    }
 }
 
 fn is_passing_noise(line: &str) -> bool {
@@ -95,6 +99,13 @@ mod tests {
         let rendered = diag.format_line();
         assert!(rendered.starts_with("src/app.py:42: loki/slop-complexity: observed CC=14"));
         assert!(rendered.contains("| Fix: extract lines 48..60"));
+        assert!(!rendered.contains("| Avoid:"));
+
+        let structural = diag.format_structural("do not extract wide-cut (cut>3) helpers");
+        assert_eq!(
+            structural,
+            "src/app.py:42: loki/slop-complexity: observed CC=14 (expected CC<=10) | Fix: extract lines 48..60 -> helper(items) -> (total) [cc_delta=-4] | Avoid: do not extract wide-cut (cut>3) helpers"
+        );
     }
 
     #[test]

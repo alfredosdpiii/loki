@@ -8,10 +8,10 @@ use regex::Regex;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
-const MIN_SLICE_LINES: usize = 4;
+const MIN_SLICE_LINES: usize = 7;
 const MIN_CC_DELTA: usize = 2;
-const MAX_RETURNS: usize = 2;
-const MAX_PARAMS: usize = 6;
+const MAX_RETURNS: usize = 1;
+const MAX_PARAMS: usize = 3;
 
 const KEYWORDS: [&str; 64] = [
     "if",
@@ -87,7 +87,7 @@ static DECISION_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static IDENT_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?:\.)?([A-Za-z_][A-Za-z0-9_]*)").ok());
 static ASSIGN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[;\s])(?:let\s+mut\s+|let\s+|const\s+|var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=[^=]")
+    Regex::new(r"(?:^|[;\s])(?:let\s+mut\s+|let\s+|const\s+|var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?(?:[+\-*/%&|^]|<<|>>)?=[^=]")
         .ok()
 });
 static LOOP_BIND_RE: LazyLock<Option<Regex>> =
@@ -274,6 +274,25 @@ fn is_sese_braced(slice: &[&str]) -> bool {
     balance == 0 && !has_escaping_control_flow(slice)
 }
 
+fn slice_sloc(slice: &[&str], is_python: bool) -> usize {
+    slice
+        .iter()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if is_python {
+                !trimmed.starts_with('#')
+            } else {
+                !trimmed.starts_with("//")
+                    && !trimmed.starts_with("/*")
+                    && !trimmed.starts_with('*')
+            }
+        })
+        .count()
+}
+
 fn evaluate_candidate(
     body: &[&str],
     header_params: &HashSet<String>,
@@ -283,6 +302,9 @@ fn evaluate_candidate(
     is_python: bool,
 ) -> Option<ExtractPlan> {
     let slice = &body[start_idx..=end_idx];
+    if slice.len() < MIN_SLICE_LINES || slice_sloc(slice, is_python) < MIN_SLICE_LINES {
+        return None;
+    }
     let cc_delta = count_decisions(slice);
     if cc_delta < MIN_CC_DELTA {
         return None;
@@ -418,7 +440,9 @@ def score_order(items, vip, discount):
 ";
         let plan = suggest_extract_method("python", src, 1, 15).expect("extract plan");
         assert!(plan.cc_delta >= 2);
-        assert!(plan.returns.len() <= 2);
+        assert!(plan.params.len() <= 3);
+        assert!(plan.returns.len() <= 1);
+        assert!(plan.end_line - plan.start_line + 1 >= 7);
         let hint = plan.format_hint();
         assert!(hint.contains("extract lines "));
         assert!(hint.contains("cc_delta=-"));

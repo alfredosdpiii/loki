@@ -8,6 +8,7 @@ use crate::proc::{self, Deadline};
 use crate::run::Report;
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 const MIN_COVERAGE_PCT: usize = 75;
@@ -90,18 +91,72 @@ fn configured_contract_commands(config: &Config) -> Vec<Vec<String>> {
     cmds.iter().filter_map(parse_command_entry).collect()
 }
 
+fn abs_path_str(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn has_broken_shebang(script: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(script) else {
+        return false;
+    };
+    let mut first_line = Vec::new();
+    if std::io::BufReader::new(file)
+        .read_until(b'\n', &mut first_line)
+        .is_err()
+    {
+        return false;
+    }
+    let line = String::from_utf8_lossy(&first_line);
+    let Some(rest) = line.strip_prefix("#!") else {
+        return false;
+    };
+    let Some(interp) = rest.split_whitespace().next() else {
+        return false;
+    };
+    if interp == "/usr/bin/env" {
+        return false;
+    }
+    let interp_path = Path::new(interp);
+    interp_path.is_absolute() && !interp_path.exists()
+}
+
+pub(crate) fn venv_pytest_cmd(venv_dir: &Path) -> Option<Vec<String>> {
+    let exe = venv_dir.join("bin/pytest");
+    if !exe.is_file() {
+        return None;
+    }
+    if has_broken_shebang(&exe) {
+        for py in ["bin/python", "bin/python3"] {
+            let candidate = venv_dir.join(py);
+            if candidate.is_file() {
+                return Some(vec![abs_path_str(&candidate), "-m".into(), "pytest".into()]);
+            }
+        }
+    }
+    Some(vec![abs_path_str(&exe)])
+}
+
 pub(crate) fn python_pytest_cmd(root: &Path) -> Option<Vec<String>> {
     for prefix in [".venv", "venv"] {
-        let local = root.join(prefix).join("bin/pytest");
-        if local.is_file() {
-            return Some(vec![local.to_string_lossy().into_owned()]);
+        if let Some(cmd) = venv_pytest_cmd(&root.join(prefix)) {
+            return Some(cmd);
         }
+    }
+    if let Some(venv) = std::env::var_os("VIRTUAL_ENV")
+        && let Some(cmd) = venv_pytest_cmd(Path::new(&venv))
+    {
+        return Some(cmd);
+    }
+    if proc::which("uv").is_some()
+        && (root.join("uv.lock").is_file() || root.join("pyproject.toml").is_file())
+    {
+        return Some(vec!["uv".into(), "run".into(), "pytest".into()]);
     }
     if proc::which("pytest").is_some() {
         return Some(vec!["pytest".into()]);
-    }
-    if proc::which("uv").is_some() && root.join("pyproject.toml").is_file() {
-        return Some(vec!["uv".into(), "run".into(), "pytest".into()]);
     }
     None
 }
@@ -116,21 +171,25 @@ fn pytest_supports_cov(root: &Path, cmd: &[String], deadline: Deadline) -> bool 
         .is_ok_and(|out| proc::text(&out.stdout).contains("--cov-branch"))
 }
 
-fn has_real_npm_test_script(root: &Path) -> bool {
+pub(crate) fn has_real_npm_script(root: &Path, script: &str) -> bool {
     let Ok(raw) = std::fs::read_to_string(root.join("package.json")) else {
         return false;
     };
     let Ok(pkg) = serde_json::from_str::<Value>(&raw) else {
         return false;
     };
-    let Some(script) = pkg
+    let Some(cmd) = pkg
         .get("scripts")
-        .and_then(|s| s.get("test"))
+        .and_then(|s| s.get(script))
         .and_then(Value::as_str)
     else {
         return false;
     };
-    !script.trim().is_empty() && !script.contains("no test specified")
+    !cmd.trim().is_empty() && (script != "test" || !cmd.contains("no test specified"))
+}
+
+fn has_real_npm_test_script(root: &Path) -> bool {
+    has_real_npm_script(root, "test")
 }
 
 pub(crate) fn js_test_cmd(root: &Path) -> Option<Vec<String>> {

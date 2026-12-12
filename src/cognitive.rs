@@ -34,6 +34,8 @@ const MAX_CONDUCTANCE_FILES: usize = 32;
 const MAX_CONDUCTANCE_THRESHOLD: f64 = 0.50;
 const MAX_MERGED_SLOC: usize = 600;
 const SHARED_KERNEL_FAN_IN: usize = 4;
+const MAX_DEEP_MODULE_EXPORTS: usize = 4;
+const MIN_DEEP_SLOC_PER_EXPORT: usize = 20;
 const MIN_GRAB_BAG_FILE_SLOC: usize = 250;
 const MIN_SUBSYSTEM_SLOC: usize = 40;
 const MIN_DISCONNECTED_SUBSYSTEMS: usize = 3;
@@ -58,6 +60,9 @@ fn measure_control_flow(events: &[Event], lang: Lang) -> usize {
 
     for event in events {
         match event.ty {
+            ev::IF if prev_ty == ev::ELSE && lang != Lang::Py => {
+                in_logic_run = false;
+            }
             ev::IF | ev::FOR | ev::WHILE | ev::CATCH => {
                 score += 1 + nesting;
                 pending_nest = true;
@@ -99,9 +104,30 @@ fn measure_control_flow(events: &[Event], lang: Lang) -> usize {
             }
             _ => {}
         }
-        prev_ty = event.ty;
+        if event.ty != ev::COMMENT {
+            prev_ty = event.ty;
+        }
     }
     score
+}
+
+fn is_annotated_assign(events: &[Event], idx: usize) -> bool {
+    if events.get(idx + 1).map_or(0, |next| next.ty) != ev::COLON {
+        return false;
+    }
+    let mut nest = 0usize;
+    for event in &events[idx + 2..] {
+        match event.ty {
+            ev::LP | ev::LB => nest += 1,
+            ev::RP | ev::RB if nest > 0 => nest -= 1,
+            ev::ASSIGN if nest == 0 => return true,
+            ev::NAME | ev::SEMI | ev::NL | ev::OPEN | ev::CLOSE | ev::RP if nest == 0 => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn measure_working_memory(events: &[Event]) -> (usize, usize) {
@@ -118,16 +144,23 @@ fn measure_working_memory(events: &[Event]) -> (usize, usize) {
             .or_insert((idx, idx));
 
         let next_ty = events.get(idx + 1).map_or(0, |next| next.ty);
-        if matches!(next_ty, ev::ASSIGN | ev::AUG) {
+        if next_ty == ev::AUG {
+            *writes.entry(event.slot).or_insert(0) += 2;
+        } else if next_ty == ev::ASSIGN || is_annotated_assign(events, idx) {
             *writes.entry(event.slot).or_insert(0) += 1;
         }
     }
 
     let mut deltas: Vec<(usize, i32)> = Vec::with_capacity(spans.len() * 2);
-    for (first, last) in spans.into_values() {
+    for (slot, (first, last)) in spans {
         if last > first {
-            deltas.push((first, 1));
-            deltas.push((last + 1, -1));
+            let weight = if writes.get(&slot).copied().unwrap_or(0) >= 2 {
+                2
+            } else {
+                1
+            };
+            deltas.push((first, weight));
+            deltas.push((last + 1, -weight));
         }
     }
     deltas.sort_unstable_by_key(|&(pos, delta)| (pos, delta));
@@ -505,16 +538,22 @@ pub fn check_package_fragmentation(
 
 struct ModuleNode {
     file_name: String,
+    stem: String,
     sloc: usize,
+    public_exports: usize,
     defs: BTreeSet<String>,
     refs: BTreeSet<String>,
+    imported_stems: BTreeSet<String>,
 }
 
-fn extract_py_def_name(trimmed: &str) -> Option<String> {
-    let rest = trimmed
-        .strip_prefix("def ")
-        .or_else(|| trimmed.strip_prefix("async def "))
-        .or_else(|| trimmed.strip_prefix("class "))?;
+struct CouplingGraph {
+    cross: Vec<Vec<usize>>,
+    internal: Vec<usize>,
+    fan_in: Vec<usize>,
+    out_degree: Vec<usize>,
+}
+
+fn take_ident(rest: &str) -> Option<String> {
     let name: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -522,44 +561,337 @@ fn extract_py_def_name(trimmed: &str) -> Option<String> {
     (name.len() >= 3 && !name.starts_with("__")).then_some(name)
 }
 
-fn extract_py_defs_and_refs(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+fn extract_py_def_name(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("def ")
+        .or_else(|| trimmed.strip_prefix("async def "))
+        .or_else(|| trimmed.strip_prefix("class "))?;
+    take_ident(rest)
+}
+
+fn strip_rs_vis(trimmed: &str) -> (&str, bool) {
+    if let Some(rest) = trimmed.strip_prefix("pub ") {
+        return (rest.trim_start(), true);
+    }
+    if let Some(rest) = trimmed.strip_prefix("pub(")
+        && let Some((_, after)) = rest.split_once(')')
+    {
+        return (after.trim_start(), true);
+    }
+    (trimmed, false)
+}
+
+fn extract_rs_def(trimmed: &str) -> Option<(String, bool)> {
+    let (mut rest, is_pub) = strip_rs_vis(trimmed);
+    for prefix in ["async ", "unsafe "] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            rest = after.trim_start();
+        }
+    }
+    if let Some(after) = rest.strip_prefix("const fn ") {
+        return take_ident(after).map(|name| (name, is_pub));
+    }
+    for kw in [
+        "fn ", "struct ", "enum ", "trait ", "type ", "const ", "static ",
+    ] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            return take_ident(after).map(|name| (name, is_pub));
+        }
+    }
+    None
+}
+
+fn extract_ts_def(trimmed: &str) -> Option<(String, bool)> {
+    let (mut rest, is_pub) = match trimmed.strip_prefix("export ") {
+        Some(after) => (after.trim_start(), true),
+        None => (trimmed, false),
+    };
+    for prefix in ["default ", "declare ", "async ", "abstract "] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            rest = after.trim_start();
+        }
+    }
+    for kw in [
+        "function ",
+        "class ",
+        "interface ",
+        "type ",
+        "enum ",
+        "const ",
+        "let ",
+        "var ",
+    ] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            return take_ident(after).map(|name| (name, is_pub));
+        }
+    }
+    None
+}
+
+fn extract_top_level_def(lang: Lang, trimmed: &str) -> Option<(String, bool)> {
+    match lang {
+        Lang::Py => extract_py_def_name(trimmed).map(|name| {
+            let is_pub = !name.starts_with('_');
+            (name, is_pub)
+        }),
+        Lang::Rs => extract_rs_def(trimmed),
+        Lang::Ts => extract_ts_def(trimmed),
+    }
+}
+
+fn add_line_tokens(line: &str, skip_name: Option<&str>, out: &mut BTreeSet<String>) {
+    let tokens = line
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|tok| tok.len() >= 3 && !tok.starts_with("__"));
+    for tok in tokens {
+        if skip_name != Some(tok) {
+            out.insert(tok.to_string());
+        }
+    }
+}
+
+fn push_py_import_names(chunk: &str, stems: &mut BTreeSet<String>) {
+    for part in chunk.trim_matches(|c| c == '(' || c == ')').split(',') {
+        let name = part
+            .split(" as ")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '(' || c == ')');
+        if !name.is_empty() && name != "*" && !name.starts_with('#') {
+            stems.insert(name.to_string());
+        }
+    }
+}
+
+fn parse_py_from_import(
+    rest: &str,
+    pkg_name: &str,
+    pkg_dot: &str,
+    stems: &mut BTreeSet<String>,
+) -> bool {
+    let Some((mod_part, sym_part)) = rest.split_once(" import ") else {
+        return false;
+    };
+    let target = mod_part.trim();
+    if target == "." || target == pkg_name {
+        push_py_import_names(sym_part, stems);
+        return sym_part.contains('(') && !sym_part.contains(')');
+    }
+    let sub = target
+        .strip_prefix('.')
+        .or_else(|| target.strip_prefix(pkg_dot));
+    if let Some(stem) = sub
+        .and_then(|s| s.split('.').next())
+        .filter(|s| !s.is_empty())
+    {
+        stems.insert(stem.to_string());
+    }
+    false
+}
+
+fn push_py_bare_imports(rest: &str, pkg_dot: &str, stems: &mut BTreeSet<String>) {
+    for item in rest.split(',') {
+        let target = item.split(" as ").next().unwrap_or("").trim();
+        let stem = target
+            .strip_prefix(pkg_dot)
+            .unwrap_or(target)
+            .split('.')
+            .next()
+            .unwrap_or("");
+        if !stem.is_empty() {
+            stems.insert(stem.to_string());
+        }
+    }
+}
+
+fn collect_py_imported_stems(source: &str, pkg_name: &str) -> BTreeSet<String> {
+    let mut stems = BTreeSet::new();
+    let mut in_paren_list = false;
+    let pkg_dot = format!("{pkg_name}.");
+    for line in source.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if in_paren_list {
+            push_py_import_names(trimmed, &mut stems);
+            in_paren_list = !trimmed.contains(')');
+        } else if let Some(rest) = trimmed.strip_prefix("from ") {
+            in_paren_list = parse_py_from_import(rest, pkg_name, &pkg_dot, &mut stems);
+        } else if let Some(rest) = trimmed.strip_prefix("import ") {
+            push_py_bare_imports(rest, &pkg_dot, &mut stems);
+        }
+    }
+    stems
+}
+
+fn push_rs_use_stems(path: &str, stems: &mut BTreeSet<String>) {
+    if let Some(inner) = path.strip_prefix('{') {
+        for item in inner.split('}').next().unwrap_or("").split(',') {
+            let head = item.split(" as ").next().unwrap_or("");
+            let stem = head.split("::").next().unwrap_or("").trim();
+            if !stem.is_empty() {
+                stems.insert(stem.to_string());
+            }
+        }
+        return;
+    }
+    let first = path.split([',', ';', '{', ' ']).next().unwrap_or("");
+    let stem = first.split("::").next().unwrap_or("");
+    if !stem.is_empty() {
+        stems.insert(stem.to_string());
+    }
+}
+
+fn collect_rs_imported_stems(source: &str, pkg_name: &str) -> BTreeSet<String> {
+    let mut stems = BTreeSet::new();
+    let pkg_prefix = format!("{pkg_name}::");
+    for line in source.lines() {
+        let (after_vis, _) = strip_rs_vis(line.trim());
+        let Some(rest) = after_vis.strip_prefix("use ") else {
+            continue;
+        };
+        let body = rest.trim().trim_end_matches(';').trim();
+        let Some(after_root) = body
+            .strip_prefix("super::")
+            .or_else(|| body.strip_prefix("self::"))
+            .or_else(|| body.strip_prefix("crate::"))
+        else {
+            continue;
+        };
+        let path = after_root.strip_prefix(&pkg_prefix).unwrap_or(after_root);
+        push_rs_use_stems(path, &mut stems);
+    }
+    stems
+}
+
+const TS_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
+
+fn extract_ts_rel_stem(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("import ") && !trimmed.starts_with("export ") {
+        return None;
+    }
+    let after_from = trimmed.split(" from ").nth(1)?.trim();
+    let quote = after_from
+        .chars()
+        .next()
+        .filter(|&q| q == '\'' || q == '"')?;
+    let spec = after_from.strip_prefix(quote)?.split(quote).next()?;
+    let rel = spec.strip_prefix("./").filter(|r| !r.contains('/'))?;
+    let stem = TS_EXTENSIONS
+        .iter()
+        .find_map(|ext| rel.strip_suffix(ext))
+        .unwrap_or(rel);
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
+fn collect_ts_imported_stems(source: &str) -> BTreeSet<String> {
+    source.lines().filter_map(extract_ts_rel_stem).collect()
+}
+
+fn collect_imported_stems(lang: Lang, source: &str, pkg_name: &str) -> BTreeSet<String> {
+    match lang {
+        Lang::Py => collect_py_imported_stems(source, pkg_name),
+        Lang::Rs => collect_rs_imported_stems(source, pkg_name),
+        Lang::Ts => collect_ts_imported_stems(source),
+    }
+}
+
+fn is_comment_line(lang: Lang, trimmed: &str) -> bool {
+    match lang {
+        Lang::Py => trimmed.starts_with('#'),
+        Lang::Rs | Lang::Ts => trimmed.starts_with("//") || trimmed.starts_with("/*"),
+    }
+}
+
+fn extract_module_defs_and_refs(
+    lang: Lang,
+    source: &str,
+) -> (usize, BTreeSet<String>, BTreeSet<String>) {
+    let mut public_exports = 0usize;
     let mut defs = BTreeSet::new();
     let mut refs = BTreeSet::new();
     for line in source.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || is_comment_line(lang, trimmed) {
             continue;
         }
-        if let Some(name) = extract_py_def_name(trimmed) {
+        if lang == Lang::Rs && trimmed.starts_with("#[cfg(test)]") {
+            break;
+        }
+        let is_top = !line.starts_with(' ') && !line.starts_with('\t');
+        if is_top && let Some((name, is_pub)) = extract_top_level_def(lang, trimmed) {
+            public_exports += usize::from(is_pub);
+            add_line_tokens(trimmed, Some(&name), &mut refs);
             defs.insert(name);
             continue;
         }
-        let tokens = trimmed
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .filter(|tok| tok.len() >= 3 && !tok.starts_with("__"));
-        refs.extend(tokens.map(str::to_string));
+        add_line_tokens(trimmed, None, &mut refs);
     }
-    (defs, refs)
+    (public_exports, defs, refs)
 }
 
-fn is_package_py_file(path: &Path) -> bool {
+fn is_package_module_file(path: &Path, lang: Lang) -> bool {
     path.is_file()
         && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-            n.ends_with(".py") && !n.starts_with("__") && !crate::testgate::is_test_path(n)
+            Lang::from_path(n) == Some(lang)
+                && !n.starts_with("__")
+                && !matches!(
+                    n,
+                    "mod.rs"
+                        | "lib.rs"
+                        | "main.rs"
+                        | "index.ts"
+                        | "index.tsx"
+                        | "index.js"
+                        | "index.jsx"
+                )
+                && !crate::testgate::is_test_path(n)
         })
+}
+
+fn build_module_node(
+    path: &Path,
+    target: &Path,
+    after: &str,
+    lang: Lang,
+    pkg_name: &str,
+) -> Option<ModuleNode> {
+    let file_name = path.file_name()?.to_str()?.to_string();
+    let stem = path.file_stem()?.to_str()?.to_string();
+    let src = if path == target {
+        after.to_string()
+    } else {
+        std::fs::read_to_string(path).unwrap_or_default()
+    };
+    let (public_exports, defs, refs) = extract_module_defs_and_refs(lang, &src);
+    Some(ModuleNode {
+        file_name,
+        stem,
+        sloc: count_source_sloc(&src),
+        public_exports,
+        defs,
+        refs,
+        imported_stems: collect_imported_stems(lang, &src, pkg_name),
+    })
 }
 
 fn collect_package_modules(
     root: &Path,
     rel: &str,
     after: &str,
+    lang: Lang,
 ) -> Option<(usize, Vec<ModuleNode>)> {
     let target = root.join(rel);
-    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(target.parent()?)
+    let parent = target.parent()?;
+    let pkg_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(parent)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| is_package_py_file(path))
+        .filter(|path| is_package_module_file(path, lang))
         .collect();
     if !paths.contains(&target) {
         paths.push(target.clone());
@@ -569,54 +901,42 @@ fn collect_package_modules(
 
     let target_idx = paths.iter().position(|path| path == &target)?;
     let nodes = paths
-        .into_iter()
-        .filter_map(|path| {
-            let file_name = path.file_name()?.to_str()?.to_string();
-            let src = if path == target {
-                after.to_string()
-            } else {
-                std::fs::read_to_string(&path).unwrap_or_default()
-            };
-            let (defs, refs) = extract_py_defs_and_refs(&src);
-            Some(ModuleNode {
-                file_name,
-                sloc: count_source_sloc(&src),
-                defs,
-                refs,
-            })
-        })
+        .iter()
+        .filter_map(|path| build_module_node(path, &target, after, lang, pkg_name))
         .collect();
     Some((target_idx, nodes))
 }
 
-fn build_coupling_matrix(nodes: &[ModuleNode]) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
+fn count_shared_defs(refs: &BTreeSet<String>, defs: &BTreeSet<String>) -> usize {
+    defs.iter().filter(|d| refs.contains(*d)).count()
+}
+
+fn build_coupling_matrix(nodes: &[ModuleNode]) -> CouplingGraph {
     let count = nodes.len();
-    let mut cross = vec![vec![0usize; count]; count];
-    let mut internal = vec![0usize; count];
-    let mut fan_in = vec![0usize; count];
-    for i in 0..count {
-        internal[i] = nodes[i]
-            .defs
+    let mut graph = CouplingGraph {
+        cross: vec![vec![0usize; count]; count],
+        internal: nodes
             .iter()
-            .filter(|d| nodes[i].refs.contains(*d))
-            .count();
-        for j in 0..count {
-            if i == j {
+            .map(|node| count_shared_defs(&node.refs, &node.defs))
+            .collect(),
+        fan_in: vec![0usize; count],
+        out_degree: vec![0usize; count],
+    };
+    for (i, src) in nodes.iter().enumerate() {
+        for (j, dst) in nodes.iter().enumerate() {
+            if i == j || !src.imported_stems.contains(&dst.stem) {
                 continue;
             }
-            let hits = nodes[j]
-                .defs
-                .iter()
-                .filter(|d| nodes[i].refs.contains(*d))
-                .count();
+            graph.out_degree[i] += 1;
+            let hits = count_shared_defs(&src.refs, &dst.defs);
             if hits > 0 {
-                cross[i][j] += hits;
-                cross[j][i] += hits;
-                fan_in[j] += 1;
+                graph.cross[i][j] += hits;
+                graph.cross[j][i] += hits;
+                graph.fan_in[j] += 1;
             }
         }
     }
-    (cross, internal, fan_in)
+    graph
 }
 
 fn best_merge_neighbor<'a>(
@@ -646,29 +966,35 @@ fn is_python_entrypoint(source: &str) -> bool {
     })
 }
 
+fn is_deep_module(node: &ModuleNode) -> bool {
+    (1..=MAX_DEEP_MODULE_EXPORTS).contains(&node.public_exports)
+        && node.sloc >= node.public_exports * MIN_DEEP_SLOC_PER_EXPORT
+}
+
 /// Graph conductance `phi(M)` + local Newman modularity `delta-Q(A, B)` check.
-/// Flags over-split Python modules (`phi > 0.50`, not a shared kernel with `fan_in >= 4`)
-/// and names the strongest cohesive sibling merge target.
+/// Flags over-split modules (`phi > 0.50`) coupled via real imports, exempting pure leaf modules
+/// (`out_degree == 0`), deep modules (`<= 4` exports, `>= 20` SLOC/export), and shared kernels.
 pub fn check_module_conductance(root: &Path, rel: &str, after: &str) -> Option<String> {
-    if !rel.ends_with(".py") || crate::testgate::is_test_path(rel) {
+    let lang = Lang::from_path(rel)?;
+    if crate::testgate::is_test_path(rel) {
         return None;
     }
     let file_name = Path::new(rel).file_name()?.to_str()?;
-    if is_exempt_small_module(file_name) || is_python_entrypoint(after) {
+    if is_exempt_small_module(file_name) || (lang == Lang::Py && is_python_entrypoint(after)) {
         return None;
     }
-    let (idx, nodes) = collect_package_modules(root, rel, after)?;
-    if nodes.len() < 3 {
+    let (idx, nodes) = collect_package_modules(root, rel, after, lang)?;
+    if nodes.len() < 3 || is_deep_module(&nodes[idx]) {
         return None;
     }
-    let (cross, internal, fan_in) = build_coupling_matrix(&nodes);
-    if fan_in[idx] >= SHARED_KERNEL_FAN_IN {
+    let graph = build_coupling_matrix(&nodes);
+    if graph.out_degree[idx] == 0 || graph.fan_in[idx] >= SHARED_KERNEL_FAN_IN {
         return None;
     }
     let vols: Vec<usize> = (0..nodes.len())
-        .map(|i| 2 * internal[i] + cross[i].iter().sum::<usize>())
+        .map(|i| 2 * graph.internal[i] + graph.cross[i].iter().sum::<usize>())
         .collect();
-    let cut: usize = cross[idx].iter().sum();
+    let cut: usize = graph.cross[idx].iter().sum();
     let denom = vols[idx].min(vols.iter().sum::<usize>().saturating_sub(vols[idx]));
     if cut == 0 || denom == 0 {
         return None;
@@ -677,7 +1003,7 @@ pub fn check_module_conductance(root: &Path, rel: &str, after: &str) -> Option<S
     if phi <= MAX_CONDUCTANCE_THRESHOLD {
         return None;
     }
-    let neighbor = best_merge_neighbor(idx, &nodes, &cross, &vols)?;
+    let neighbor = best_merge_neighbor(idx, &nodes, &graph.cross, &vols)?;
     Some(format!(
         concat!(
             "{}:1: loki/module-conductance: module boundary conductance is {:.2} (>0.50) ",
@@ -694,7 +1020,123 @@ struct TopUnit {
     refs: BTreeSet<String>,
 }
 
-fn extract_top_level_units(source: &str) -> Vec<TopUnit> {
+const STDLIB_TYPE_NAMES: &[&str] = &[
+    "Optional",
+    "Any",
+    "List",
+    "Dict",
+    "Set",
+    "Tuple",
+    "Union",
+    "Callable",
+    "Sequence",
+    "Mapping",
+    "MutableMapping",
+    "Iterable",
+    "Iterator",
+    "Generator",
+    "AsyncIterator",
+    "Awaitable",
+    "Coroutine",
+    "Type",
+    "TypeVar",
+    "Generic",
+    "Protocol",
+    "TypedDict",
+    "NamedTuple",
+    "Literal",
+    "Final",
+    "ClassVar",
+    "Annotated",
+    "Path",
+    "PurePath",
+    "Enum",
+    "IntEnum",
+    "StrEnum",
+    "Flag",
+    "ABC",
+    "Decimal",
+    "UUID",
+    "Date",
+    "DateTime",
+    "TimeDelta",
+    "Pattern",
+    "Match",
+    "TextIO",
+    "BinaryIO",
+    "Option",
+    "Result",
+    "Vec",
+    "String",
+    "Box",
+    "Arc",
+    "Cell",
+    "RefCell",
+    "Mutex",
+    "RwLock",
+    "HashMap",
+    "HashSet",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "Cow",
+    "Pin",
+    "PhantomData",
+    "PathBuf",
+    "OsString",
+    "OsStr",
+    "Duration",
+    "Instant",
+    "Promise",
+    "Record",
+    "Array",
+    "Map",
+    "WeakMap",
+    "WeakSet",
+    "Partial",
+    "Required",
+    "Readonly",
+    "Pick",
+    "Omit",
+    "Exclude",
+    "Extract",
+    "ReturnType",
+    "Parameters",
+    "Awaited",
+    "RegExp",
+    "Buffer",
+    "Uint8Array",
+    "URL",
+    "Headers",
+    "Response",
+    "Request",
+    "True",
+    "False",
+    "None",
+    "Self",
+];
+
+fn is_domain_type_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_uppercase()
+        && bytes.iter().any(u8::is_ascii_lowercase)
+        && !is_exception_symbol(name)
+        && !STDLIB_TYPE_NAMES.contains(&name)
+}
+
+fn extract_py_type_alias(trimmed: &str) -> Option<String> {
+    if let Some(rest) = trimmed.strip_prefix("type ") {
+        return take_ident(rest);
+    }
+    let lhs = trimmed.split_once('=')?.0.trim();
+    if lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && is_domain_type_name(lhs) {
+        return Some(lhs.to_string());
+    }
+    None
+}
+
+fn extract_top_level_units_py(source: &str) -> Vec<TopUnit> {
     let mut units: Vec<TopUnit> = Vec::new();
     for line in source.lines() {
         let trimmed = line.trim();
@@ -702,35 +1144,120 @@ fn extract_top_level_units(source: &str) -> Vec<TopUnit> {
             continue;
         }
         let is_top = !line.starts_with(' ') && !line.starts_with('\t');
-        if is_top && let Some(name) = extract_py_def_name(trimmed) {
+        if is_top
+            && let Some(name) =
+                extract_py_def_name(trimmed).or_else(|| extract_py_type_alias(trimmed))
+        {
+            let mut refs = BTreeSet::new();
+            add_line_tokens(trimmed, Some(&name), &mut refs);
             units.push(TopUnit {
                 name,
                 sloc: 1,
-                refs: BTreeSet::new(),
+                refs,
             });
             continue;
         }
-        if is_top {
-            continue;
-        }
-        if let Some(cur) = units.last_mut() {
+        if !is_top && let Some(cur) = units.last_mut() {
             cur.sloc += 1;
-            let tokens = trimmed
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .filter(|tok| tok.len() >= 3 && !tok.starts_with("__"));
-            cur.refs.extend(tokens.map(str::to_string));
+            add_line_tokens(trimmed, None, &mut cur.refs);
         }
     }
     units
 }
 
-fn unit_adjacency(units: &[TopUnit]) -> Vec<Vec<usize>> {
+fn extract_brace_unit_header(lang: Lang, trimmed: &str, idx: usize) -> Option<(String, bool)> {
+    if let Some((name, _)) = extract_top_level_def(lang, trimmed) {
+        return Some((name, false));
+    }
+    if lang == Lang::Rs && (trimmed.starts_with("impl ") || trimmed.starts_with("impl<")) {
+        return Some((format!("impl#{idx}"), true));
+    }
+    None
+}
+
+fn append_brace_unit_line(
+    lang: Lang,
+    line: &str,
+    trimmed: &str,
+    brace_depth: usize,
+    units: &mut Vec<TopUnit>,
+) {
+    let is_top = brace_depth == 0 && !line.starts_with(' ') && !line.starts_with('\t');
+    if is_top
+        && let Some((name, keep_all_tokens)) = extract_brace_unit_header(lang, trimmed, units.len())
+    {
+        let mut refs = BTreeSet::new();
+        let skip = (!keep_all_tokens).then_some(name.as_str());
+        add_line_tokens(trimmed, skip, &mut refs);
+        units.push(TopUnit {
+            name,
+            sloc: 1,
+            refs,
+        });
+        return;
+    }
+    if !is_top && let Some(cur) = units.last_mut() {
+        cur.sloc += 1;
+        add_line_tokens(trimmed, None, &mut cur.refs);
+    }
+}
+
+fn extract_top_level_units_brace(lang: Lang, source: &str) -> Vec<TopUnit> {
+    let mut units: Vec<TopUnit> = Vec::new();
+    let mut brace_depth = 0usize;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_comment_line(lang, trimmed) {
+            continue;
+        }
+        if lang == Lang::Rs && trimmed.starts_with("#[cfg(test)]") {
+            break;
+        }
+        append_brace_unit_line(lang, line, trimmed, brace_depth, &mut units);
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+        brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+    }
+    units
+}
+
+fn extract_top_level_units(lang: Lang, source: &str) -> Vec<TopUnit> {
+    match lang {
+        Lang::Py => extract_top_level_units_py(source),
+        Lang::Rs | Lang::Ts => extract_top_level_units_brace(lang, source),
+    }
+}
+
+fn extract_imported_domain_types(lang: Lang, source: &str) -> BTreeSet<String> {
+    let mut types = BTreeSet::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let is_import = match lang {
+            Lang::Py => trimmed.starts_with("from "),
+            Lang::Rs => trimmed.starts_with("use ") || trimmed.starts_with("pub use "),
+            Lang::Ts => trimmed.starts_with("import "),
+        };
+        if !is_import {
+            continue;
+        }
+        for tok in trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if is_domain_type_name(tok) {
+                types.insert(tok.to_string());
+            }
+        }
+    }
+    types
+}
+
+fn unit_adjacency(units: &[TopUnit], imported_types: &BTreeSet<String>) -> Vec<Vec<usize>> {
     let name_to_idx: HashMap<&str, usize> = units
         .iter()
         .enumerate()
         .map(|(idx, u)| (u.name.as_str(), idx))
         .collect();
     let mut adj = vec![Vec::new(); units.len()];
+    let mut type_holders: HashMap<&str, Vec<usize>> = HashMap::new();
+
     for (i, unit) in units.iter().enumerate() {
         for tok in &unit.refs {
             if let Some(&j) = name_to_idx.get(tok.as_str())
@@ -739,6 +1266,16 @@ fn unit_adjacency(units: &[TopUnit]) -> Vec<Vec<usize>> {
                 adj[i].push(j);
                 adj[j].push(i);
             }
+            if imported_types.contains(tok.as_str()) {
+                type_holders.entry(tok.as_str()).or_default().push(i);
+            }
+        }
+    }
+
+    for holders in type_holders.into_values() {
+        for pair in holders.windows(2) {
+            adj[pair[0]].push(pair[1]);
+            adj[pair[1]].push(pair[0]);
         }
     }
     adj
@@ -769,8 +1306,8 @@ fn component_summary(
     (total_sloc, lead.0.clone())
 }
 
-fn substantial_islands(units: &[TopUnit]) -> Vec<String> {
-    let adj = unit_adjacency(units);
+fn substantial_islands(units: &[TopUnit], imported_types: &BTreeSet<String>) -> Vec<String> {
+    let adj = unit_adjacency(units, imported_types);
     let mut seen = vec![false; units.len()];
     let mut islands = Vec::new();
     for idx in 0..units.len() {
@@ -784,21 +1321,23 @@ fn substantial_islands(units: &[TopUnit]) -> Vec<String> {
     islands
 }
 
-/// LCOM4 intra-file grab-bag detector: flags large (`>= 250` SLOC) Python files that mix
+/// LCOM4 intra-file grab-bag detector: flags large (`>= 250` SLOC) files that mix
 /// `>= 3` substantial (`>= 40` SLOC) disconnected subsystems (the dual of `module-conductance`).
 pub fn check_file_grab_bag(rel: &str, source: &str) -> Option<String> {
-    if !rel.ends_with(".py") || crate::testgate::is_test_path(rel) {
+    let lang = Lang::from_path(rel)?;
+    if crate::testgate::is_test_path(rel) {
         return None;
     }
     let sloc = count_source_sloc(source);
     if sloc < MIN_GRAB_BAG_FILE_SLOC {
         return None;
     }
-    let units = extract_top_level_units(source);
+    let units = extract_top_level_units(lang, source);
     if units.len() < MIN_DISCONNECTED_SUBSYSTEMS {
         return None;
     }
-    let islands = substantial_islands(&units);
+    let imported_types = extract_imported_domain_types(lang, source);
+    let islands = substantial_islands(&units, &imported_types);
     if islands.len() < MIN_DISCONNECTED_SUBSYSTEMS {
         return None;
     }
@@ -1113,6 +1652,8 @@ mod tests {
         let pkg = dir.path().join("pkg");
         std::fs::create_dir_all(&pkg).expect("mkdir");
         let cache_src = concat!(
+            "from .cachestore import load_entry, make_key, save_entry\n",
+            "def cache_root():\n    return '/tmp'\n",
             "def read_cache():\n    return load_entry(make_key())\n",
             "def write_cache():\n    return save_entry(make_key())\n",
         );
@@ -1123,7 +1664,8 @@ mod tests {
         );
         std::fs::write(pkg.join("lexer.py"), lexer_src).expect("write lexer");
         let store = concat!(
-            "def make_key():\n    return 1\n",
+            "from .cache import cache_root\n",
+            "def make_key():\n    return cache_root()\n",
             "def load_entry(k):\n    return k\n",
             "def save_entry(k):\n    return k\n",
         );

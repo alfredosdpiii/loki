@@ -173,16 +173,6 @@ pub const SHAPE_BLOCK_ENERGY: f64 = 4.5;
 const THRASH_BACKOFF_WINDOW_SECS: u64 = 600;
 const THRASH_BACKOFF_MIN_EDITS: usize = 5;
 
-fn shape_anomaly_blocks(note: &str) -> bool {
-    let Some((_, rest)) = note.split_once("loki/shape-anomaly: System-1 code-shape energy ") else {
-        return false;
-    };
-    rest.split_whitespace()
-        .next()
-        .and_then(|num| num.parse::<f64>().ok())
-        .is_some_and(|e| e >= SHAPE_BLOCK_ENERGY)
-}
-
 const SLOP_BLOCK_HYGIENE_RULES: [&str; 25] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
@@ -251,8 +241,8 @@ pub(crate) fn git_dir_for(root: &Path) -> Option<PathBuf> {
 /// 3-tier adaptive gating for hygiene notes:
 /// - Tier 0 (immutable) always blocks.
 /// - Tier 1/2 rules listed in `rules.warn` demote to warnings.
-/// - Tier 2 structural rules (`shape-anomaly >= 4.5` and sprawl rules) auto-demote to warnings
-///   when the file has `>= 5` recent edits in the last 10 minutes.
+/// - Tier 2 structural rules auto-demote to warnings when the file has `>= 5` recent edits in the
+///   last 10 minutes.
 pub fn partition_hygiene_notes_adaptive(
     notes: Vec<String>,
     block_slop: bool,
@@ -266,7 +256,7 @@ pub fn partition_hygiene_notes_adaptive(
             messages.push(note);
         } else if is_demoted_in_config(&note, warn_rules) {
             warnings.push(note);
-        } else if block_slop && (shape_anomaly_blocks(&note) || hygiene_rule_blocks(&note)) {
+        } else if block_slop && hygiene_rule_blocks(&note) {
             if is_tier2_thrash_demoted(&note, recent_edits) {
                 warnings.push(note);
             } else {
@@ -276,6 +266,217 @@ pub fn partition_hygiene_notes_adaptive(
             warnings.push(note);
         }
     }
+}
+
+fn parse_leading_usize(text: &str) -> Option<usize> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+}
+
+fn structural_severity(note: &str) -> Option<(usize, usize)> {
+    if note.contains(": loki/cc-gauge:") {
+        return note
+            .split_once("CC* ")
+            .and_then(|(_, tail)| parse_leading_usize(tail))
+            .map(|cc| (cc, 0));
+    }
+    if note.contains(": loki/cognitive-load:") {
+        let cog = note
+            .split_once("cognitive complexity ")
+            .and_then(|(_, tail)| parse_leading_usize(tail))
+            .unwrap_or(0);
+        let live = note
+            .split_once("peak live locals ")
+            .and_then(|(_, tail)| parse_leading_usize(tail))
+            .unwrap_or(0);
+        return Some((cog, live));
+    }
+    for (rule, marker) in [
+        (": loki/concept-overload:", "imports "),
+        (": loki/file-grab-bag:", "mixes "),
+        (": loki/shallow-module:", "exposes "),
+    ] {
+        if note.contains(rule) {
+            return note
+                .split_once(marker)
+                .and_then(|(_, tail)| parse_leading_usize(tail))
+                .map(|n| (n, 0));
+        }
+    }
+    None
+}
+
+fn filter_net_new_structural(after_notes: Vec<String>, before_notes: Vec<String>) -> Vec<String> {
+    if before_notes.is_empty() {
+        return after_notes;
+    }
+    let mut baseline: HashMap<String, Option<(usize, usize)>> = HashMap::new();
+    for note in &before_notes {
+        let sev = structural_severity(note);
+        baseline
+            .entry(crate::hygiene::refusal_key(note))
+            .and_modify(|prev| {
+                if let Some((a, b)) = sev {
+                    *prev = Some(prev.map_or((a, b), |(pa, pb)| (pa.max(a), pb.max(b))));
+                }
+            })
+            .or_insert(sev);
+    }
+    after_notes
+        .into_iter()
+        .filter(|note| {
+            let Some(&prev_sev) = baseline.get(&crate::hygiene::refusal_key(note)) else {
+                return true;
+            };
+            match (structural_severity(note), prev_sev) {
+                (Some((ca, cb)), Some((pa, pb))) => ca > pa || cb > pb,
+                _ => false,
+            }
+        })
+        .collect()
+}
+
+fn net_new_structural<F>(
+    before: Option<&str>,
+    after_notes: Vec<String>,
+    run_before: F,
+) -> Vec<String>
+where
+    F: FnOnce(&str) -> Vec<String>,
+{
+    if after_notes.is_empty() {
+        return after_notes;
+    }
+    let Some(before_text) = before.filter(|s| !s.is_empty()) else {
+        return after_notes;
+    };
+    filter_net_new_structural(after_notes, run_before(before_text))
+}
+
+fn collect_file_hygiene(
+    root: &Path,
+    rel: &str,
+    before: Option<&str>,
+    after: &str,
+    notes: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    notes.extend(crate::graph_jepa::check_graph_and_package(
+        root, rel, before, after,
+    ));
+    notes.extend(net_new_structural(
+        before,
+        crate::role_knn::check_role_outlier(root, rel, after)
+            .into_iter()
+            .collect(),
+        |prev| {
+            let prev_notes: Vec<String> = crate::role_knn::check_role_outlier(root, rel, prev)
+                .into_iter()
+                .collect();
+            let _ = crate::graph_jepa::RepoGraph::load_or_update(root, rel, after);
+            prev_notes
+        },
+    ));
+    notes.extend(net_new_structural(
+        before,
+        crate::wl_hash::find_intra_file_clones(rel, after),
+        |prev| crate::wl_hash::find_intra_file_clones(rel, prev),
+    ));
+    warnings.extend(net_new_structural(
+        before,
+        crate::wl_hash::find_package_clones(root, rel, after),
+        |prev| crate::wl_hash::find_package_clones(root, rel, prev),
+    ));
+    notes.extend(net_new_structural(
+        before,
+        crate::hdc_clone::find_hdc_clones(rel, after),
+        |prev| crate::hdc_clone::find_hdc_clones(rel, prev),
+    ));
+    warnings.extend(crate::scope_ssm::check_scope_ssm_shadow(rel, after));
+    warnings.extend(net_new_structural(
+        before,
+        crate::verifier_lock::check_mdl_boilerplate(rel, after),
+        |prev| crate::verifier_lock::check_mdl_boilerplate(rel, prev),
+    ));
+    notes.extend(net_new_structural(
+        before,
+        crate::cognitive::check_cognitive_load(rel, after),
+        |prev| crate::cognitive::check_cognitive_load(rel, prev),
+    ));
+    warnings.extend(crate::cognitive::check_package_fragmentation(
+        root,
+        rel,
+        before.unwrap_or(""),
+        after,
+    ));
+    notes.extend(net_new_structural(
+        before,
+        crate::cognitive::check_module_conductance(root, rel, after)
+            .into_iter()
+            .collect(),
+        |prev| {
+            crate::cognitive::check_module_conductance(root, rel, prev)
+                .into_iter()
+                .collect()
+        },
+    ));
+    notes.extend(net_new_structural(
+        before,
+        crate::cognitive::check_file_grab_bag(rel, after)
+            .into_iter()
+            .collect(),
+        |prev| {
+            crate::cognitive::check_file_grab_bag(rel, prev)
+                .into_iter()
+                .collect()
+        },
+    ));
+    warnings.extend(crate::cognitive::check_stray_layer_import(root, rel, after));
+    warnings.extend(crate::cognitive::check_monolithic_test_file(
+        root, rel, after,
+    ));
+    let fmt = |f: crate::datamodel::DataModelFinding| {
+        format!("{rel}:{}: {}: {}", f.line, f.rule, f.message)
+    };
+    notes.extend(
+        crate::datamodel::check_loose_python_types(rel, before.unwrap_or(""), after)
+            .into_iter()
+            .map(fmt),
+    );
+    notes.extend(
+        crate::datamodel::check_mutable_call_state(rel, before.unwrap_or(""), after)
+            .into_iter()
+            .map(fmt),
+    );
+    notes.extend(
+        crate::datamodel::check_anonymous_dispatch_handlers(rel, before.unwrap_or(""), after)
+            .into_iter()
+            .map(fmt),
+    );
+    warnings.extend(
+        crate::datamodel::check_lossy_error_boundary(rel, before.unwrap_or(""), after)
+            .into_iter()
+            .map(fmt),
+    );
+    notes.extend(net_new_structural(
+        before,
+        crate::cc_gauge::check_cc_gauge_in_package(
+            root,
+            rel,
+            after,
+            crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+        ),
+        |prev| {
+            crate::cc_gauge::check_cc_gauge_in_package(
+                root,
+                rel,
+                prev,
+                crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+            )
+        },
+    ));
 }
 
 fn collect_written_hygiene(
@@ -311,69 +512,7 @@ fn collect_written_hygiene(
     for rel in &relatives {
         if let Ok(after) = std::fs::read_to_string(root.join(rel)) {
             let before = crate::git::head_text(root, rel, crate::proc::Deadline::hook()).ok();
-            notes.extend(crate::graph_jepa::check_graph_and_package(
-                root,
-                rel,
-                before.as_deref(),
-                &after,
-            ));
-            if let Some(outlier) = crate::role_knn::check_role_outlier(root, rel, &after) {
-                notes.push(outlier);
-            }
-            notes.extend(crate::fn_shape_model::check_fn_shape_outliers(rel, &after));
-            notes.extend(crate::squint_jepa::check_squint_anomalies(rel, &after));
-            notes.extend(crate::wl_hash::find_intra_file_clones(rel, &after));
-            notes.extend(crate::hdc_clone::find_hdc_clones(rel, &after));
-            warnings.extend(crate::scope_ssm::check_scope_ssm_shadow(rel, &after));
-            warnings.extend(crate::verifier_lock::check_mdl_boilerplate(rel, &after));
-            notes.extend(crate::cognitive::check_cognitive_load(rel, &after));
-            if let Some(frag) = crate::cognitive::check_package_fragmentation(
-                root,
-                rel,
-                before.as_deref().unwrap_or(""),
-                &after,
-            ) {
-                warnings.push(frag);
-            }
-            if let Some(cond) = crate::cognitive::check_module_conductance(root, rel, &after) {
-                notes.push(cond);
-            }
-            if let Some(grab) = crate::cognitive::check_file_grab_bag(rel, &after) {
-                notes.push(grab);
-            }
-            warnings.extend(crate::cognitive::check_stray_layer_import(
-                root, rel, &after,
-            ));
-            if let Some(mono) = crate::cognitive::check_monolithic_test_file(root, rel, &after) {
-                warnings.push(mono);
-            }
-            for f in crate::datamodel::check_loose_python_types(
-                rel,
-                before.as_deref().unwrap_or(""),
-                &after,
-            ) {
-                notes.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
-            }
-            for f in crate::datamodel::check_mutable_call_state(
-                rel,
-                before.as_deref().unwrap_or(""),
-                &after,
-            ) {
-                notes.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
-            }
-            for f in crate::datamodel::check_anonymous_dispatch_handlers(
-                rel,
-                before.as_deref().unwrap_or(""),
-                &after,
-            ) {
-                notes.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
-            }
-            notes.extend(crate::cc_gauge::check_cc_gauge_in_package(
-                root,
-                rel,
-                &after,
-                crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
-            ));
+            collect_file_hygiene(root, rel, before.as_deref(), &after, &mut notes, warnings);
         }
     }
     partition_hygiene_notes_adaptive(
@@ -413,10 +552,9 @@ fn collect_written_slop(
         .map(|gd| crate::telemetry::recent_edit_counts(gd, THRASH_BACKOFF_WINDOW_SECS))
         .unwrap_or_default();
     for note in notes {
-        let is_complexity = note.contains("loki/slop-complexity");
         if note.contains("NOT CHECKED")
             || is_demoted_in_config(&note, &warn_rules)
-            || (!is_complexity && is_tier2_thrash_demoted(&note, &recent_edits))
+            || is_tier2_thrash_demoted(&note, &recent_edits)
         {
             warnings.push(note);
         } else {
@@ -616,6 +754,124 @@ fn filter_generated_caches<'a>(
     )
 }
 
+fn relative_posix(root: &Path, target: &Path) -> String {
+    target
+        .strip_prefix(root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| target.to_string_lossy().into_owned())
+}
+
+fn collect_written_tier0_security(
+    root: &Path,
+    targets: &[PathBuf],
+    deadline: crate::proc::Deadline,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for target in targets {
+        let rel = relative_posix(root, target);
+        let Ok(after) = std::fs::read_to_string(target) else {
+            continue;
+        };
+        let before = crate::git::head_text(root, &rel, deadline).ok();
+        let before_str = before.as_deref().unwrap_or("");
+        violations.extend(crate::trojan::check_invisible_unicode(&rel, &after));
+        violations.extend(crate::trojan::check_cuckoo_config(&rel, before_str, &after));
+        violations.extend(crate::trojan::check_slopsquatting(
+            root, &rel, before_str, &after,
+        ));
+        violations.extend(crate::reward_hack::check_reward_hacking(
+            root,
+            &rel,
+            before.as_deref().filter(|s| !s.is_empty()),
+            &after,
+        ));
+    }
+    violations
+}
+
+fn defer_file_obligations(
+    ledger: &mut crate::obligations::ObligationLedger,
+    rel: &str,
+    bucket: &[String],
+    messages: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    if bucket.is_empty() && !ledger.open.iter().any(|ob| ob.file == rel) {
+        return Vec::new();
+    }
+    let verdict = ledger.admit(rel, bucket);
+    warnings.extend(
+        verdict
+            .deferred
+            .into_iter()
+            .map(|ob| format!("{} (deferred obligation)", ob.message)),
+    );
+    let (aged_out, kept): (Vec<String>, Vec<String>) = verdict
+        .deny
+        .into_iter()
+        .partition(|d| d.contains(" | obligation aged out after "));
+    messages.extend(kept);
+    aged_out
+}
+
+fn defer_hook_obligations(
+    gd: &Path,
+    rels: &[String],
+    messages: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let mut ledger = crate::obligations::ObligationLedger::load(gd);
+    if messages.is_empty()
+        && !rels
+            .iter()
+            .any(|r| ledger.open.iter().any(|o| o.file == *r))
+    {
+        return Vec::new();
+    }
+    let mut aged_out = Vec::new();
+    let incoming = std::mem::take(messages);
+    if rels.len() <= 1 {
+        let primary = rels.first().map_or("", String::as_str);
+        aged_out = defer_file_obligations(&mut ledger, primary, &incoming, messages, warnings);
+    } else {
+        let mut rest = incoming;
+        for rel in rels {
+            let (bucket, next): (Vec<String>, Vec<String>) = rest.into_iter().partition(|n| {
+                crate::settle::parse_site(n).map(|(f, _, _)| f) == Some(rel.as_str())
+            });
+            rest = next;
+            aged_out.extend(defer_file_obligations(
+                &mut ledger,
+                rel,
+                &bucket,
+                messages,
+                warnings,
+            ));
+        }
+        messages.extend(rest);
+    }
+    let _ = ledger.save(gd);
+    aged_out
+}
+
+fn record_hook_telemetry(
+    gd: &Path,
+    checked_paths: &[String],
+    messages: &[String],
+    warnings: &[String],
+) {
+    crate::telemetry::record_notes_with_stage(gd, messages, "hook", "blocked");
+    let adv: Vec<String> = warnings
+        .iter()
+        .filter(|w| !w.starts_with(NOT_CHECKED))
+        .cloned()
+        .collect();
+    crate::telemetry::record_notes_with_stage(gd, &adv, "hook", "warned");
+    if messages.is_empty() {
+        crate::telemetry::record_clean(gd, "hook", checked_paths);
+    }
+}
+
 /// `hook`'s check of written files: protected paths, then (when none is protected) the write guardrails, the
 /// TypeScript checks, written slop and each file's analyzers. `python` is `--python`.
 pub fn hook_violations(
@@ -638,6 +894,20 @@ pub fn hook_violations(
         .iter()
         .map(|p| crate::abspath(root, p))
         .collect();
+    let git_dir = git_dir_for(root);
+    let rel_targets: Vec<String> = targets.iter().map(|t| relative_posix(root, t)).collect();
+    let round = git_dir
+        .as_deref()
+        .map(|gd| crate::telemetry::recent_edit_counts(gd, THRASH_BACKOFF_WINDOW_SECS))
+        .map_or(0, |edits| {
+            rel_targets
+                .iter()
+                .chain(checked_paths.iter())
+                .filter_map(|p| edits.get(p).copied())
+                .max()
+                .unwrap_or(0) as u32
+        });
+    let mut tier0_security = collect_written_tier0_security(root, &targets, deadline);
     messages.extend(crate::hook::write_guardrail_violations(
         &targets,
         root,
@@ -663,41 +933,37 @@ pub fn hook_violations(
         }
         messages = kept;
     }
+    let aged_out = git_dir
+        .as_deref()
+        .map(|gd| defer_hook_obligations(gd, &rel_targets, &mut messages, warnings))
+        .unwrap_or_default();
     if !messages.is_empty() {
-        let settled = crate::settle::net(&messages, 0);
+        let settled = crate::settle::net(&messages, round);
         warnings.extend(settled.advisory);
         messages = settled.blocking;
     }
-    if let Some(gd) = git_dir_for(root) {
+    if !tier0_security.is_empty() {
+        tier0_security.extend(messages);
+        messages = tier0_security;
+    }
+    messages.extend(aged_out);
+    if let Some(ref gd) = git_dir {
         let target_refs: Vec<&Path> = targets.iter().map(PathBuf::as_path).collect();
         messages.extend(crate::verifier_lock::check_verifier_lock(
             root,
-            &gd,
+            gd,
             &target_refs,
         ));
-        for target in &targets {
-            let rel = target
-                .strip_prefix(root)
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| target.to_string_lossy().into_owned());
+        for rel in &rel_targets {
             let (score, flagged_lines) =
-                crate::monotone::score_from_findings(&rel, &messages, warnings);
+                crate::monotone::score_from_findings(rel, &messages, warnings);
             if let Some(reg) =
-                crate::monotone::record_and_check_monotone(&gd, &rel, score, &flagged_lines)
+                crate::monotone::record_and_check_monotone(gd, rel, score, &flagged_lines)
             {
                 warnings.push(reg);
             }
         }
-        crate::telemetry::record_notes_with_stage(&gd, &messages, "hook", "blocked");
-        let adv: Vec<String> = warnings
-            .iter()
-            .filter(|w| !w.starts_with(NOT_CHECKED))
-            .cloned()
-            .collect();
-        crate::telemetry::record_notes_with_stage(&gd, &adv, "hook", "warned");
-        if messages.is_empty() {
-            crate::telemetry::record_clean(&gd, "hook", &checked_paths);
-        }
+        record_hook_telemetry(gd, &checked_paths, &messages, warnings);
     }
     Ok(messages)
 }
@@ -758,11 +1024,11 @@ pub fn protect_violations(
 
 #[cfg(test)]
 mod tests {
-    use super::partition_hygiene_notes_adaptive;
+    use super::{collect_file_hygiene, partition_hygiene_notes_adaptive};
     use std::collections::HashMap;
 
     #[test]
-    fn blocks_shape_and_positional_records() {
+    fn blocks_positional_records_and_keeps_shape_advisory() {
         let high_shape =
             "app.py:12: loki/shape-anomaly: System-1 code-shape energy 4.65 (jepa 0.80σ)";
         let mid_shape =
@@ -785,15 +1051,15 @@ mod tests {
             &mut msgs,
             &mut warns,
         );
-        assert_eq!(msgs.len(), 4);
-        assert!(msgs.iter().any(|m| m.contains("energy 4.65")));
+        assert_eq!(msgs.len(), 3);
         assert!(msgs.iter().any(|m| m.contains("loki/positional-record:")));
         assert!(
             msgs.iter()
                 .any(|m| m.contains("loki/rebuilt-dispatch-table:"))
         );
         assert!(msgs.iter().any(|m| m.contains("loki/micro-helper-sprawl:")));
-        assert_eq!(warns.len(), 2);
+        assert_eq!(warns.len(), 3);
+        assert!(warns.iter().any(|w| w.contains("energy 4.65")));
         assert!(warns.iter().any(|w| w.contains("energy 4.25")));
         assert!(warns.iter().any(|w| w.contains("loki/edit-thrash:")));
 
@@ -847,5 +1113,85 @@ mod tests {
         assert_eq!(msgs.len(), 3);
         assert_eq!(warns.len(), 2);
         assert!(warns.iter().any(|w| w.contains("loki/cc-gauge:")));
+    }
+
+    #[test]
+    fn package_clone_is_advisory_and_net_new_filtered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(&pkg).expect("mkdir pkg");
+        let sibling = r#"export function aggregateInvoices(items: number[]): number {
+  let total = 0;
+  let discount = 0;
+  for (const item of items) {
+    if (item > 100) {
+      discount += item * 0.1;
+      total += item - item * 0.1;
+    } else if (item > 50) {
+      discount += item * 0.05;
+      total += item - item * 0.05;
+    } else {
+      total += item;
+    }
+  }
+  return total - discount;
+}
+"#;
+        let target = r#"export function aggregateOrders(rows: number[]): number {
+  let sum = 0;
+  let rebate = 0;
+  for (const row of rows) {
+    if (row > 100) {
+      rebate += row * 0.1;
+      sum += row - row * 0.1;
+    } else if (row > 50) {
+      rebate += row * 0.05;
+      sum += row - row * 0.05;
+    } else {
+      sum += row;
+    }
+  }
+  return sum - rebate;
+}
+"#;
+        std::fs::write(pkg.join("invoices.ts"), sibling).expect("write sibling");
+        std::fs::write(pkg.join("orders.ts"), target).expect("write target");
+
+        let (mut notes, mut warnings) = (Vec::new(), Vec::new());
+        collect_file_hygiene(
+            dir.path(),
+            "pkg/orders.ts",
+            Some(
+                "export function noop(): number { return 0; }
+",
+            ),
+            target,
+            &mut notes,
+            &mut warnings,
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("loki/package-clone:")),
+            "expected advisory loki/package-clone warning, got warnings={warnings:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("loki/package-clone:")),
+            "loki/package-clone must stay strictly advisory (not in notes): {notes:?}"
+        );
+
+        let (mut prev_notes, mut prev_warnings) = (Vec::new(), Vec::new());
+        collect_file_hygiene(
+            dir.path(),
+            "pkg/orders.ts",
+            Some(target),
+            target,
+            &mut prev_notes,
+            &mut prev_warnings,
+        );
+        assert!(
+            !prev_warnings
+                .iter()
+                .any(|w| w.contains("loki/package-clone:")),
+            "pre-existing package clone should be filtered out by net-new check: {prev_warnings:?}"
+        );
     }
 }

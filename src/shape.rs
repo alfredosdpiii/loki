@@ -451,36 +451,22 @@ fn median(values: &mut [f64]) -> f64 {
     values[values.len() / 2]
 }
 
-fn judge_bodies(
-    bodies: &[(FunctionShape, &[&str])],
-    lang: crate::role_knn::LangFamily,
-    include_color: bool,
-) -> Vec<ShapeJudgment> {
-    let scored: Vec<(FunctionShape, f64, f64, Vec<String>)> = bodies
+fn judge_bodies(bodies: &[(FunctionShape, &[&str])], include_color: bool) -> Vec<ShapeJudgment> {
+    let scored: Vec<(FunctionShape, f64, Vec<String>)> = bodies
         .iter()
-        .map(|(s, body)| {
-            let (base_e, axes) = score_shape_with_color(s, include_color);
-            let jepa_z = if s.sloc >= 10 {
-                crate::squint_jepa::squint_excess_z(lang, body)
-            } else {
-                0.0
-            };
-            let energy = if base_e > 0.0 {
-                base_e + 0.5 * jepa_z
-            } else {
-                0.0
-            };
-            (s.clone(), energy, jepa_z, axes)
+        .map(|(s, _)| {
+            let (energy, axes) = score_shape_with_color(s, include_color);
+            (s.clone(), energy, axes)
         })
         .collect();
-    let mut energies: Vec<f64> = scored.iter().map(|(_, e, _, _)| *e).collect();
+    let mut energies: Vec<f64> = scored.iter().map(|(_, e, _)| *e).collect();
     let file_median = median(&mut energies);
     scored
         .into_iter()
-        .map(|(shape, energy, jepa_z, top_axes)| ShapeJudgment {
+        .map(|(shape, energy, top_axes)| ShapeJudgment {
             shape,
             energy,
-            jepa_z,
+            jepa_z: 0.0,
             context_delta: (energy - file_median).max(0.0),
             top_axes,
         })
@@ -492,16 +478,15 @@ fn judge_bodies(
 pub fn judge_file(text: &str) -> Vec<ShapeJudgment> {
     let lines = py::splitlines(text, false);
     let bodies = extract_function_bodies(&lines);
-    judge_bodies(&bodies, crate::role_knn::LangFamily::Other, true)
+    judge_bodies(&bodies, true)
 }
 
-/// Scores every function in `text` with Squint-JEPA line-profile surprise + one-sided
-/// clean-manifold structural energy, exempting test files from the Sandi Metz `color` axis.
+/// Scores every function in `text` with one-sided clean-manifold structural energy,
+/// exempting test files from the Sandi Metz `color` axis.
 pub fn judge_file_for_path(relative: &str, text: &str) -> Vec<ShapeJudgment> {
     let lines = py::splitlines(text, false);
     let bodies = extract_function_bodies(&lines);
-    let lang = crate::role_knn::LangFamily::from_path(relative);
-    judge_bodies(&bodies, lang, !crate::hook::is_test_path(relative))
+    judge_bodies(&bodies, !crate::hook::is_test_path(relative))
 }
 
 fn find_branch_cluster(body: &[&str], start_line: usize) -> Option<(usize, usize, usize)> {
@@ -760,13 +745,9 @@ pub fn check_shape_anomalies(relative: &str, before: &str, after: &str) -> Vec<S
         .iter()
         .map(|(s, start, end)| (s.clone(), &after_lines[*start..*end]))
         .collect();
-    let lang = crate::role_knn::LangFamily::from_path(relative);
     let include_color = !crate::hook::is_test_path(relative);
     let mut notes = Vec::new();
-    for (j, (_, start, end)) in judge_bodies(&bodies, lang, include_color)
-        .into_iter()
-        .zip(&spans)
-    {
+    for (j, (_, start, end)) in judge_bodies(&bodies, include_color).into_iter().zip(&spans) {
         let prev = old_energies.get(&j.shape.name).copied().unwrap_or(0.0);
         let regressed = j.energy >= ANOMALY_ENERGY_THRESHOLD
             && j.energy >= prev + 1.0

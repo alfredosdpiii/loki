@@ -208,9 +208,20 @@ pub fn function_signature(body: &str, lang: Lang) -> [u64; SKETCH_WORDS] {
     function_signature_with_support(body, lang).0
 }
 
+fn detect_lang(path: &str) -> Option<Lang> {
+    Lang::from_path(path).or_else(|| {
+        path.to_ascii_lowercase()
+            .ends_with(".go")
+            .then_some(Lang::Ts)
+    })
+}
+
 /// Detects near-duplicate functions inside a single file using 1024-bit HDC sign sketches.
 pub fn find_hdc_clones(path: &str, text: &str) -> Vec<String> {
-    let Some(lang) = Lang::from_path(path) else {
+    if crate::testgate::is_test_path(path) {
+        return Vec::new();
+    }
+    let Some(lang) = detect_lang(path) else {
         return Vec::new();
     };
     let lines = py::splitlines(text, false);

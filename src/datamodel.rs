@@ -880,6 +880,630 @@ pub fn check_anonymous_dispatch_handlers(
     }]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundaryLang {
+    Python,
+    TsJs,
+    Rust,
+    Go,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReturnKind {
+    BareBool,
+    NonBool,
+    Unknown,
+}
+
+struct BoundaryFn {
+    name: String,
+    line: usize,
+    ret: ReturnKind,
+    body: String,
+}
+
+fn boundary_lang(path: &str) -> Option<BoundaryLang> {
+    if is_test_path(path) {
+        return None;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".py") {
+        Some(BoundaryLang::Python)
+    } else if [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        Some(BoundaryLang::TsJs)
+    } else if lower.ends_with(".rs") {
+        Some(BoundaryLang::Rust)
+    } else if lower.ends_with(".go") {
+        Some(BoundaryLang::Go)
+    } else {
+        None
+    }
+}
+
+fn is_validation_or_error_name(name: &str) -> bool {
+    let lower = name.trim_start_matches('_').to_ascii_lowercase();
+    lower.starts_with("validate")
+        || lower.starts_with("check")
+        || lower.starts_with("verify")
+        || (lower.starts_with("handle") && lower.ends_with("error"))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn take_ident(s: &str) -> &str {
+    let end = s.bytes().position(|b| !is_ident_byte(b)).unwrap_or(s.len());
+    &s[..end]
+}
+
+fn skip_to_eol(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize, out: &mut String) -> usize {
+    i += 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            return i + 2;
+        }
+        if bytes[i] == b'\n' {
+            out.push('\n');
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_triple_quote(bytes: &[u8], mut i: usize, quote: u8, out: &mut String) -> usize {
+    i += 3;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
+            out.push(' ');
+            return i + 3;
+        }
+        if bytes[i] == b'\n' {
+            out.push('\n');
+        }
+        i += 1;
+    }
+    out.push(' ');
+    bytes.len()
+}
+
+fn skip_quoted(bytes: &[u8], mut i: usize, quote: u8, out: &mut String) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'\\' && quote != b'`' {
+            i += 2;
+            continue;
+        }
+        if ch == quote {
+            out.push(' ');
+            return i + 1;
+        }
+        if ch == b'\n' {
+            out.push('\n');
+            if quote != b'`' {
+                out.push(' ');
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    out.push(' ');
+    bytes.len()
+}
+
+fn starts_triple_quote(bytes: &[u8], i: usize, b: u8) -> bool {
+    (b == b'"' || b == b'\'') && i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b
+}
+
+fn advance_strip_token(bytes: &[u8], i: usize, is_py: bool, out: &mut String) -> usize {
+    let b = bytes[i];
+    let next = bytes.get(i + 1).copied();
+    if (is_py && b == b'#') || (!is_py && b == b'/' && next == Some(b'/')) {
+        return skip_to_eol(bytes, i);
+    }
+    if !is_py && b == b'/' && next == Some(b'*') {
+        return skip_block_comment(bytes, i, out);
+    }
+    if is_py && starts_triple_quote(bytes, i, b) {
+        return skip_triple_quote(bytes, i, b, out);
+    }
+    if b == b'"' || b == b'\'' || (!is_py && b == b'`') {
+        return skip_quoted(bytes, i, b, out);
+    }
+    out.push(b as char);
+    i + 1
+}
+
+fn strip_strings_and_comments(text: &str, is_py: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        i = advance_strip_token(bytes, i, is_py, &mut out);
+    }
+    out
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, b) in s.as_bytes()[open_idx..].iter().enumerate() {
+        if *b == b'(' {
+            depth += 1;
+        } else if *b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(open_idx + offset);
+            }
+        }
+    }
+    None
+}
+
+fn classify_py_return(after_paren: &str) -> ReturnKind {
+    let trimmed = after_paren.trim().trim_end_matches(':').trim();
+    let Some(ret_ty) = trimmed.strip_prefix("->") else {
+        return ReturnKind::Unknown;
+    };
+    if ret_ty.trim() == "bool" {
+        ReturnKind::BareBool
+    } else {
+        ReturnKind::NonBool
+    }
+}
+
+fn gather_py_signature(lines: &[&str], start: usize) -> Option<(String, usize)> {
+    let mut sig = String::new();
+    for (idx, line) in lines.iter().enumerate().skip(start) {
+        sig.push_str(strip_comment(line, true));
+        sig.push('\n');
+        let clean = strip_strings_and_comments(&sig, true);
+        if let Some(open) = clean.find('(')
+            && let Some(close) = find_matching_paren(&clean, open)
+            && clean[close + 1..].contains(':')
+        {
+            return Some((clean, idx));
+        }
+    }
+    None
+}
+
+fn collect_py_body(lines: &[&str], start: usize, def_indent: usize) -> String {
+    let mut body = String::new();
+    for line in lines.iter().skip(start) {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if py_indent(line) <= def_indent {
+            break;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    body
+}
+
+fn parse_py_boundary_fn(lines: &[&str], start: usize) -> Option<(BoundaryFn, usize)> {
+    let name = parse_def_name(lines[start].trim())?;
+    if !is_validation_or_error_name(&name) {
+        return None;
+    }
+    let (clean_sig, sig_end) = gather_py_signature(lines, start)?;
+    let open = clean_sig.find('(')?;
+    let close = find_matching_paren(&clean_sig, open)?;
+    let (ret_part, inline_body) = clean_sig[close + 1..].split_once(':')?;
+    let body = if inline_body.trim().is_empty() {
+        collect_py_body(lines, sig_end + 1, py_indent(lines[start]))
+    } else {
+        format!("{inline_body}\n")
+    };
+    Some((
+        BoundaryFn {
+            name,
+            line: start + 1,
+            ret: classify_py_return(ret_part),
+            body,
+        },
+        sig_end + 1,
+    ))
+}
+
+fn collect_py_boundary_fns(text: &str) -> Vec<BoundaryFn> {
+    let lines = py::splitlines(text, false);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some((func, next_i)) = parse_py_boundary_fn(&lines, i) {
+            out.push(func);
+            i = next_i;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_rust_fn_name(trimmed: &str) -> Option<String> {
+    let mut rest = trimmed;
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        rest = if let Some(inner) = after_pub.strip_prefix('(') {
+            inner.split_once(')')?.1.trim_start()
+        } else if after_pub.starts_with(char::is_whitespace) {
+            after_pub.trim_start()
+        } else {
+            return None;
+        };
+    }
+    for kw in ["default ", "const ", "async ", "unsafe "] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            rest = after.trim_start();
+        }
+    }
+    let name = take_ident(rest.strip_prefix("fn ")?.trim_start());
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn parse_go_fn_name(trimmed: &str) -> Option<String> {
+    let mut rest = trimmed.strip_prefix("func ")?.trim_start();
+    if rest.starts_with('(') {
+        let close = find_matching_paren(rest, 0)?;
+        rest = rest[close + 1..].trim_start();
+    }
+    let name = take_ident(rest);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn parse_ts_fn_header(trimmed: &str) -> Option<(String, bool)> {
+    let mut rest = trimmed;
+    for kw in [
+        "export ",
+        "default ",
+        "public ",
+        "private ",
+        "protected ",
+        "static ",
+        "readonly ",
+        "async ",
+    ] {
+        while let Some(after) = rest.strip_prefix(kw) {
+            rest = after.trim_start();
+        }
+    }
+    if let Some(after_fn) = rest.strip_prefix("function ") {
+        let name = take_ident(after_fn.trim_start());
+        return (!name.is_empty()).then(|| (name.to_string(), false));
+    }
+    for decl in ["const ", "let ", "var "] {
+        if let Some(after_decl) = rest.strip_prefix(decl) {
+            let name = take_ident(after_decl.trim_start());
+            return (!name.is_empty() && after_decl.contains("=>"))
+                .then(|| (name.to_string(), true));
+        }
+    }
+    let name = take_ident(rest);
+    let after_name = rest.get(name.len()..)?.trim_start();
+    (!name.is_empty() && (after_name.starts_with('(') || after_name.starts_with('<')))
+        .then(|| (name.to_string(), false))
+}
+
+fn classify_ts_return(trimmed: &str, is_arrow: bool) -> ReturnKind {
+    let pre = if is_arrow {
+        trimmed.split("=>").next().unwrap_or("").trim()
+    } else {
+        trimmed
+    };
+    let Some(ret_ty) = pre.strip_prefix(':') else {
+        return ReturnKind::Unknown;
+    };
+    match ret_ty.trim() {
+        "boolean" | "Promise<boolean>" => ReturnKind::BareBool,
+        _ => ReturnKind::NonBool,
+    }
+}
+
+fn classify_brace_return(lang: BoundaryLang, after_paren: &str, is_arrow: bool) -> ReturnKind {
+    let trimmed = after_paren.trim();
+    match lang {
+        BoundaryLang::Rust => {
+            let ret_ty = trimmed
+                .strip_prefix("->")
+                .map(|s| s.split("where").next().unwrap_or("").trim());
+            if ret_ty == Some("bool") {
+                ReturnKind::BareBool
+            } else {
+                ReturnKind::NonBool
+            }
+        }
+        BoundaryLang::Go => {
+            if trimmed == "bool" {
+                ReturnKind::BareBool
+            } else {
+                ReturnKind::NonBool
+            }
+        }
+        BoundaryLang::TsJs => classify_ts_return(trimmed, is_arrow),
+        BoundaryLang::Python => ReturnKind::Unknown,
+    }
+}
+
+fn extract_brace_body(clean_tail: &str) -> Option<String> {
+    let open = clean_tail.find('{')?;
+    let mut depth = 0usize;
+    for (offset, ch) in clean_tail[open..].char_indices() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(clean_tail[open + 1..open + offset].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_brace_header(trimmed: &str, lang: BoundaryLang) -> Option<(String, bool)> {
+    match lang {
+        BoundaryLang::Rust => parse_rust_fn_name(trimmed).map(|n| (n, false)),
+        BoundaryLang::Go => parse_go_fn_name(trimmed).map(|n| (n, false)),
+        BoundaryLang::TsJs => parse_ts_fn_header(trimmed),
+        BoundaryLang::Python => None,
+    }
+}
+
+fn parse_brace_boundary_fn(lines: &[&str], idx: usize, lang: BoundaryLang) -> Option<BoundaryFn> {
+    let (name, is_arrow) = parse_brace_header(lines[idx].trim(), lang)?;
+    if !is_validation_or_error_name(&name) {
+        return None;
+    }
+    let clean_tail = strip_strings_and_comments(&lines[idx..].join("\n"), false);
+    let search_from = clean_tail.find(&name).unwrap_or(0) + name.len();
+    let open_paren = search_from + clean_tail[search_from..].find('(')?;
+    let close_paren = find_matching_paren(&clean_tail, open_paren)?;
+    let after_paren = &clean_tail[close_paren + 1..];
+    let brace_pos = after_paren.find('{')?;
+    if after_paren[..brace_pos].contains(';') {
+        return None;
+    }
+    let body = extract_brace_body(&after_paren[brace_pos..])?;
+    Some(BoundaryFn {
+        name,
+        line: idx + 1,
+        ret: classify_brace_return(lang, &after_paren[..brace_pos], is_arrow),
+        body,
+    })
+}
+
+fn collect_brace_boundary_fns(text: &str, lang: BoundaryLang) -> Vec<BoundaryFn> {
+    let lines = py::splitlines(text, false);
+    let mut out = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        if lang == BoundaryLang::Rust && raw.trim() == "#[cfg(test)]" {
+            break;
+        }
+        if let Some(func) = parse_brace_boundary_fn(&lines, idx, lang) {
+            out.push(func);
+        }
+    }
+    out
+}
+
+fn contains_word_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        if pos == 0 || !is_ident_byte(bytes[pos - 1]) {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn body_logs_or_collects_error(clean_body: &str) -> bool {
+    let lower = clean_body.to_ascii_lowercase();
+    if lower.contains("stderr")
+        || lower.contains("eprintln!")
+        || lower.contains("eprint!")
+        || lower.contains("console.error")
+        || lower.contains("console.warn")
+    {
+        return true;
+    }
+    const CALL_TOKENS: [&str; 27] = [
+        "print(",
+        "println(",
+        "printf(",
+        "fprint(",
+        "fprintf(",
+        "fprintln(",
+        "println!(",
+        "error(",
+        "error!(",
+        "warn(",
+        "warn!(",
+        "warning(",
+        "log_error(",
+        "record_error(",
+        "report_error(",
+        "emit_error(",
+        "add_error(",
+        "log_warning(",
+        "record_warning(",
+        "report_warning(",
+        "emit_warning(",
+        "add_warning(",
+        "errors.append(",
+        "errors.push(",
+        "errors.add(",
+        "errs.append(",
+        "errs.push(",
+    ];
+    CALL_TOKENS
+        .iter()
+        .any(|tok| contains_word_token(&lower, tok))
+}
+
+fn is_bare_bool_expr(expr: &str) -> Option<bool> {
+    let trimmed = expr
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    match trimmed {
+        "True" | "true" => Some(true),
+        "False" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn unwrap_control_prefix(stmt: &str, is_py: bool) -> &str {
+    if is_py
+        && (stmt.starts_with("if ")
+            || stmt.starts_with("elif ")
+            || stmt.starts_with("else:")
+            || stmt.starts_with("except"))
+        && let Some((_, tail)) = stmt.split_once(':')
+    {
+        return tail.trim();
+    }
+    if !is_py
+        && stmt.starts_with("if")
+        && let Some(open) = stmt.find('(')
+        && let Some(close) = find_matching_paren(stmt, open)
+    {
+        return stmt[close + 1..].trim();
+    }
+    stmt
+}
+
+fn stmt_raises_or_throws(stmt: &str, lang: BoundaryLang) -> bool {
+    match lang {
+        BoundaryLang::Python => stmt == "raise" || stmt.starts_with("raise "),
+        BoundaryLang::TsJs => stmt.starts_with("throw "),
+        BoundaryLang::Rust => stmt.contains("Err("),
+        BoundaryLang::Go => false,
+    }
+}
+
+fn stmt_bare_bool_return(stmt: &str, lang: BoundaryLang) -> Option<bool> {
+    if let Some(after_ret) = stmt.strip_prefix("return ").or_else(|| {
+        stmt.strip_prefix("return(")
+            .map(|s| s.trim_end_matches(')'))
+    }) {
+        return is_bare_bool_expr(after_ret);
+    }
+    if lang == BoundaryLang::Rust {
+        return is_bare_bool_expr(stmt);
+    }
+    None
+}
+
+fn scan_return_and_raise(clean_body: &str, lang: BoundaryLang) -> (bool, bool, bool) {
+    let is_py = lang == BoundaryLang::Python;
+    let mut returns_bool = false;
+    let mut returns_false = false;
+    let mut has_raise_or_throw = false;
+
+    for piece in clean_body.lines().flat_map(|line| line.split(';')) {
+        let stmt = unwrap_control_prefix(piece.trim(), is_py);
+        if stmt.is_empty() {
+            continue;
+        }
+        has_raise_or_throw |= stmt_raises_or_throws(stmt, lang);
+        if let Some(val) = stmt_bare_bool_return(stmt, lang) {
+            returns_bool = true;
+            returns_false |= !val;
+        }
+    }
+    (returns_bool, returns_false, has_raise_or_throw)
+}
+
+fn is_lossy_boundary_fn(func: &BoundaryFn, lang: BoundaryLang) -> bool {
+    if func.ret == ReturnKind::NonBool {
+        return false;
+    }
+    let clean_body = if lang == BoundaryLang::Python {
+        strip_strings_and_comments(&func.body, true)
+    } else {
+        func.body.clone()
+    };
+    if !body_logs_or_collects_error(&clean_body) {
+        return false;
+    }
+    let (returns_bool, returns_false, has_raise_or_throw) =
+        scan_return_and_raise(&clean_body, lang);
+    match func.ret {
+        ReturnKind::BareBool => !has_raise_or_throw || returns_false,
+        ReturnKind::Unknown => returns_bool && !has_raise_or_throw,
+        ReturnKind::NonBool => false,
+    }
+}
+
+fn collect_lossy_error_boundaries(text: &str, lang: BoundaryLang) -> BTreeMap<String, usize> {
+    let funcs = match lang {
+        BoundaryLang::Python => collect_py_boundary_fns(text),
+        _ => collect_brace_boundary_fns(text, lang),
+    };
+    let mut out = BTreeMap::new();
+    for func in funcs {
+        if is_lossy_boundary_fn(&func, lang) {
+            out.entry(func.name).or_insert(func.line);
+        }
+    }
+    out
+}
+
+/// Flags newly introduced validation/error-handling functions that log/print/collect errors
+/// while collapsing their return value to a bare `bool` instead of returning structured errors.
+pub fn check_lossy_error_boundary(
+    relative: &str,
+    before: &str,
+    after: &str,
+) -> Vec<DataModelFinding> {
+    let Some(lang) = boundary_lang(relative) else {
+        return Vec::new();
+    };
+    let old = collect_lossy_error_boundaries(before, lang);
+    let mut out = Vec::new();
+    for (name, line) in collect_lossy_error_boundaries(after, lang) {
+        if old.contains_key(&name) {
+            continue;
+        }
+        let message = format!(
+            concat!(
+                "`{}` logs/collects errors while collapsing its return to bare `bool` ",
+                "| Fix: return structured errors (`Result`/error list) or raise instead of returning a bare boolean.",
+            ),
+            name,
+        );
+        out.push(DataModelFinding {
+            line,
+            rule: "loki/lossy-error-boundary",
+            message,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -424,3 +424,153 @@ fn skips_version_mismatch() {
         "mismatched ruff must not run lint checks"
     );
 }
+
+#[test]
+fn ci_parity_marks_missing_or_placeholder_npm_script_as_not_checked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join(".github/workflows/ci.yml"),
+        "jobs:\n\
+         \x20 web:\n\
+         \x20   defaults:\n\
+         \x20     run:\n\
+         \x20       working-directory: web\n\
+         \x20   steps:\n\
+         \x20     - run: npm test\n\
+         \x20     - run: npm run lint\n\
+         \x20 placeholder:\n\
+         \x20   steps:\n\
+         \x20     - run: npm test\n\
+         \x20       working-directory: placeholder\n",
+    );
+    write(
+        &dir.path().join("web/package.json"),
+        r#"{"name":"w","version":"1.0.0","scripts":{}}"#,
+    );
+    std::fs::create_dir_all(dir.path().join("web/node_modules")).expect("web node_modules");
+    write(
+        &dir.path().join("placeholder/package.json"),
+        r#"{"name":"p","version":"1.0.0","scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+    );
+    std::fs::create_dir_all(dir.path().join("placeholder/node_modules"))
+        .expect("placeholder node_modules");
+
+    let (blocking, not_checked) = run_ci(dir.path());
+    assert!(
+        blocking.is_empty(),
+        "missing or placeholder npm scripts must not block: {blocking:?}"
+    );
+    assert_eq!(not_checked.len(), 3, "{not_checked:?}");
+    assert!(
+        not_checked
+            .iter()
+            .any(|n| n.contains("web/package.json has no `test` script")),
+        "{not_checked:?}"
+    );
+    assert!(
+        not_checked
+            .iter()
+            .any(|n| n.contains("web/package.json has no `lint` script")),
+        "{not_checked:?}"
+    );
+    assert!(
+        not_checked
+            .iter()
+            .any(|n| n.contains("placeholder/package.json has no `test` script")),
+        "{not_checked:?}"
+    );
+}
+
+#[test]
+fn stress_pytest_uses_main_worktree_venv_from_linked_worktree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main_repo = dir.path().join("main");
+    let wt = dir.path().join("wt1");
+    let wt_gitdir = main_repo.join(".git/worktrees/wt1");
+    write(&wt_gitdir.join("commondir"), "../..\n");
+    write(
+        &wt.join(".git"),
+        &format!("gitdir: {}\n", wt_gitdir.display()),
+    );
+
+    fake_pytest(&main_repo.join("backend/.venv/bin/pytest"), WITH_PLUGINS, 0);
+    write(
+        &wt.join("backend/pyproject.toml"),
+        "[tool.pytest.ini_options]\n",
+    );
+    write(
+        &wt.join("backend/tests/test_x.py"),
+        "def test_x():\n    pass\n",
+    );
+
+    let (blocking, not_checked) = stress(&wt, &["backend/tests/test_x.py"]);
+    assert!(blocking.is_empty(), "{blocking:?}");
+    assert!(not_checked.is_empty(), "{not_checked:?}");
+
+    let calls = std::fs::read_to_string(main_repo.join("backend/.venv/bin/calls"))
+        .expect("main worktree venv pytest ran");
+    let mut lines = calls.lines();
+    let cwd = std::fs::canonicalize(lines.next().expect("cwd")).expect("canonical cwd");
+    assert_eq!(
+        cwd,
+        std::fs::canonicalize(wt.join("backend")).expect("wt backend")
+    );
+    let argv = lines.next().expect("argv");
+    assert!(argv.contains("--count=3"), "{argv}");
+    assert!(argv.ends_with(" tests/test_x.py"), "{argv}");
+}
+
+#[test]
+fn stress_pytest_falls_back_to_venv_python_when_shebang_is_broken() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_exe(
+        &dir.path().join(".venv/bin/pytest"),
+        "#!/nonexistent/relocated/venv/bin/python\nimport sys\n",
+    );
+    write_exe(
+        &dir.path().join(".venv/bin/python"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = -m ] && [ \"$2\" = pytest ] && [ \"$3\" = --help ]; then echo '{WITH_PLUGINS}'; exit 0; fi\n\
+             echo \"$@\" >> \"$(dirname \"$0\")/calls\"\n\
+             exit 0\n"
+        ),
+    );
+    write(
+        &dir.path().join("tests/test_y.py"),
+        "def test_y():\n    pass\n",
+    );
+
+    let (blocking, not_checked) = stress(dir.path(), &["tests/test_y.py"]);
+    assert!(blocking.is_empty(), "{blocking:?}");
+    assert!(not_checked.is_empty(), "{not_checked:?}");
+
+    let calls = std::fs::read_to_string(dir.path().join(".venv/bin/calls"))
+        .expect("venv python -m pytest ran");
+    assert!(calls.contains("-m pytest"), "{calls}");
+    assert!(calls.contains("--count=3"), "{calls}");
+}
+
+#[test]
+fn stress_pytest_marks_not_checked_when_pyproject_has_no_venv() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join("pyproject.toml"),
+        "[project]\nname = \"demo\"\n",
+    );
+    write(
+        &dir.path().join("tests/test_z.py"),
+        "def test_z():\n    pass\n",
+    );
+
+    let (blocking, not_checked) = stress(dir.path(), &["tests/test_z.py"]);
+    assert!(
+        blocking.is_empty(),
+        "missing venv with pyproject.toml must not block: {blocking:?}"
+    );
+    assert_eq!(not_checked.len(), 1, "{not_checked:?}");
+    assert!(
+        not_checked[0].contains("no project virtualenv found"),
+        "{not_checked:?}"
+    );
+}

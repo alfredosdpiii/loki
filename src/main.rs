@@ -889,8 +889,8 @@ fn render_agy(command: &str, checked: Result<Report, CheckError>) -> (u8, String
 }
 
 /// What `protect` and `hook` print: the JSON report for `--format json`; a failed check's error, or blocking
-/// findings (then advisories and unchecked notes), on stderr with status 2; else the warnings, which a `--harness`
-/// run also hands back as hook context.
+/// findings (then advisories and unchecked notes), on stderr with status 2; else warnings on stderr, which only
+/// `protect --harness` hands back as `additionalContext` (passing `PostToolUse` stays quiet in tool context).
 fn rendered(
     command: &str,
     checked: Result<Report, CheckError>,
@@ -936,14 +936,13 @@ fn rendered(
         return (0, stdout, String::new());
     }
     let text = report.warnings.join("\n");
-    if harness.is_some() {
-        let event = if command == "protect" {
-            "PreToolUse"
-        } else {
-            "PostToolUse"
-        };
-        let context =
-            json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}});
+    if harness.is_some() && command == "protect" {
+        let context = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": text,
+            }
+        });
         stdout.push_str(&format!("{}\n", py::dumps(&context)));
     }
     (0, stdout, format!("{text}\n"))
