@@ -637,6 +637,38 @@ module.exports = {
     let root = dir.path();
     let root_s = root.to_str().unwrap();
 
+    let fake_bin = tempfile::tempdir().expect("fake bin tempdir");
+    let fake_ruff = fake_bin.path().join("ruff");
+    std::fs::write(
+        &fake_ruff,
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--fix" ]; then
+    exit 0
+  fi
+done
+if grep -q 'import os'; then
+  printf '[{"code":"F401","message":"`os` imported but unused","location":{"row":1,"column":8}}]\n'
+  exit 1
+fi
+printf '[]\n'
+exit 0
+"#,
+    )
+    .expect("write fake ruff");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_ruff, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ruff");
+    }
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let fake_path = std::env::join_paths(
+        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&existing_path)),
+    )
+    .expect("join PATH");
+    let fake_path = fake_path.to_str().expect("utf8 PATH");
+
     std::fs::write(
         root.join("app.py"),
         "import os\n\n\ndef ok() -> int:\n    return 1\n",
@@ -649,7 +681,7 @@ module.exports = {
             "tool_name": "Write",
             "tool_input": { "file_path": "app.py" }
         }),
-        &[],
+        &[("PATH", fake_path)],
     );
     let py_err = String::from_utf8_lossy(&py_out.stderr);
     let py_stdout = String::from_utf8_lossy(&py_out.stdout);
