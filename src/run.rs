@@ -172,6 +172,7 @@ fn has_typescript_target(targets: &[PathBuf]) -> bool {
 pub const SHAPE_BLOCK_ENERGY: f64 = 4.5;
 const THRASH_BACKOFF_WINDOW_SECS: u64 = 600;
 const THRASH_BACKOFF_MIN_EDITS: usize = 5;
+pub const MAX_CONSECUTIVE_RULE_STRIKES: usize = 2;
 
 const SLOP_BLOCK_HYGIENE_RULES: [&str; 25] = [
     ": loki/positional-record:",
@@ -226,6 +227,13 @@ fn is_tier2_thrash_demoted(note: &str, recent_edits: &HashMap<String, usize>) ->
             .is_some_and(|&count| count >= THRASH_BACKOFF_MIN_EDITS)
 }
 
+fn is_tier2_strike_demoted(note: &str, strikes: &HashMap<(String, String, String), usize>) -> bool {
+    !is_tier0_note(note)
+        && crate::telemetry::strike_key(note)
+            .and_then(|key| strikes.get(&key))
+            .is_some_and(|&count| count >= MAX_CONSECUTIVE_RULE_STRIKES)
+}
+
 pub(crate) fn git_dir_for(root: &Path) -> Option<PathBuf> {
     let raw = crate::git::git_output(
         root,
@@ -238,11 +246,39 @@ pub(crate) fn git_dir_for(root: &Path) -> Option<PathBuf> {
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
-/// 3-tier adaptive gating for hygiene notes:
-/// - Tier 0 (immutable) always blocks.
-/// - Tier 1/2 rules listed in `rules.warn` demote to warnings.
-/// - Tier 2 structural rules auto-demote to warnings when the file has `>= 5` recent edits in the
-///   last 10 minutes.
+#[derive(Default)]
+struct StageSink {
+    messages: Vec<String>,
+    warnings: Vec<String>,
+    strike_demoted: Vec<String>,
+}
+
+fn partition_hygiene_notes_with(
+    notes: Vec<String>,
+    block_slop: bool,
+    warn_rules: &[String],
+    is_demoted: impl Fn(&str) -> bool,
+    sink: &mut StageSink,
+) {
+    for note in notes {
+        if is_tier0_note(&note) {
+            sink.messages.push(note);
+        } else if is_demoted_in_config(&note, warn_rules) {
+            sink.warnings.push(note);
+        } else if block_slop && hygiene_rule_blocks(&note) {
+            if is_demoted(&note) {
+                sink.strike_demoted.push(note.clone());
+                sink.warnings.push(note);
+            } else {
+                sink.messages.push(note);
+            }
+        } else {
+            sink.warnings.push(note);
+        }
+    }
+}
+
+/// 3-tier adaptive gating for hygiene notes (legacy edit-count signature kept for callers/tests).
 pub fn partition_hygiene_notes_adaptive(
     notes: Vec<String>,
     block_slop: bool,
@@ -251,21 +287,32 @@ pub fn partition_hygiene_notes_adaptive(
     messages: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) {
-    for note in notes {
-        if is_tier0_note(&note) {
-            messages.push(note);
-        } else if is_demoted_in_config(&note, warn_rules) {
-            warnings.push(note);
-        } else if block_slop && hygiene_rule_blocks(&note) {
-            if is_tier2_thrash_demoted(&note, recent_edits) {
-                warnings.push(note);
-            } else {
-                messages.push(note);
-            }
-        } else {
-            warnings.push(note);
-        }
-    }
+    let mut sink = StageSink::default();
+    partition_hygiene_notes_with(
+        notes,
+        block_slop,
+        warn_rules,
+        |note| is_tier2_thrash_demoted(note, recent_edits),
+        &mut sink,
+    );
+    messages.extend(sink.messages);
+    warnings.extend(sink.warnings);
+}
+
+fn partition_hygiene_notes_by_strikes(
+    notes: Vec<String>,
+    block_slop: bool,
+    warn_rules: &[String],
+    strikes: &HashMap<(String, String, String), usize>,
+    sink: &mut StageSink,
+) {
+    partition_hygiene_notes_with(
+        notes,
+        block_slop,
+        warn_rules,
+        |note| is_tier2_strike_demoted(note, strikes),
+        sink,
+    );
 }
 
 fn parse_leading_usize(text: &str) -> Option<usize> {
@@ -394,7 +441,6 @@ fn collect_file_hygiene(
         crate::hdc_clone::find_hdc_clones(rel, after),
         |prev| crate::hdc_clone::find_hdc_clones(rel, prev),
     ));
-    warnings.extend(crate::scope_ssm::check_scope_ssm_shadow(rel, after));
     warnings.extend(net_new_structural(
         before,
         crate::verifier_lock::check_mdl_boilerplate(rel, after),
@@ -483,8 +529,8 @@ fn collect_written_hygiene(
     root: &Path,
     config: &Config,
     targets: &[PathBuf],
-    messages: &mut Vec<String>,
-    warnings: &mut Vec<String>,
+    strikes: &HashMap<(String, String, String), usize>,
+    sink: &mut StageSink,
 ) -> Result<(), CheckError> {
     let env_level = std::env::var(crate::hygiene::HYGIENE_ENV).ok();
     let level = crate::hygiene::level(env_level.as_deref(), config);
@@ -504,25 +550,21 @@ fn collect_written_hygiene(
     }
     let block_shape = config::slop_block(config).map_err(CheckError::Value)?;
     let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
-    let recent_edits = git_dir_for(root)
-        .as_deref()
-        .map(|gd| crate::telemetry::recent_edit_counts(gd, THRASH_BACKOFF_WINDOW_SECS))
-        .unwrap_or_default();
     let mut notes = crate::hygiene::written(root, &relatives, level);
     for rel in &relatives {
         if let Ok(after) = std::fs::read_to_string(root.join(rel)) {
             let before = crate::git::head_text(root, rel, crate::proc::Deadline::hook()).ok();
-            collect_file_hygiene(root, rel, before.as_deref(), &after, &mut notes, warnings);
+            collect_file_hygiene(
+                root,
+                rel,
+                before.as_deref(),
+                &after,
+                &mut notes,
+                &mut sink.warnings,
+            );
         }
     }
-    partition_hygiene_notes_adaptive(
-        notes,
-        block_shape,
-        &warn_rules,
-        &recent_edits,
-        messages,
-        warnings,
-    );
+    partition_hygiene_notes_by_strikes(notes, block_shape, &warn_rules, strikes, sink);
     Ok(())
 }
 
@@ -531,8 +573,8 @@ fn collect_written_slop(
     config: &Config,
     targets: &[PathBuf],
     deadline: crate::proc::Deadline,
-    messages: &mut Vec<String>,
-    warnings: &mut Vec<String>,
+    strikes: &HashMap<(String, String, String), usize>,
+    sink: &mut StageSink,
 ) -> Result<(), CheckError> {
     let excludes = config::slop_excludes(config).map_err(CheckError::Value)?;
     let notes = match crate::slop::written_slop_with(root, targets, &excludes, deadline) {
@@ -543,22 +585,18 @@ fn collect_written_slop(
         Err(other) => return Err(other),
     };
     if !config::slop_block(config).map_err(CheckError::Value)? {
-        warnings.extend(notes);
+        sink.warnings.extend(notes);
         return Ok(());
     }
     let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
-    let recent_edits = git_dir_for(root)
-        .as_deref()
-        .map(|gd| crate::telemetry::recent_edit_counts(gd, THRASH_BACKOFF_WINDOW_SECS))
-        .unwrap_or_default();
     for note in notes {
-        if note.contains("NOT CHECKED")
-            || is_demoted_in_config(&note, &warn_rules)
-            || is_tier2_thrash_demoted(&note, &recent_edits)
-        {
-            warnings.push(note);
+        if note.contains("NOT CHECKED") || is_demoted_in_config(&note, &warn_rules) {
+            sink.warnings.push(note);
+        } else if is_tier2_strike_demoted(&note, strikes) {
+            sink.strike_demoted.push(note.clone());
+            sink.warnings.push(note);
         } else {
-            messages.push(note);
+            sink.messages.push(note);
         }
     }
     Ok(())
@@ -584,37 +622,33 @@ fn check_targets(
 }
 
 struct StageOut {
-    messages: Result<Vec<String>, CheckError>,
-    warnings: Vec<String>,
+    result: Result<StageSink, CheckError>,
     evidence: Option<crate::evidence::Evidence>,
 }
 
 fn run_stage(
     recording: bool,
-    f: impl FnOnce(&mut Vec<String>) -> Result<Vec<String>, CheckError>,
+    f: impl FnOnce(&mut StageSink) -> Result<(), CheckError>,
 ) -> StageOut {
     if recording {
         crate::evidence::start();
     }
-    let mut warnings = Vec::new();
-    let messages = f(&mut warnings);
+    let mut sink = StageSink::default();
+    let result = f(&mut sink).map(|()| sink);
     StageOut {
-        messages,
-        warnings,
+        result,
         evidence: crate::evidence::take(),
     }
 }
 
-fn apply_stage(
-    out: StageOut,
-    messages: &mut Vec<String>,
-    warnings: &mut Vec<String>,
-) -> Result<(), CheckError> {
+fn apply_stage(out: StageOut, sink: &mut StageSink) -> Result<(), CheckError> {
     if let Some(ev) = out.evidence {
         crate::evidence::merge(ev);
     }
-    warnings.extend(out.warnings);
-    messages.extend(out.messages?);
+    let stage = out.result?;
+    sink.warnings.extend(stage.warnings);
+    sink.strike_demoted.extend(stage.strike_demoted);
+    sink.messages.extend(stage.messages);
     Ok(())
 }
 
@@ -624,36 +658,41 @@ fn run_parallel_hook_checks(
     targets: &[PathBuf],
     python: Option<&str>,
     deadline: crate::proc::Deadline,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<String>, CheckError> {
+    strikes: &HashMap<(String, String, String), usize>,
+    sink: &mut StageSink,
+) -> Result<(), CheckError> {
     let recording = crate::evidence::active();
     let run_ts = has_typescript_target(targets);
     let ts_deadline = deadline.capped(12.0);
     let stages = std::thread::scope(|s| {
         let ts = run_ts.then(|| {
             s.spawn(move || {
-                run_stage(recording, |w| {
-                    crate::typescript::typescript_findings(root, config, ts_deadline, w)
+                run_stage(recording, |out| {
+                    out.messages = crate::typescript::typescript_findings(
+                        root,
+                        config,
+                        ts_deadline,
+                        &mut out.warnings,
+                    )?;
+                    Ok(())
                 })
             })
         });
         let slop = s.spawn(move || {
-            run_stage(recording, |w| {
-                let mut m = Vec::new();
-                collect_written_slop(root, config, targets, deadline, &mut m, w)?;
-                Ok(m)
+            run_stage(recording, |out| {
+                collect_written_slop(root, config, targets, deadline, strikes, out)
             })
         });
         let hyg = s.spawn(move || {
-            run_stage(recording, |w| {
-                let mut m = Vec::new();
-                collect_written_hygiene(root, config, targets, &mut m, w)?;
-                Ok(m)
+            run_stage(recording, |out| {
+                collect_written_hygiene(root, config, targets, strikes, out)
             })
         });
         let tgt = s.spawn(move || {
-            run_stage(recording, |w| {
-                check_targets(root, config, targets, python, deadline, w)
+            run_stage(recording, |out| {
+                out.messages =
+                    check_targets(root, config, targets, python, deadline, &mut out.warnings)?;
+                Ok(())
             })
         });
         [
@@ -663,11 +702,10 @@ fn run_parallel_hook_checks(
             Some(tgt.join().expect("targets hook thread")),
         ]
     });
-    let mut messages = Vec::new();
     for stage in stages.into_iter().flatten() {
-        apply_stage(stage, &mut messages, warnings)?;
+        apply_stage(stage, sink)?;
     }
-    Ok(messages)
+    Ok(())
 }
 
 fn maybe_generated_cache(path: &str) -> bool {
@@ -818,10 +856,12 @@ fn defer_hook_obligations(
     gd: &Path,
     rels: &[String],
     messages: &mut Vec<String>,
+    strike_demoted: &[String],
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let mut ledger = crate::obligations::ObligationLedger::load(gd);
     if messages.is_empty()
+        && strike_demoted.is_empty()
         && !rels
             .iter()
             .any(|r| ledger.open.iter().any(|o| o.file == *r))
@@ -850,15 +890,23 @@ fn defer_hook_obligations(
         }
         messages.extend(rest);
     }
+    let primary = rels.first().map_or("", String::as_str);
+    for note in strike_demoted {
+        let file = crate::settle::parse_site(note)
+            .map(|(f, _, _)| f)
+            .unwrap_or(primary);
+        ledger.record_deferred(file, std::slice::from_ref(note));
+    }
     let _ = ledger.save(gd);
     aged_out
 }
 
 fn record_hook_telemetry(
     gd: &Path,
-    checked_paths: &[String],
+    rel_targets: &[String],
     messages: &[String],
     warnings: &[String],
+    strike_demoted: &[String],
 ) {
     crate::telemetry::record_notes_with_stage(gd, messages, "hook", "blocked");
     let adv: Vec<String> = warnings
@@ -867,8 +915,8 @@ fn record_hook_telemetry(
         .cloned()
         .collect();
     crate::telemetry::record_notes_with_stage(gd, &adv, "hook", "warned");
-    if messages.is_empty() {
-        crate::telemetry::record_clean(gd, "hook", checked_paths);
+    if messages.is_empty() && strike_demoted.is_empty() {
+        crate::telemetry::record_clean(gd, "hook", rel_targets);
     }
 }
 
@@ -896,17 +944,11 @@ pub fn hook_violations(
         .collect();
     let git_dir = git_dir_for(root);
     let rel_targets: Vec<String> = targets.iter().map(|t| relative_posix(root, t)).collect();
-    let round = git_dir
+    let strikes = git_dir
         .as_deref()
-        .map(|gd| crate::telemetry::recent_edit_counts(gd, THRASH_BACKOFF_WINDOW_SECS))
-        .map_or(0, |edits| {
-            rel_targets
-                .iter()
-                .chain(checked_paths.iter())
-                .filter_map(|p| edits.get(p).copied())
-                .max()
-                .unwrap_or(0) as u32
-        });
+        .map(|gd| crate::telemetry::recent_blocked_strikes(gd, THRASH_BACKOFF_WINDOW_SECS))
+        .unwrap_or_default();
+    let mut strike_demoted = Vec::new();
     let mut tier0_security = collect_written_tier0_security(root, &targets, deadline);
     messages.extend(crate::hook::write_guardrail_violations(
         &targets,
@@ -917,9 +959,13 @@ pub fn hook_violations(
     )?);
     if messages.is_empty() {
         crate::hook::self_heal_python_files(root, &targets, deadline);
-        messages.extend(run_parallel_hook_checks(
-            root, config, &targets, python, deadline, warnings,
-        )?);
+        let mut sink = StageSink::default();
+        run_parallel_hook_checks(
+            root, config, &targets, python, deadline, &strikes, &mut sink,
+        )?;
+        warnings.extend(sink.warnings);
+        strike_demoted.extend(sink.strike_demoted);
+        messages.extend(sink.messages);
     }
     let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
     if !warn_rules.is_empty() {
@@ -935,10 +981,20 @@ pub fn hook_violations(
     }
     let aged_out = git_dir
         .as_deref()
-        .map(|gd| defer_hook_obligations(gd, &rel_targets, &mut messages, warnings))
+        .map(|gd| {
+            defer_hook_obligations(gd, &rel_targets, &mut messages, &strike_demoted, warnings)
+        })
         .unwrap_or_default();
     if !messages.is_empty() {
-        let settled = crate::settle::net(&messages, round);
+        let edit_round = messages
+            .iter()
+            .filter(|m| !is_tier0_note(m))
+            .filter_map(|m| {
+                crate::telemetry::strike_key(m).and_then(|key| strikes.get(&key).copied())
+            })
+            .max()
+            .unwrap_or(0) as u32;
+        let settled = crate::settle::net(&messages, edit_round);
         warnings.extend(settled.advisory);
         messages = settled.blocking;
     }
@@ -963,7 +1019,7 @@ pub fn hook_violations(
                 warnings.push(reg);
             }
         }
-        record_hook_telemetry(gd, &checked_paths, &messages, warnings);
+        record_hook_telemetry(gd, &rel_targets, &messages, warnings, &strike_demoted);
     }
     Ok(messages)
 }

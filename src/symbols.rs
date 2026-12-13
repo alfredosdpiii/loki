@@ -274,6 +274,16 @@ fn load_or_build_index(root: &Path) -> BTreeMap<String, Vec<SymbolEntry>> {
     build_symbol_index(root)
 }
 
+/// Returns true iff `relative` exists on disk under `root` and currently defines `symbol`.
+pub fn file_defines_symbol(root: &Path, relative: &str, symbol: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(root.join(relative)) else {
+        return false;
+    };
+    extract_file_symbols(relative, &content)
+        .iter()
+        .any(|(name, _)| name == symbol)
+}
+
 /// Flags newly defined top-level helpers that duplicate an exported symbol in another file.
 pub fn check_duplicate_symbols(
     root: &Path,
@@ -305,10 +315,11 @@ pub fn check_duplicate_symbols(
         let Some(entries) = index.get(&name) else {
             continue;
         };
-        let Some(existing) = entries
-            .iter()
-            .find(|entry| entry.file != relative && entry.lang == lang)
-        else {
+        let Some(existing) = entries.iter().find(|entry| {
+            entry.file != relative
+                && entry.lang == lang
+                && file_defines_symbol(root, &entry.file, &name)
+        }) else {
             continue;
         };
         let loc = format!("{}:{}", existing.file, existing.line);
@@ -335,6 +346,11 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir_all(root.join(".loki")).unwrap();
         std::fs::create_dir_all(root.join("src/utils")).unwrap();
+        std::fs::write(
+            root.join("src/utils/retry.py"),
+            "def retry_with_backoff(fn, attempts=3):\n    return fn()\n",
+        )
+        .unwrap();
 
         let mut index = BTreeMap::new();
         index.insert(
@@ -355,5 +371,35 @@ mod tests {
 
         // Editing the original file itself does not self-flag.
         assert!(check_duplicate_symbols(root, "src/utils/retry.py", "", after).is_empty());
+    }
+
+    #[test]
+    fn stale_cache_after_symbol_move_does_not_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".loki")).unwrap();
+        std::fs::write(
+            root.join("backup_scheduler.py"),
+            "from strategies import Strategy\n",
+        )
+        .unwrap();
+
+        let mut index = BTreeMap::new();
+        index.insert(
+            "Strategy".to_string(),
+            vec![SymbolEntry {
+                file: "backup_scheduler.py".into(),
+                line: 123,
+                lang: "python".into(),
+            }],
+        );
+        std::fs::write(root.join(".loki/symbols.json"), serialize_index(&index)).unwrap();
+
+        let after = "class Strategy:\n    pass\n";
+        let hits = check_duplicate_symbols(root, "strategies.py", "", after);
+        assert!(
+            hits.is_empty(),
+            "stale symbols.json entry after move should not flag: {hits:?}"
+        );
     }
 }

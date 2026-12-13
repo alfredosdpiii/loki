@@ -6,7 +6,7 @@ use crate::rules::Finding;
 use crate::text::{
     Re, Text, closing_quote, expression_end, mask_javascript, matching_close, split_arguments,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 macro_rules! re {
@@ -292,8 +292,8 @@ re!(
     r"([\w$.]+(?:\([^()]*\))?|`[^`]*`)\s*(?:===?|!==?)\s*([\w$.]+(?:\([^()]*\))?|`[^`]*`)"
 );
 re!(
-    SECRET_SIDE,
-    r"(?i)\.digest\(|(?:signature|hmac|digest)[\w$]*$"
+    JS_ASSIGN,
+    r"(?:^|[;\n])\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)"
 );
 re!(LENGTH_SIDE, r"\.length$");
 re!(
@@ -301,7 +301,141 @@ re!(
     r"^(?:null|undefined|true|false|\d+|[\w$.]*\.length)$"
 );
 
+fn js_split_ident_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for part in ident.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = part.chars().collect();
+        let mut start = 0usize;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let curr = chars[i];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            let boundary = (curr.is_ascii_uppercase() && !prev.is_ascii_uppercase())
+                || (curr.is_ascii_uppercase() && prev.is_ascii_uppercase() && next_lower);
+            if boundary {
+                words.push(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                );
+                start = i;
+            }
+        }
+        words.push(
+            chars[start..]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase(),
+        );
+    }
+    words
+}
+
+fn is_js_secret_ident(name: &str) -> bool {
+    let words = js_split_ident_words(name);
+    words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "secret"
+                | "token"
+                | "apikey"
+                | "password"
+                | "passwd"
+                | "hmac"
+                | "mac"
+                | "signature"
+                | "sig"
+                | "jwt"
+                | "bearer"
+                | "webhook"
+                | "auth"
+                | "credential"
+                | "credentials"
+        )
+    }) || words
+        .windows(2)
+        .any(|pair| pair[0] == "api" && pair[1] == "key")
+}
+
+fn is_js_hmac_ident(name: &str) -> bool {
+    js_split_ident_words(name)
+        .iter()
+        .any(|w| matches!(w.as_str(), "hmac" | "mac"))
+}
+
+fn js_contains_ident(haystack: &str, ident: &str) -> bool {
+    haystack
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .any(|tok| tok == ident)
+}
+
+fn collect_js_derived_hmacs(masked: &Text) -> HashSet<String> {
+    let mut derived: HashSet<String> = HashSet::new();
+    for found in JS_ASSIGN.iter(masked) {
+        let Some(name) = found.group(masked, 1) else {
+            continue;
+        };
+        let Some(rhs) = found.group(masked, 2) else {
+            continue;
+        };
+        let is_hmac_rhs = rhs.contains("createHmac(")
+            || (rhs.contains(".digest(") && derived.iter().any(|v| js_contains_ident(rhs, v)));
+        if is_hmac_rhs {
+            derived.insert(name.to_string());
+        }
+    }
+    derived
+}
+
+fn is_js_digest_hmac(
+    before_digest: &str,
+    is_lhs: bool,
+    masked: &Text,
+    match_start: usize,
+    derived_hmacs: &HashSet<String>,
+) -> bool {
+    let recv_ident = before_digest.rsplit('.').next().unwrap_or("");
+    if derived_hmacs.contains(recv_ident) || is_js_hmac_ident(recv_ident) {
+        return true;
+    }
+    if !is_lhs {
+        return false;
+    }
+    let prefix = masked.sl(0, match_start);
+    let expr = prefix
+        .rsplit([';', '\n', '{', '='])
+        .next()
+        .unwrap_or(prefix);
+    expr.contains("createHmac(") || derived_hmacs.iter().any(|v| js_contains_ident(expr, v))
+}
+
+fn is_js_secret_side(
+    side: &str,
+    is_lhs: bool,
+    masked: &Text,
+    match_start: usize,
+    derived_hmacs: &HashSet<String>,
+) -> bool {
+    if LENGTH_SIDE.is_match(side) {
+        return false;
+    }
+    if side.contains("createHmac(") {
+        return true;
+    }
+    if let Some((before_digest, _)) = side.split_once(".digest(") {
+        return is_js_digest_hmac(before_digest, is_lhs, masked, match_start, derived_hmacs);
+    }
+    let callee = side.split('(').next().unwrap_or(side);
+    let final_ident = callee.rsplit('.').next().unwrap_or(callee);
+    derived_hmacs.contains(final_ident) || is_js_secret_ident(final_ident)
+}
+
 fn js_compare_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
+    let derived_hmacs = collect_js_derived_hmacs(masked);
     for found in COMPARE.iter(masked) {
         let sides = [
             found.group(masked, 1).unwrap_or(""),
@@ -312,9 +446,8 @@ fn js_compare_rules(text: &Text, masked: &Text, findings: &mut Vec<Finding>) {
         {
             continue;
         }
-        let secret = sides
-            .iter()
-            .any(|side| SECRET_SIDE.is_match(side) && !LENGTH_SIDE.is_match(side));
+        let secret = is_js_secret_side(sides[0], true, masked, found.start(), &derived_hmacs)
+            || is_js_secret_side(sides[1], false, masked, found.start(), &derived_hmacs);
         if secret && !sides.iter().any(|side| CONSTANT_SIDE.is_match(side)) {
             findings.push((
                 "loki/timing-compare",

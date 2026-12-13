@@ -163,6 +163,45 @@ impl ObligationLedger {
         verdict
     }
 
+    /// Records externally-deferred findings (such as strike-demoted Tier 2 structural rules)
+    /// as open obligations so they surface at the Stop / pre-PR boundary.
+    pub fn record_deferred(&mut self, file: &str, findings: &[String]) {
+        let edit_num = self.file_edits.get(file).copied().unwrap_or(1);
+        for note in findings {
+            let (note_file, rule) = parse_site(note)
+                .map(|(f, _, r)| (f, r))
+                .unwrap_or((file, "loki/deferred"));
+            let already_open = self
+                .open
+                .iter()
+                .any(|ob| ob.file == note_file && ob.rule == rule && ob.message == *note);
+            if !already_open {
+                self.open.push(Obligation {
+                    file: note_file.to_string(),
+                    rule: rule.to_string(),
+                    message: note.clone(),
+                    opened_edit: edit_num,
+                });
+            }
+        }
+    }
+
+    /// Drops open `loki/duplicate-symbol` obligations whose symbol no longer exists in both files.
+    pub fn prune_resolved_duplicate_symbols(&mut self, root: &Path) -> bool {
+        let before = self.open.len();
+        self.open.retain(|ob| {
+            if ob.rule != "loki/duplicate-symbol" {
+                return true;
+            }
+            let Some((symbol, other_file)) = parse_duplicate_symbol_target(&ob.message) else {
+                return true;
+            };
+            crate::symbols::file_defines_symbol(root, &ob.file, symbol)
+                && crate::symbols::file_defines_symbol(root, other_file, symbol)
+        });
+        self.open.len() < before
+    }
+
     /// Commit / Stop-gate check: returns all open obligations as blocking diagnostics.
     pub fn commit_blockers(&self) -> Vec<String> {
         self.open
@@ -170,6 +209,23 @@ impl ObligationLedger {
             .map(|ob| format!("{} | unresolved deferred obligation", ob.message))
             .collect()
     }
+}
+
+fn parse_duplicate_symbol_target(message: &str) -> Option<(&str, &str)> {
+    let sym_prefix = "redefines `";
+    let sym_start = message.find(sym_prefix)? + sym_prefix.len();
+    let sym_rest = &message[sym_start..];
+    let symbol = &sym_rest[..sym_rest.find('`')?];
+
+    let other_prefix = "already at `";
+    let other_start = message.find(other_prefix)? + other_prefix.len();
+    let other_rest = &message[other_start..];
+    let other_file = &other_rest[..other_rest.find(':')?];
+
+    if symbol.is_empty() || other_file.is_empty() {
+        return None;
+    }
+    Some((symbol, other_file))
 }
 
 #[cfg(test)]
@@ -244,5 +300,55 @@ mod tests {
         );
         assert!(rs_verdict.deny.is_empty());
         assert_eq!(ledger.commit_blockers().len(), 5);
+    }
+
+    #[test]
+    fn records_strike_demoted_obligations_for_stop_and_pre_pr() {
+        let mut ledger = ObligationLedger::default();
+        let note = "complex.py:1: loki/slop-complexity: CC=16 on `dispatch`".to_string();
+        ledger.record_deferred("complex.py", std::slice::from_ref(&note));
+        ledger.record_deferred("complex.py", std::slice::from_ref(&note));
+        assert_eq!(ledger.open.len(), 1, "duplicate deferred note must dedupe");
+        assert_eq!(ledger.open[0].rule, "loki/slop-complexity");
+        assert_eq!(ledger.commit_blockers().len(), 1);
+        assert!(ledger.commit_blockers()[0].contains("loki/slop-complexity"));
+    }
+
+    #[test]
+    fn prunes_resolved_duplicate_symbol_and_retains_live_duplicate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("strategies.py"),
+            "class Strategy:\n    pass\n\ndef retry_with_backoff():\n    pass\n",
+        )
+        .expect("write strategies.py");
+        std::fs::write(
+            root.join("backup_scheduler.py"),
+            "from strategies import Strategy\n\ndef retry_with_backoff():\n    pass\n",
+        )
+        .expect("write backup_scheduler.py");
+
+        let mut ledger = ObligationLedger::default();
+        let moved_note = "strategies.py:1: loki/duplicate-symbol: redefines `Strategy` (already at `backup_scheduler.py:123`); import and reuse `backup_scheduler.py`".to_string();
+        let live_note = "strategies.py:4: loki/duplicate-symbol: redefines `retry_with_backoff` (already at `backup_scheduler.py:3`); import and reuse `backup_scheduler.py`".to_string();
+        ledger.record_deferred("strategies.py", &[moved_note, live_note.clone()]);
+        assert_eq!(ledger.open.len(), 2);
+
+        assert!(
+            ledger.prune_resolved_duplicate_symbols(root),
+            "should prune resolved Strategy duplicate-symbol obligation"
+        );
+        assert_eq!(
+            ledger.open.len(),
+            1,
+            "live duplicate symbol must be retained: {:?}",
+            ledger.open
+        );
+        assert_eq!(ledger.open[0].message, live_note);
+        assert!(
+            !ledger.prune_resolved_duplicate_symbols(root),
+            "second prune should be a no-op"
+        );
     }
 }

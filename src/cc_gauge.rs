@@ -18,7 +18,9 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 const TRANSPARENT_CUT_THRESHOLD: usize = 3;
+const TRANSPARENT_PUBLIC_CUT_THRESHOLD: usize = 4;
 const TRANSPARENT_MICRO_SLOC: usize = 6;
+const TRANSPARENT_TABLE_SLOC: usize = 8;
 const CONTEXT_BAG_READ_THRESHOLD: usize = 4;
 const MAX_GAUGE_SIBLINGS: usize = 32;
 pub const DEFAULT_GAUGE_CC_LIMIT: usize = 12;
@@ -104,11 +106,43 @@ static RUST_DECISION_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\bif\b|\bwhile\b|\bfor\b|\bloop\b|=>|&&|\|\|").ok());
 
 static TS_DECISION_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\bif\b|\bfor\b|\bwhile\b|\bcase\b|\bcatch\b|&&|\|\||\?\?").ok());
+    LazyLock::new(|| Regex::new(r"\bif\b|\bfor\b|\bwhile\b|\bcase\b|\bcatch\b|&&|\|\|").ok());
 
 static FLAT_BRACE_IF_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^(?:\}\s*else\s+|else\s+)?if\s+\(?([A-Za-z_][A-Za-z0-9_.]*)\s*===?").ok()
 });
+
+static GO_ERR_NOT_NIL_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\berr\b\s*!=\s*nil\b").ok());
+
+static PY_TABLE_BIND_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:self|cls)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*([\{\[\(])")
+        .ok()
+});
+
+static TS_TABLE_BIND_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)(?:^|[;\s])(export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;\{]+)?=\s*([\{\[])",
+    )
+    .ok()
+});
+
+static RUST_TABLE_BIND_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)(?:^|[;\s])(pub(?:\s*\([^)]*\))?\s+)?(?:const|static|let(?:\s+mut)?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*(?:&\s*)?(?:vec!\s*)?\[",
+    )
+    .ok()
+});
+
+static GO_TABLE_BIND_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)(?:^|[;\s])(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:(?:\[[^\]]*\]|map\[[^\]]*\])[^{;=\n]+)?(?::=|=)\s*(?:map\[[^\]]*\]|\[[^\]]*\])[^{;=\n]*\{",
+    )
+    .ok()
+});
+
+static IDENT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b").ok());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GaugeLang {
@@ -143,6 +177,24 @@ pub struct GaugeFn {
     pub transparent: bool,
     pub effective_cc: usize,
     pub folded_callees: Vec<String>,
+    pub dummy_table_params: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BumpyRoadReport {
+    pub name: String,
+    pub line: usize,
+    pub bumps: usize,
+    pub max_depth: usize,
+    pub bumpy_road_count: usize,
+}
+
+impl BumpyRoadReport {
+    /// Returns true when the function crosses the Bumpy Road threshold:
+    /// `(bumps >= 2 && max_depth >= 3) || (bumps >= 3 && max_depth >= 2)`.
+    pub fn is_bumpy(&self) -> bool {
+        (self.bumps >= 2 && self.max_depth >= 3) || (self.bumps >= 3 && self.max_depth >= 2)
+    }
 }
 
 struct ParsedFn {
@@ -158,6 +210,12 @@ struct ParsedFn {
     cut: usize,
     raw_calls: Vec<(Option<String>, String)>,
     callees: BTreeSet<String>,
+    unused_params: Vec<String>,
+    table_bound: bool,
+    has_external_table_ref: bool,
+    body_text: String,
+    bumps: usize,
+    max_depth: usize,
 }
 
 struct BraceBounds {
@@ -533,14 +591,109 @@ fn measure_body_cc(cleaned_lines: &[String]) -> (usize, usize) {
         }
     }
 
-    let max_flat_if = subject_counts.values().copied().max().unwrap_or(0);
-    let flat_dispatch = max_flat_if.max(case_arms);
-    let adjusted = if flat_dispatch >= 4 {
-        raw_cc.saturating_sub(flat_dispatch - 1).max(1)
-    } else {
-        raw_cc
-    };
+    let flat_if_discount: usize = subject_counts
+        .values()
+        .filter(|&&arms| arms >= 2)
+        .map(|&arms| arms - 1)
+        .sum();
+    let case_discount = case_arms.saturating_sub(1);
+    let discount = flat_if_discount + case_discount;
+    let adjusted = raw_cc.saturating_sub(discount).max(1);
     (raw_cc, adjusted)
+}
+
+fn body_contains_ident(body: &str, ident: &str) -> bool {
+    if ident.is_empty() || ident == "_" {
+        return false;
+    }
+    let bytes = body.as_bytes();
+    let needle = ident.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = body.get(pos..).and_then(|s| s.find(ident)) {
+        let idx = pos + rel;
+        if is_word_boundary(bytes, idx, needle) && !preceded_by_dot(bytes, idx) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+fn find_unused_params(body: &str, params: &BTreeSet<String>) -> Vec<String> {
+    params
+        .iter()
+        .filter(|param| !body_contains_ident(body, param))
+        .cloned()
+        .collect()
+}
+
+enum PyLineRole {
+    NestedScope,
+    Continuation,
+    MatchCase,
+    CfStarter,
+    Other,
+}
+
+fn classify_py_line(trimmed: &str) -> PyLineRole {
+    const NESTED: &[&str] = &["def ", "async def ", "class "];
+    const CONT: &[&str] = &[
+        "elif ", "else:", "else ", "except:", "except ", "finally:", "finally ",
+    ];
+    const STARTER: &[&str] = &[
+        "if ",
+        "for ",
+        "async for ",
+        "while ",
+        "try:",
+        "try ",
+        "with ",
+        "async with ",
+        "match ",
+    ];
+    if NESTED.iter().any(|p| trimmed.starts_with(p)) {
+        PyLineRole::NestedScope
+    } else if CONT.iter().any(|p| trimmed.starts_with(p)) {
+        PyLineRole::Continuation
+    } else if trimmed.starts_with("case ") && trimmed.ends_with(':') {
+        PyLineRole::MatchCase
+    } else if STARTER.iter().any(|p| trimmed.starts_with(p)) {
+        PyLineRole::CfStarter
+    } else {
+        PyLineRole::Other
+    }
+}
+
+fn measure_py_bumpy_road(body: &[&str], cleaned: &[String]) -> (usize, usize) {
+    let mut cf_stack: Vec<usize> = Vec::new();
+    let mut skip_indent: Option<usize> = None;
+    let mut bumps = 0usize;
+    let mut max_depth = 0usize;
+
+    for (raw_line, cleaned_line) in body.iter().zip(cleaned.iter()) {
+        let trimmed = cleaned_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = indent_width(raw_line);
+        if skip_indent.is_some_and(|lim| indent > lim) {
+            continue;
+        }
+        skip_indent = None;
+        match classify_py_line(trimmed) {
+            PyLineRole::NestedScope => skip_indent = Some(indent),
+            PyLineRole::Continuation => cf_stack.retain(|&top| top <= indent),
+            PyLineRole::MatchCase => {}
+            PyLineRole::CfStarter => {
+                cf_stack.retain(|&top| top < indent);
+                cf_stack.push(indent);
+                max_depth = max_depth.max(cf_stack.len());
+                bumps += usize::from(cf_stack.len() == 2);
+            }
+            PyLineRole::Other => cf_stack.retain(|&top| top < indent),
+        }
+    }
+    (bumps, max_depth)
 }
 
 fn collect_raw_calls(cleaned_lines: &[String]) -> Vec<(Option<String>, String)> {
@@ -654,6 +807,9 @@ fn build_parsed_fn(
     let body = &lines[body_start..find_block_end(lines, body_start, def_indent)];
     let cleaned = strip_strings_and_comments(body);
     let (raw_cc, dispatch_adjusted_cc) = measure_body_cc(&cleaned);
+    let (base_cut, param_names) = count_cut_and_params(&header);
+    let body_text = cleaned.join("\n");
+    let (bumps, max_depth) = measure_py_bumpy_road(body, &cleaned);
 
     ParsedFn {
         is_public: !short_fn_name(&name).starts_with('_'),
@@ -665,12 +821,15 @@ fn build_parsed_fn(
         sloc: count_body_sloc(body),
         raw_cc,
         dispatch_adjusted_cc,
-        cut: {
-            let (base_cut, param_names) = count_cut_and_params(&header);
-            base_cut + context_bag_cut_penalty(body, &param_names)
-        },
+        cut: base_cut + context_bag_cut_penalty(body, &param_names),
         raw_calls: collect_raw_calls(&cleaned),
         callees: BTreeSet::new(),
+        unused_params: find_unused_params(&body_text, &param_names),
+        table_bound: false,
+        has_external_table_ref: false,
+        body_text,
+        bumps,
+        max_depth,
     }
 }
 
@@ -1206,7 +1365,7 @@ fn parse_go_params(params_raw: &str) -> (usize, BTreeSet<String>) {
             inherited_bool = true;
         }
         cut += 1 + 2 * usize::from(inherited_bool);
-        if first != "_"
+        if !first.is_empty()
             && first
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -1492,7 +1651,7 @@ fn switch_discount_at_pos(bytes: &[u8], idx: usize, is_rust: bool) -> usize {
         return 0;
     };
     let arms = count_arms_inside_brace(bytes, open, is_rust);
-    if arms >= 4 { arms - 1 } else { 0 }
+    arms.saturating_sub(1)
 }
 
 fn count_shallow_switch_arms(body_masked: &str, is_rust: bool) -> usize {
@@ -1533,9 +1692,98 @@ fn count_shallow_flat_if_discount(body_masked: &str) -> usize {
     }
     counts
         .into_values()
-        .filter(|&arms| arms >= 4)
+        .filter(|&arms| arms >= 2)
         .map(|arms| arms - 1)
         .sum()
+}
+
+fn find_matching_byte_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    for (offset, &byte) in bytes.get(open + 1..)?.iter().enumerate() {
+        if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open + 1 + offset);
+            }
+        }
+    }
+    None
+}
+
+fn is_single_return_block(inner: &str) -> bool {
+    let mut lines = inner.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(only) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() || only.contains(';') || only.contains('{') {
+        return false;
+    }
+    only == "return" || only.starts_with("return ") || only.starts_with("return\t")
+}
+
+fn find_go_if_brace(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut semis = 0usize;
+    for (offset, &byte) in bytes[start..].iter().enumerate() {
+        match byte {
+            b'(' | b'[' => paren += 1,
+            b')' | b']' => paren = paren.saturating_sub(1),
+            b'{' if paren == 0 => return Some(start + offset),
+            b';' if paren == 0 => {
+                semis += 1;
+                if semis > 1 {
+                    return None;
+                }
+            }
+            b'}' if paren == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn go_err_guard_open_brace(body_masked: &str, if_pos: usize) -> Option<usize> {
+    let bytes = body_masked.as_bytes();
+    if !is_word_boundary(bytes, if_pos, b"if") {
+        return None;
+    }
+    let open = find_go_if_brace(bytes, if_pos + 2)?;
+    let cond = body_masked.get(if_pos + 2..open)?;
+    if cond.contains("&&") || cond.contains("||") {
+        return None;
+    }
+    if !GO_ERR_NOT_NIL_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(cond))
+    {
+        return None;
+    }
+    let close = find_matching_byte_brace(bytes, open)?;
+    let after = body_masked.get(close + 1..)?.trim_start();
+    if after.starts_with("else")
+        && after
+            .as_bytes()
+            .get(4)
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+    {
+        return None;
+    }
+    is_single_return_block(body_masked.get(open + 1..close)?).then_some(open)
+}
+
+fn collect_go_err_guard_braces(body_masked: &str) -> BTreeSet<usize> {
+    let mut braces = BTreeSet::new();
+    let mut pos = 0usize;
+    while let Some(rel) = body_masked.get(pos..).and_then(|s| s.find("if")) {
+        let idx = pos + rel;
+        if let Some(open) = go_err_guard_open_brace(body_masked, idx) {
+            braces.insert(open);
+        }
+        pos = idx + 2;
+    }
+    braces
 }
 
 fn measure_brace_body_cc(body_masked: &str, lang: GaugeLang) -> (usize, usize) {
@@ -1549,9 +1797,256 @@ fn measure_brace_body_cc(body_masked: &str, lang: GaugeLang) -> (usize, usize) {
     if lang == GaugeLang::TypeScript {
         raw_cc += count_ts_ternaries(body_masked);
     }
+    let err_discount = if lang == GaugeLang::Go {
+        collect_go_err_guard_braces(body_masked).len()
+    } else {
+        0
+    };
     let discount = count_shallow_switch_arms(body_masked, lang == GaugeLang::Rust)
-        + count_shallow_flat_if_discount(body_masked);
+        + count_shallow_flat_if_discount(body_masked)
+        + err_discount;
     (raw_cc, raw_cc.saturating_sub(discount).max(1))
+}
+
+#[derive(Clone, Copy)]
+enum BraceBlockKind {
+    Starter,
+    Continuation,
+    Other,
+}
+
+fn leading_ident(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    &trimmed[..end]
+}
+
+fn ends_with_line_continuation(before: &str, lang: GaugeLang) -> bool {
+    if before.ends_with("++") || before.ends_with("--") {
+        return false;
+    }
+    if before.ends_with("&&") || before.ends_with("||") || before.ends_with("->") {
+        return true;
+    }
+    if lang == GaugeLang::Go && before.ends_with(';') {
+        return true;
+    }
+    matches!(
+        before.as_bytes().last(),
+        Some(b',' | b'.' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'=' | b'<')
+    )
+}
+
+fn starts_with_line_continuation(after: &str) -> bool {
+    const PREFIXES: &[&str] = &["&&", "||", "==", "!=", "<=", ">=", ".", "?"];
+    PREFIXES.iter().any(|p| after.starts_with(p))
+}
+
+fn should_split_header_boundary(
+    header: &str,
+    stmt_start: usize,
+    idx: usize,
+    lang: GaugeLang,
+) -> bool {
+    if header.as_bytes()[idx] == b';' {
+        let is_go_init = lang == GaugeLang::Go
+            && matches!(
+                leading_ident(&header[stmt_start..idx]),
+                "if" | "for" | "switch" | "else"
+            );
+        return !is_go_init;
+    }
+    let before = header[stmt_start..idx].trim_end();
+    let after = header[idx + 1..].trim_start();
+    !before.is_empty()
+        && !after.is_empty()
+        && !ends_with_line_continuation(before, lang)
+        && !starts_with_line_continuation(after)
+}
+
+fn extract_active_header(header: &str, lang: GaugeLang) -> &str {
+    let mut stmt_start = 0usize;
+    let mut paren_depth = 0usize;
+    for (idx, byte) in header.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' => paren_depth += 1,
+            b')' | b']' => paren_depth = paren_depth.saturating_sub(1),
+            b';' | b'\n'
+                if paren_depth == 0
+                    && should_split_header_boundary(header, stmt_start, idx, lang) =>
+            {
+                stmt_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    header[stmt_start..].trim()
+}
+
+fn strip_case_prefix(trimmed: &str) -> &str {
+    let mut paren = 0usize;
+    let bytes = trimmed.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' | b'[' => paren += 1,
+            b')' | b']' => paren = paren.saturating_sub(1),
+            b':' if paren == 0 && !matches!(bytes.get(idx + 1), Some(b':' | b'=')) => {
+                return trimmed[idx + 1..].trim_start();
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
+fn strip_label_or_case(stmt: &str) -> &str {
+    let trimmed = stmt.trim_start();
+    let first = leading_ident(trimmed);
+    if matches!(first, "case" | "default") {
+        return strip_case_prefix(trimmed);
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = leading_ident(rest).len();
+        return rest[end..]
+            .trim_start()
+            .strip_prefix(':')
+            .map_or(trimmed, str::trim_start);
+    }
+    if first.is_empty() {
+        return trimmed;
+    }
+    let after = trimmed[first.len()..].trim_start();
+    if after.starts_with(':') && !after.starts_with("::") && !after.starts_with(":=") {
+        return after[1..].trim_start();
+    }
+    trimmed
+}
+
+fn is_rust_expr_kw(tok: &str) -> bool {
+    matches!(tok, "if" | "match" | "loop")
+}
+
+fn rust_return_or_break_starter(stmt: &str) -> bool {
+    let first = leading_ident(stmt);
+    if !matches!(first, "return" | "break") {
+        return false;
+    }
+    let mut rest = stmt[first.len()..].trim_start();
+    if first == "break"
+        && let Some(label) = rest.strip_prefix('\'')
+    {
+        rest = label[leading_ident(label).len()..].trim_start();
+    }
+    is_rust_expr_kw(leading_ident(rest))
+}
+
+fn rust_after_expr_delim(stmt: &str, idx: usize) -> Option<&str> {
+    let bytes = stmt.as_bytes();
+    match bytes[idx] {
+        b'=' if bytes.get(idx + 1) == Some(&b'>') => Some(&stmt[idx + 2..]),
+        b'=' if bytes.get(idx + 1) != Some(&b'=')
+            && !matches!(
+                idx.checked_sub(1).and_then(|p| bytes.get(p)),
+                Some(b'=' | b'!' | b'<' | b'>')
+            ) =>
+        {
+            Some(&stmt[idx + 1..])
+        }
+        b'(' | b'[' | b',' => Some(&stmt[idx + 1..]),
+        _ => None,
+    }
+}
+
+fn rust_expr_starter(stmt: &str) -> bool {
+    if rust_return_or_break_starter(stmt) {
+        return true;
+    }
+    (0..stmt.len()).any(|idx| {
+        rust_after_expr_delim(stmt, idx).is_some_and(|after| is_rust_expr_kw(leading_ident(after)))
+    })
+}
+
+fn brace_keywords(lang: GaugeLang) -> (&'static [&'static str], &'static [&'static str]) {
+    match lang {
+        GaugeLang::Rust => (&["else"], &["if", "for", "while", "loop", "match"]),
+        GaugeLang::Go => (&["else"], &["if", "for", "switch", "select"]),
+        GaugeLang::TypeScript => (
+            &["else", "catch", "finally"],
+            &["if", "for", "while", "switch", "try"],
+        ),
+        GaugeLang::Python => (&[], &[]),
+    }
+}
+
+fn classify_brace_header(header: &str, lang: GaugeLang) -> BraceBlockKind {
+    let stmt = strip_label_or_case(extract_active_header(header, lang));
+    if stmt.is_empty() || stmt.ends_with("=>") {
+        return BraceBlockKind::Other;
+    }
+    let first = leading_ident(stmt);
+    let (cont, starters) = brace_keywords(lang);
+    if cont.contains(&first) {
+        BraceBlockKind::Continuation
+    } else if starters.contains(&first) || (lang == GaugeLang::Rust && rust_expr_starter(stmt)) {
+        BraceBlockKind::Starter
+    } else {
+        BraceBlockKind::Other
+    }
+}
+
+#[derive(Default)]
+struct BraceBumpyTracker {
+    cf_stack: Vec<bool>,
+    cf_depth: usize,
+    bumps: usize,
+    max_depth: usize,
+    seg_start: usize,
+}
+
+impl BraceBumpyTracker {
+    fn on_open(&mut self, kind: BraceBlockKind, idx: usize) {
+        let is_cf = !matches!(kind, BraceBlockKind::Other);
+        self.cf_stack.push(is_cf);
+        if is_cf {
+            self.cf_depth += 1;
+            self.max_depth = self.max_depth.max(self.cf_depth);
+            self.bumps +=
+                usize::from(matches!(kind, BraceBlockKind::Starter) && self.cf_depth == 2);
+        }
+        self.seg_start = idx + 1;
+    }
+
+    fn on_close(&mut self, idx: usize) {
+        if self.cf_stack.pop().unwrap_or(false) {
+            self.cf_depth = self.cf_depth.saturating_sub(1);
+        }
+        self.seg_start = idx + 1;
+    }
+}
+
+fn measure_brace_bumpy_road(body_masked: &str, lang: GaugeLang) -> (usize, usize) {
+    let err_braces = if lang == GaugeLang::Go {
+        collect_go_err_guard_braces(body_masked)
+    } else {
+        BTreeSet::new()
+    };
+    let mut tracker = BraceBumpyTracker::default();
+    for (idx, byte) in body_masked.bytes().enumerate() {
+        if byte == b'{' {
+            let kind = if err_braces.contains(&idx) {
+                BraceBlockKind::Other
+            } else {
+                classify_brace_header(&body_masked[tracker.seg_start..idx], lang)
+            };
+            tracker.on_open(kind, idx);
+        } else if byte == b'}' {
+            tracker.on_close(idx);
+        }
+    }
+    (tracker.bumps, tracker.max_depth)
 }
 
 fn count_brace_body_sloc(body_masked: &str) -> usize {
@@ -1579,24 +2074,36 @@ fn collect_brace_raw_calls(body_masked: &str) -> Vec<(Option<String>, String)> {
         .collect()
 }
 
-fn measure_brace_cut(raw: &Text, masked: &Text, bounds: &BraceBounds, lang: GaugeLang) -> usize {
-    let params_raw = raw.sl(bounds.open_paren + 1, bounds.close_paren.saturating_sub(1));
-    let ret_masked = masked.sl(bounds.close_paren, bounds.open_brace);
+fn measure_brace_cut(
+    raw: &Text,
+    masked: &Text,
+    bounds: &BraceBounds,
+    lang: GaugeLang,
+) -> (usize, BTreeSet<String>) {
     let (param_cut, param_names) = match lang {
-        GaugeLang::TypeScript => parse_ts_params(params_raw),
-        GaugeLang::Rust => parse_rust_params(params_raw),
-        GaugeLang::Go => parse_go_params(params_raw),
+        GaugeLang::TypeScript => {
+            parse_ts_params(raw.sl(bounds.open_paren + 1, bounds.close_paren.saturating_sub(1)))
+        }
+        GaugeLang::Rust => {
+            parse_rust_params(raw.sl(bounds.open_paren + 1, bounds.close_paren.saturating_sub(1)))
+        }
+        GaugeLang::Go => {
+            parse_go_params(raw.sl(bounds.open_paren + 1, bounds.close_paren.saturating_sub(1)))
+        }
         GaugeLang::Python => (0, BTreeSet::new()),
     };
-    param_cut
-        + count_brace_return_arity(ret_masked, lang)
-        + context_bag_cut_penalty_brace(
-            raw,
-            masked,
-            bounds.open_brace + 1,
-            bounds.close_brace.saturating_sub(1),
-            &param_names,
-        )
+    (
+        param_cut
+            + count_brace_return_arity(masked.sl(bounds.close_paren, bounds.open_brace), lang)
+            + context_bag_cut_penalty_brace(
+                raw,
+                masked,
+                bounds.open_brace + 1,
+                bounds.close_brace.saturating_sub(1),
+                &param_names,
+            ),
+        param_names,
+    )
 }
 
 fn build_brace_parsed_fn(
@@ -1609,8 +2116,9 @@ fn build_brace_parsed_fn(
         span.bounds.open_brace + 1,
         span.bounds.close_brace.saturating_sub(1),
     );
-    let (raw_cc, dispatch_adjusted_cc) = measure_brace_body_cc(body_masked, lang);
-    let cut = measure_brace_cut(raw, masked, &span.bounds, lang);
+    let cc = measure_brace_body_cc(body_masked, lang);
+    let cut_info = measure_brace_cut(raw, masked, &span.bounds, lang);
+    let bumpy = measure_brace_bumpy_road(body_masked, lang);
     ParsedFn {
         name: span.name,
         owner_class: span.owner_class,
@@ -1619,11 +2127,17 @@ fn build_brace_parsed_fn(
         file_id: 0,
         line: raw.newlines_before(span.header_start) + 1,
         sloc: count_brace_body_sloc(body_masked),
-        raw_cc,
-        dispatch_adjusted_cc,
-        cut,
+        raw_cc: cc.0,
+        dispatch_adjusted_cc: cc.1,
+        cut: cut_info.0,
         raw_calls: collect_brace_raw_calls(body_masked),
         callees: BTreeSet::new(),
+        unused_params: find_unused_params(body_masked, &cut_info.1),
+        table_bound: false,
+        has_external_table_ref: false,
+        body_text: body_masked.to_string(),
+        bumps: bumpy.0,
+        max_depth: bumpy.1,
     }
 }
 
@@ -1844,6 +2358,415 @@ fn resolve_fn_callees(
     }
 }
 
+#[derive(Default)]
+struct StaticTables {
+    private_tables: BTreeMap<String, Vec<String>>,
+    external_targets: BTreeSet<String>,
+}
+
+impl StaticTables {
+    fn record(&mut self, table_name: &str, is_exported: bool, refs: Vec<(String, bool)>) {
+        if is_exported {
+            self.external_targets
+                .extend(refs.into_iter().map(|(name, _)| name));
+            return;
+        }
+        let privates: Vec<String> = refs
+            .into_iter()
+            .filter(|(_, is_pub)| !is_pub)
+            .map(|(name, _)| name)
+            .collect();
+        if !privates.is_empty() {
+            self.private_tables
+                .entry(table_name.to_string())
+                .or_default()
+                .extend(privates);
+        }
+    }
+
+    fn mark_targets(&self, fns: &mut [ParsedFn], name_to_idx: &BTreeMap<String, usize>) {
+        for target in &self.external_targets {
+            if let Some(&idx) = name_to_idx.get(target) {
+                fns[idx].has_external_table_ref = true;
+            }
+        }
+        for target in self.private_tables.values().flatten() {
+            if let Some(&idx) = name_to_idx.get(target) {
+                fns[idx].table_bound = true;
+            }
+        }
+    }
+
+    fn wire_callees(&self, fns: &mut [ParsedFn]) {
+        for func in fns {
+            for (table, targets) in &self.private_tables {
+                if !body_invokes_table(&func.body_text, table) {
+                    continue;
+                }
+                func.callees
+                    .extend(targets.iter().filter(|t| t.as_str() != func.name).cloned());
+            }
+        }
+    }
+}
+
+fn collect_fn_refs_in_slice(
+    slice: &str,
+    fns: &[ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    primary_count: usize,
+) -> Vec<(String, bool)> {
+    let Some(re) = IDENT_RE.as_ref() else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for cap in re.captures_iter(slice) {
+        let Some(m) = cap.get(1) else {
+            continue;
+        };
+        if slice
+            .get(m.end()..)
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('(')
+        {
+            continue;
+        }
+        let Some(&idx) = name_to_idx.get(m.as_str()).filter(|&&i| i < primary_count) else {
+            continue;
+        };
+        if seen.insert(m.as_str().to_string()) {
+            out.push((m.as_str().to_string(), fns[idx].is_public));
+        }
+    }
+    out
+}
+
+fn collect_py_container_slice(cleaned: &[String], start_line: usize, opener: char) -> String {
+    let closer = match opener {
+        '{' => '}',
+        '[' => ']',
+        _ => ')',
+    };
+    let joined = cleaned[start_line..].join("\n");
+    let Some(start) = joined.find(opener) else {
+        return String::new();
+    };
+    let mut depth = 0i32;
+    for (offset, ch) in joined[start..].char_indices() {
+        depth += i32::from(ch == opener) - i32::from(ch == closer);
+        if depth == 0 {
+            return joined[start..=start + offset].to_string();
+        }
+    }
+    joined[start..].to_string()
+}
+
+fn extract_py_static_tables(
+    source: &str,
+    fns: &[ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    primary_count: usize,
+) -> StaticTables {
+    let mut out = StaticTables::default();
+    let Some(re) = PY_TABLE_BIND_RE.as_ref() else {
+        return out;
+    };
+    let cleaned = strip_strings_and_comments(&source.lines().collect::<Vec<_>>());
+    for (idx, line) in cleaned.iter().enumerate() {
+        let Some(cap) = re.captures(line.trim()) else {
+            continue;
+        };
+        let slice = collect_py_container_slice(&cleaned, idx, cap[2].chars().next().unwrap_or('{'));
+        out.record(
+            &cap[1],
+            false,
+            collect_fn_refs_in_slice(&slice, fns, name_to_idx, primary_count),
+        );
+    }
+    out
+}
+
+fn brace_table_meta<'a>(lang: GaugeLang, cap: &'a regex::Captures<'a>) -> (&'a str, bool) {
+    match lang {
+        GaugeLang::Go => {
+            let name = cap.get(1).map_or("", |m| m.as_str());
+            (
+                name,
+                name.bytes().next().is_some_and(|b| b.is_ascii_uppercase()),
+            )
+        }
+        GaugeLang::Rust => {
+            let vis = cap.get(1).map_or("", |m| m.as_str());
+            let exported =
+                vis.starts_with("pub ") || vis.starts_with("pub\t") || vis.starts_with("pub\n");
+            (cap.get(2).map_or("", |m| m.as_str()), exported)
+        }
+        _ => (cap.get(2).map_or("", |m| m.as_str()), cap.get(1).is_some()),
+    }
+}
+
+fn extract_brace_static_tables(
+    source: &str,
+    lang: GaugeLang,
+    fns: &[ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    primary_count: usize,
+) -> StaticTables {
+    let mut out = StaticTables::default();
+    let re = match lang {
+        GaugeLang::TypeScript => TS_TABLE_BIND_RE.as_ref(),
+        GaugeLang::Rust => RUST_TABLE_BIND_RE.as_ref(),
+        GaugeLang::Go => GO_TABLE_BIND_RE.as_ref(),
+        GaugeLang::Python => None,
+    };
+    let Some(re) = re else {
+        return out;
+    };
+    let masked = mask_brace_source(&Text::new(source), lang);
+    for cap in re.captures_iter(&masked.s) {
+        let Some(whole) = cap.get(0) else {
+            continue;
+        };
+        let open = masked.index(whole.end()).saturating_sub(1);
+        let slice = masked.sl(open + 1, matching_close(&masked.c, open).saturating_sub(1));
+        let (name, exported) = brace_table_meta(lang, &cap);
+        out.record(
+            name,
+            exported,
+            collect_fn_refs_in_slice(slice, fns, name_to_idx, primary_count),
+        );
+    }
+    out
+}
+
+fn after_balanced_delim(rest: &str, open: u8, close: u8) -> Option<&str> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return rest.get(idx + 1..);
+            }
+        }
+    }
+    None
+}
+
+fn is_table_lookup_call_after(after_table: &str) -> bool {
+    let trimmed = after_table.trim_start();
+    let tail = if trimmed.starts_with('[') {
+        after_balanced_delim(trimmed, b'[', b']')
+    } else if let Some(after_dot) = trimmed.strip_prefix('.') {
+        after_dot
+            .trim_start()
+            .strip_prefix("get")
+            .and_then(|s| after_balanced_delim(s.trim_start(), b'(', b')'))
+    } else {
+        None
+    };
+    let Some(after_lookup) = tail else {
+        return false;
+    };
+    let call_head = after_lookup.trim_start();
+    call_head.starts_with('(')
+        || call_head
+            .strip_prefix("?.")
+            .is_some_and(|s| s.trim_start().starts_with('('))
+}
+
+fn assigned_lookup_var(prefix: &str) -> Option<&str> {
+    let line = prefix.rsplit(['\n', ';']).next()?.trim();
+    let lhs = line
+        .rsplit_once(":=")
+        .or_else(|| line.rsplit_once('='))?
+        .0
+        .trim();
+    if lhs.ends_with(['=', '!', '<', '>']) {
+        return None;
+    }
+    let first_binding = lhs.split(',').next()?.split(':').next()?.trim();
+    let ident = first_binding
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .rfind(|s| !s.is_empty())?;
+    (!matches!(ident, "const" | "let" | "var" | "if" | "return")).then_some(ident)
+}
+
+fn body_calls_ident(body: &str, ident: &str) -> bool {
+    let bytes = body.as_bytes();
+    let needle = ident.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = body.get(pos..).and_then(|s| s.find(ident)) {
+        let idx = pos + rel;
+        pos = idx + 1;
+        if !is_word_boundary(bytes, idx, needle) || preceded_by_dot(bytes, idx) {
+            continue;
+        }
+        let after = body.get(idx + needle.len()..).unwrap_or("").trim_start();
+        if after.starts_with('(')
+            || after
+                .strip_prefix("?.")
+                .is_some_and(|s| s.trim_start().starts_with('('))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn body_invokes_table(body: &str, table: &str) -> bool {
+    let bytes = body.as_bytes();
+    let needle = table.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = body.get(pos..).and_then(|s| s.find(table)) {
+        let idx = pos + rel;
+        pos = idx + 1;
+        if !is_word_boundary(bytes, idx, needle) {
+            continue;
+        }
+        let after = body.get(idx + needle.len()..).unwrap_or("");
+        if is_table_lookup_call_after(after) {
+            return true;
+        }
+        let trimmed = after.trim_start();
+        let is_lookup = trimmed.starts_with('[')
+            || trimmed
+                .strip_prefix('.')
+                .is_some_and(|s| s.trim_start().starts_with("get("));
+        if is_lookup
+            && let Some(var) = assigned_lookup_var(&body[..idx])
+            && body_calls_ident(body, var)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_rust_match_fn_refs(
+    body: &str,
+    fns: &[ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    primary_count: usize,
+) -> Vec<String> {
+    let mut targets = Vec::new();
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = body.get(pos..).and_then(|s| s.find("match")) {
+        let idx = pos + rel;
+        pos = idx + 5;
+        if !is_word_boundary(bytes, idx, b"match") {
+            continue;
+        }
+        let Some(open) = find_brace_after_kw(bytes, idx + 5) else {
+            continue;
+        };
+        let Some(close) = find_matching_byte_brace(bytes, open) else {
+            continue;
+        };
+        let called_var =
+            assigned_lookup_var(&body[..idx]).is_some_and(|v| body_calls_ident(body, v));
+        let immediate_call = body
+            .get(close + 1..)
+            .unwrap_or("")
+            .trim_start()
+            .trim_start_matches(')')
+            .trim_start()
+            .starts_with('(');
+        if !called_var && !immediate_call {
+            continue;
+        }
+        let arm_slice = body.get(open + 1..close).unwrap_or("");
+        targets.extend(
+            collect_fn_refs_in_slice(arm_slice, fns, name_to_idx, primary_count)
+                .into_iter()
+                .filter(|(_, is_pub)| !is_pub)
+                .map(|(name, _)| name),
+        );
+    }
+    targets
+}
+
+fn wire_rust_match_dispatch(
+    fns: &mut [ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    primary_count: usize,
+) {
+    let matches: Vec<(usize, Vec<String>)> = fns
+        .iter()
+        .take(primary_count)
+        .enumerate()
+        .map(|(i, f)| {
+            (
+                i,
+                collect_rust_match_fn_refs(&f.body_text, fns, name_to_idx, primary_count),
+            )
+        })
+        .filter(|(_, found)| !found.is_empty())
+        .collect();
+    for (caller_idx, targets) in matches {
+        for target in targets {
+            if let Some(&t_idx) = name_to_idx.get(&target) {
+                fns[t_idx].table_bound = true;
+            }
+            if target != fns[caller_idx].name {
+                fns[caller_idx].callees.insert(target);
+            }
+        }
+    }
+}
+
+fn apply_static_table_dispatch(
+    source: &str,
+    lang: GaugeLang,
+    fns: &mut [ParsedFn],
+    name_to_idx: &BTreeMap<String, usize>,
+    primary_count: usize,
+) {
+    let tables = match lang {
+        GaugeLang::Python => extract_py_static_tables(source, fns, name_to_idx, primary_count),
+        _ => extract_brace_static_tables(source, lang, fns, name_to_idx, primary_count),
+    };
+    tables.mark_targets(fns, name_to_idx);
+    tables.wire_callees(&mut fns[..primary_count]);
+    if lang == GaugeLang::Rust {
+        wire_rust_match_dispatch(fns, name_to_idx, primary_count);
+    }
+}
+
+fn is_table_target_transparent(func: &ParsedFn) -> bool {
+    !func.is_public
+        && !func.has_external_table_ref
+        && (func.sloc <= TRANSPARENT_TABLE_SLOC
+            || !func.unused_params.is_empty()
+            || func.cut > TRANSPARENT_CUT_THRESHOLD)
+}
+
+fn is_fn_transparent(func: &ParsedFn, in_deg: usize, is_sibling: bool) -> bool {
+    if in_deg != 1 || is_anchored_name(&func.name) {
+        return false;
+    }
+    if func.table_bound {
+        return is_table_target_transparent(func);
+    }
+    let cut_limit = if func.is_public {
+        if is_sibling {
+            return false;
+        }
+        TRANSPARENT_PUBLIC_CUT_THRESHOLD
+    } else {
+        TRANSPARENT_CUT_THRESHOLD
+    };
+    func.cut > cut_limit || func.sloc <= TRANSPARENT_MICRO_SLOC
+}
+
 fn compute_transparency(
     fns: &[ParsedFn],
     name_to_idx: &BTreeMap<String, usize>,
@@ -1860,13 +2783,7 @@ fn compute_transparency(
     let mut transparent: Vec<bool> = fns
         .iter()
         .enumerate()
-        .map(|(i, f)| {
-            let is_public_sibling = i >= primary_count && f.is_public;
-            !is_public_sibling
-                && in_degree[i] == 1
-                && !is_anchored_name(&f.name)
-                && (f.cut > TRANSPARENT_CUT_THRESHOLD || f.sloc <= TRANSPARENT_MICRO_SLOC)
-        })
+        .map(|(i, f)| is_fn_transparent(f, in_degree[i], i >= primary_count))
         .collect();
     let anchors = tarjan_cycle_anchors(fns, name_to_idx, &transparent);
     for (slot, anchored) in transparent.iter_mut().zip(anchors) {
@@ -1901,6 +2818,7 @@ fn analyze_gauge_with_siblings(
     for func in &mut fns {
         resolve_fn_callees(func, &name_to_idx, primary_count, &sibling_locals);
     }
+    apply_static_table_dispatch(source, lang, &mut fns, &name_to_idx, primary_count);
     let (in_degree, transparent) = compute_transparency(&fns, &name_to_idx, primary_count);
 
     let mut results = Vec::with_capacity(primary_count);
@@ -1915,6 +2833,11 @@ fn analyze_gauge_with_siblings(
             &mut visiting,
             &mut folded,
         );
+        let dummy_table_params = if f.table_bound && !f.is_public && !f.has_external_table_ref {
+            f.unused_params.clone()
+        } else {
+            Vec::new()
+        };
         results.push(GaugeFn {
             name: f.name.clone(),
             line: f.line,
@@ -1926,6 +2849,7 @@ fn analyze_gauge_with_siblings(
             transparent: transparent[i],
             effective_cc,
             folded_callees: folded,
+            dummy_table_params,
         });
     }
     results
@@ -1936,9 +2860,71 @@ pub fn analyze_python_gauge(source: &str) -> Vec<GaugeFn> {
     analyze_gauge_with_siblings(source, &[], GaugeLang::Python)
 }
 
+/// Computes gauge-invariant complexity for every function in `source` based on `path`'s language.
+pub fn analyze_gauge(path: &str, source: &str) -> Vec<GaugeFn> {
+    let Some(lang) = GaugeLang::from_path(path) else {
+        return Vec::new();
+    };
+    analyze_gauge_with_siblings(source, &[], lang)
+}
+
+/// Computes Bumpy Road nesting metrics for every function in `source`.
+pub fn analyze_bumpy_road(path: &str, source: &str) -> Vec<BumpyRoadReport> {
+    let Some(lang) = GaugeLang::from_path(path) else {
+        return Vec::new();
+    };
+    parse_functions_for_lang(source, lang)
+        .into_iter()
+        .map(|f| {
+            let bumpy_road_count = usize::from(
+                (f.bumps >= 2 && f.max_depth >= 3) || (f.bumps >= 3 && f.max_depth >= 2),
+            );
+            BumpyRoadReport {
+                name: f.name,
+                line: f.line,
+                bumps: f.bumps,
+                max_depth: f.max_depth,
+                bumpy_road_count,
+            }
+        })
+        .collect()
+}
+
+/// Checks every function in `source` for Bumpy Road nesting distribution (`loki/bumpy-road`).
+pub fn check_bumpy_road(path: &str, source: &str) -> Vec<String> {
+    if crate::testgate::is_test_path(path) {
+        return Vec::new();
+    }
+    analyze_bumpy_road(path, source)
+        .into_iter()
+        .filter(BumpyRoadReport::is_bumpy)
+        .map(|r| {
+            format!(
+                concat!(
+                    "{}:{}: loki/bumpy-road: `{}` has {} nested control-flow bump(s) (max depth {}) ",
+                    "| Fix: flatten nesting with early returns or extract cohesive sub-steps.",
+                ),
+                path, r.line, r.name, r.bumps, r.max_depth,
+            )
+        })
+        .collect()
+}
+
 fn format_gauge_findings(path: &str, gauges: Vec<GaugeFn>, limit: usize) -> Vec<String> {
     let mut findings = Vec::new();
     for f in gauges {
+        if !f.dummy_table_params.is_empty() && f.in_degree <= 1 {
+            findings.push(format!(
+                concat!(
+                    "{}:{}: loki/dummy-table-param: `{}` is a table-dispatch target with unused ",
+                    "padding param(s) ({}) | Fix: inline into caller or narrow the dispatch signature.",
+                ),
+                path,
+                f.line,
+                f.name,
+                f.dummy_table_params.join(", "),
+            ));
+        }
         if f.transparent || f.folded_callees.is_empty() || f.effective_cc <= limit {
             continue;
         }

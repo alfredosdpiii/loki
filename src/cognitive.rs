@@ -1524,6 +1524,1855 @@ pub fn check_monolithic_test_file(root: &Path, rel: &str, after: &str) -> Option
     ))
 }
 
+const MIN_FRAG_CALLABLE_DEFS: usize = 12;
+const MAX_MICRO_SLOC: usize = 6;
+const MAX_MICRO_CC: usize = 2;
+const MAX_FRAG_PASSTHROUGH_SLOC: usize = 5;
+const MIN_MICRO_FRACTION: f64 = 0.30;
+const MIN_PASSTHROUGH_COUNT: usize = 4;
+const MIN_DEEP_CALL_DEPTH_P95: usize = 4;
+const MIN_DEEP_MICRO_COUNT: usize = 6;
+
+/// Cumulative file-level micro-fragmentation and pass-through ratio report.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileFragmentation {
+    pub callable_defs: usize,
+    pub single_use_micro: Vec<String>,
+    pub pass_throughs: Vec<String>,
+    pub call_depth_p95: usize,
+    pub micro_fraction: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FragLang {
+    Py,
+    Ts,
+    Rs,
+    Go,
+}
+
+impl FragLang {
+    fn from_path(path: &str) -> Option<Self> {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".py") {
+            Some(Self::Py)
+        } else if lower.ends_with(".rs") {
+            Some(Self::Rs)
+        } else if lower.ends_with(".go") {
+            Some(Self::Go)
+        } else if lower.ends_with(".ts")
+            || lower.ends_with(".tsx")
+            || lower.ends_with(".js")
+            || lower.ends_with(".jsx")
+            || lower.ends_with(".mjs")
+            || lower.ends_with(".cjs")
+        {
+            Some(Self::Ts)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FragCallable {
+    name: String,
+    start_idx: usize,
+    end_idx: usize,
+    sig_end_idx: usize,
+    inline_body: String,
+    sloc: usize,
+    cc: usize,
+    params: Vec<String>,
+    is_private: bool,
+    is_exempt: bool,
+}
+
+struct FragSpan {
+    name: String,
+    start_idx: usize,
+    end_idx: usize,
+    sig_end_idx: usize,
+    inline_body: String,
+    is_private: bool,
+    is_exempt: bool,
+}
+
+impl FragCallable {
+    fn from_span(cleaned: &[String], raw_params: &str, lang: FragLang, span: FragSpan) -> Self {
+        let sloc = cleaned[span.start_idx..span.end_idx]
+            .iter()
+            .filter(|line| {
+                let t = line.trim();
+                !t.is_empty() && !matches!(t, "{" | "}" | "};" | "),")
+            })
+            .count();
+        let body_cc: usize = cleaned[span.sig_end_idx + 1..span.end_idx]
+            .iter()
+            .map(|l| line_branch_delta(l, lang))
+            .sum();
+        Self {
+            name: span.name,
+            start_idx: span.start_idx,
+            end_idx: span.end_idx,
+            sig_end_idx: span.sig_end_idx,
+            cc: 1 + line_branch_delta(&span.inline_body, lang) + body_cc,
+            inline_body: span.inline_body,
+            sloc,
+            params: parse_params(raw_params, lang),
+            is_private: span.is_private,
+            is_exempt: span.is_exempt,
+        }
+    }
+}
+
+fn is_frag_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+struct LineCleaner {
+    lang: FragLang,
+    in_block_comment: bool,
+    py_triple: Option<u8>,
+}
+
+impl LineCleaner {
+    fn new(lang: FragLang) -> Self {
+        Self {
+            lang,
+            in_block_comment: false,
+            py_triple: None,
+        }
+    }
+
+    fn consume_quoted(bytes: &[u8], start: usize, quote: u8, out: &mut String) -> usize {
+        out.push(quote as char);
+        let mut i = start + 1;
+        while i < bytes.len() && bytes[i] != quote {
+            let escaped = quote != b'`' && bytes[i] == b'\\' && i + 1 < bytes.len();
+            out.push_str(if escaped { "  " } else { " " });
+            i += if escaped { 2 } else { 1 };
+        }
+        if i < bytes.len() {
+            out.push(quote as char);
+            i += 1;
+        }
+        i
+    }
+
+    fn step_state(&mut self, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+        if let Some(q) = self.py_triple {
+            if bytes[i..].starts_with(&[q, q, q]) {
+                self.py_triple = None;
+                out.push_str("   ");
+                return Some(i + 3);
+            }
+            out.push(' ');
+            return Some(i + 1);
+        }
+        if self.in_block_comment {
+            if bytes[i..].starts_with(b"*/") {
+                self.in_block_comment = false;
+                out.push_str("  ");
+                return Some(i + 2);
+            }
+            out.push(' ');
+            return Some(i + 1);
+        }
+        None
+    }
+
+    fn step_py(&mut self, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+        let b = bytes[i];
+        if b == b'#' {
+            return Some(bytes.len());
+        }
+        if (b == b'"' || b == b'\'') && bytes[i..].starts_with(&[b, b, b]) {
+            self.py_triple = Some(b);
+            out.push_str("   ");
+            return Some(i + 3);
+        }
+        if b == b'"' || b == b'\'' {
+            return Some(Self::consume_quoted(bytes, i, b, out));
+        }
+        None
+    }
+
+    fn step_clike(&mut self, raw: &str, i: usize, out: &mut String) -> Option<usize> {
+        let bytes = raw.as_bytes();
+        if bytes[i..].starts_with(b"//") {
+            return Some(bytes.len());
+        }
+        if bytes[i..].starts_with(b"/*") {
+            self.in_block_comment = true;
+            out.push_str("  ");
+            return Some(i + 2);
+        }
+        let b = bytes[i];
+        if self.lang == FragLang::Rs
+            && b == b'\''
+            && let Some(end) = crate::color::rust_lifetime_end(bytes, i)
+        {
+            out.push_str(&raw[i..end]);
+            return Some(end);
+        }
+        if b == b'"'
+            || b == b'\''
+            || (matches!(self.lang, FragLang::Ts | FragLang::Go) && b == b'`')
+        {
+            return Some(Self::consume_quoted(bytes, i, b, out));
+        }
+        None
+    }
+
+    fn clean_line(&mut self, raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = String::with_capacity(raw.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(next) = self.step_state(bytes, i, &mut out) {
+                i = next;
+                continue;
+            }
+            let next = if self.lang == FragLang::Py {
+                self.step_py(bytes, i, &mut out)
+            } else {
+                self.step_clike(raw, i, &mut out)
+            };
+            if let Some(n) = next {
+                i = n;
+                continue;
+            }
+            let Some(ch) = raw[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depths = [0usize; 4];
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depths[0] += 1,
+            b')' => depths[0] = depths[0].saturating_sub(1),
+            b'[' => depths[1] += 1,
+            b']' => depths[1] = depths[1].saturating_sub(1),
+            b'{' => depths[2] += 1,
+            b'}' => depths[2] = depths[2].saturating_sub(1),
+            b'<' => depths[3] += 1,
+            b'>' if i > 0 && !matches!(bytes[i - 1], b'=' | b'-') => {
+                depths[3] = depths[3].saturating_sub(1);
+            }
+            b',' if depths == [0; 4] => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn find_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, &b) in text.as_bytes()[open_idx..].iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(open_idx + offset);
+            }
+        }
+    }
+    None
+}
+
+fn parse_one_param(piece: &str, lang: FragLang) -> Option<String> {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "*" {
+        return None;
+    }
+    let name = match lang {
+        FragLang::Py => {
+            let ident = trimmed
+                .split('=')
+                .next()?
+                .split(':')
+                .next()?
+                .trim()
+                .trim_start_matches('*')
+                .trim();
+            if matches!(ident, "self" | "cls") {
+                return None;
+            }
+            ident
+        }
+        FragLang::Ts => {
+            let ident = trimmed
+                .split('=')
+                .next()?
+                .split(':')
+                .next()?
+                .trim()
+                .trim_start_matches("public ")
+                .trim_start_matches("private ")
+                .trim_start_matches("protected ")
+                .trim_start_matches("readonly ")
+                .trim_start_matches("...")
+                .trim_end_matches('?')
+                .trim();
+            if ident == "this" {
+                return None;
+            }
+            ident
+        }
+        FragLang::Rs => {
+            let base = trimmed.split(':').next()?.trim();
+            if matches!(base, "self" | "&self" | "&mut self" | "mut self") {
+                return None;
+            }
+            let ident = base
+                .trim_start_matches("mut ")
+                .trim_start_matches("ref ")
+                .trim();
+            if ident == "_" {
+                return None;
+            }
+            ident
+        }
+        FragLang::Go => {
+            let ident = trimmed.split_whitespace().next()?.trim();
+            if ident == "_" {
+                return None;
+            }
+            ident
+        }
+    };
+    is_frag_ident(name).then(|| name.to_string())
+}
+
+fn parse_params(raw_params: &str, lang: FragLang) -> Vec<String> {
+    split_top_level_commas(raw_params)
+        .into_iter()
+        .filter_map(|piece| parse_one_param(piece, lang))
+        .collect()
+}
+
+fn collect_signature(
+    cleaned: &[String],
+    start_idx: usize,
+    open_col: usize,
+) -> Option<(String, usize, String)> {
+    let mut joined = String::new();
+    let mut depth = 0usize;
+    for (idx, line) in cleaned.iter().enumerate().skip(start_idx) {
+        let slice = if idx == start_idx {
+            &line[open_col..]
+        } else {
+            line.as_str()
+        };
+        for (pos, ch) in slice.char_indices() {
+            match ch {
+                '(' => {
+                    if depth > 0 {
+                        joined.push('(');
+                    }
+                    depth += 1;
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((joined, idx, slice[pos + 1..].to_string()));
+                    }
+                    joined.push(')');
+                }
+                _ if depth > 0 => joined.push(ch),
+                _ => {}
+            }
+        }
+        joined.push(' ');
+    }
+    None
+}
+
+fn count_word_occurrences(text: &str, word: &str) -> usize {
+    let bytes = text.as_bytes();
+    let wbytes = word.as_bytes();
+    if wbytes.is_empty() || bytes.len() < wbytes.len() {
+        return 0;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + wbytes.len() <= bytes.len() {
+        if &bytes[i..i + wbytes.len()] == wbytes {
+            let left_ok = i == 0 || !is_word(bytes[i - 1]);
+            let right_ok = i + wbytes.len() == bytes.len() || !is_word(bytes[i + wbytes.len()]);
+            if left_ok && right_ok {
+                count += 1;
+                i += wbytes.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+fn line_branch_delta(text: &str, lang: FragLang) -> usize {
+    let t = text.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    match lang {
+        FragLang::Py => {
+            ["if", "elif", "for", "while", "except", "and", "or"]
+                .iter()
+                .map(|w| count_word_occurrences(t, w))
+                .sum::<usize>()
+                + usize::from(t.starts_with("case ") && !t.starts_with("case _"))
+        }
+        FragLang::Ts => {
+            let bytes = t.as_bytes();
+            let ternaries = bytes
+                .iter()
+                .enumerate()
+                .filter(|&(i, &b)| {
+                    b == b'?'
+                        && (i == 0 || bytes[i - 1] != b'?')
+                        && !bytes
+                            .get(i + 1)
+                            .is_some_and(|&n| matches!(n, b'?' | b'.' | b':'))
+                })
+                .count();
+            ["if", "for", "while", "catch", "case"]
+                .iter()
+                .map(|w| count_word_occurrences(t, w))
+                .sum::<usize>()
+                + t.matches("&&").count()
+                + t.matches("||").count()
+                + ternaries
+        }
+        FragLang::Rs => {
+            ["if", "for", "while"]
+                .iter()
+                .map(|w| count_word_occurrences(t, w))
+                .sum::<usize>()
+                + t.matches("&&").count()
+                + t.matches("||").count()
+                + usize::from(t.contains("=>") && !t.starts_with("_ =>"))
+        }
+        FragLang::Go => {
+            ["if", "for", "case"]
+                .iter()
+                .map(|w| count_word_occurrences(t, w))
+                .sum::<usize>()
+                + t.matches("&&").count()
+                + t.matches("||").count()
+        }
+    }
+}
+
+fn strip_py_line_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote.is_some() && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if quote == Some(b) {
+            quote = None;
+        } else if quote.is_none() && (b == b'"' || b == b'\'') {
+            quote = Some(b);
+        } else if quote.is_none() && b == b'#' {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn is_py_dunder_all_assign(cleaned_line: &str) -> bool {
+    let Some(rest) = cleaned_line.trim_start().strip_prefix("__all__") else {
+        return false;
+    };
+    if rest
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let rhs = if let Some(annot) = rest.strip_prefix(':') {
+        annot.split_once('=').map(|(_, r)| r)
+    } else {
+        rest.strip_prefix('=')
+    };
+    rhs.is_some_and(|r| !r.starts_with('='))
+}
+
+fn parse_py_dunder_all(lines: &[&str], cleaned: &[String]) -> Option<BTreeSet<String>> {
+    let assign_idx = cleaned
+        .iter()
+        .position(|line| is_py_dunder_all_assign(line))?;
+    let first = strip_py_line_comment(lines[assign_idx]);
+    let mut buf = String::from(first.split_once("__all__")?.1.split_once('=')?.1);
+    for raw in &lines[assign_idx + 1..] {
+        buf.push('\n');
+        buf.push_str(strip_py_line_comment(raw));
+    }
+    let after = buf.trim_start();
+    let close = match after.as_bytes().first()? {
+        b'[' => after.find(']')?,
+        b'(' => after.find(')')?,
+        _ => return None,
+    };
+    let mut exports = BTreeSet::new();
+    for token in after[1..close].split([',', '\n', '\r']) {
+        let name = token.trim().trim_matches(['"', '\'']);
+        if is_frag_ident(name) {
+            exports.insert(name.to_string());
+        }
+    }
+    Some(exports)
+}
+
+fn py_line_indent(raw: &str) -> usize {
+    raw.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn has_exempt_py_decorator(
+    lines: &[&str],
+    cleaned: &[String],
+    def_idx: usize,
+    indent: usize,
+) -> bool {
+    let mut d = def_idx;
+    while d > 0 {
+        d -= 1;
+        let dt = cleaned[d].trim();
+        if dt.is_empty() {
+            continue;
+        }
+        if !dt.starts_with('@') || py_line_indent(lines[d]) != indent {
+            break;
+        }
+        if matches!(dt, "@property" | "@override" | "@abstractmethod")
+            || dt.ends_with(".setter")
+            || dt.ends_with(".deleter")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_py_def_at(
+    lines: &[&str],
+    cleaned: &[String],
+    idx: usize,
+    is_method: bool,
+    explicit_all: Option<&BTreeSet<String>>,
+) -> Option<FragCallable> {
+    let rest = cleaned[idx]
+        .trim()
+        .strip_prefix("async def ")
+        .or_else(|| cleaned[idx].trim().strip_prefix("def "))?;
+    let name = rest[..rest.find('(')?].trim();
+    if !is_frag_ident(name) {
+        return None;
+    }
+    let (raw_params, sig_end_idx, sig_tail) =
+        collect_signature(cleaned, idx, cleaned[idx].find('(')?)?;
+    let inline_body = sig_tail
+        .split_once(':')
+        .map(|(_, body)| body.trim().to_string())
+        .unwrap_or_default();
+    let indent = py_line_indent(lines[idx]);
+    let end_idx = if inline_body.is_empty() {
+        (sig_end_idx + 1..lines.len())
+            .find(|&j| !cleaned[j].trim().is_empty() && py_line_indent(lines[j]) <= indent)
+            .unwrap_or(lines.len())
+    } else {
+        sig_end_idx + 1
+    };
+    let is_dunder = name.starts_with("__") && name.ends_with("__") && name.len() >= 4;
+    let is_private = if is_method {
+        name.starts_with('_') && !is_dunder
+    } else {
+        explicit_all.map_or(name.starts_with('_') && !is_dunder, |all| {
+            !all.contains(name)
+        })
+    };
+    let is_exempt = is_dunder || has_exempt_py_decorator(lines, cleaned, idx, indent);
+    Some(FragCallable::from_span(
+        cleaned,
+        &raw_params,
+        FragLang::Py,
+        FragSpan {
+            name: name.to_string(),
+            start_idx: idx,
+            end_idx,
+            sig_end_idx,
+            inline_body,
+            is_private,
+            is_exempt,
+        },
+    ))
+}
+
+fn extract_py_callables(lines: &[&str], cleaned: &[String]) -> Vec<FragCallable> {
+    let explicit_all = parse_py_dunder_all(lines, cleaned);
+    let mut out = Vec::new();
+    let mut class_indents: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = cleaned[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        let indent = py_line_indent(lines[i]);
+        while class_indents.last().is_some_and(|&ci| indent <= ci) {
+            class_indents.pop();
+        }
+        if trimmed.starts_with("class ") {
+            class_indents.push(indent);
+            i += 1;
+            continue;
+        }
+        if let Some(c) = parse_py_def_at(
+            lines,
+            cleaned,
+            i,
+            !class_indents.is_empty(),
+            explicit_all.as_ref(),
+        ) {
+            i = c.end_idx;
+            out.push(c);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn update_brace_depth(depth: usize, line: &str) -> usize {
+    let opens = line.bytes().filter(|&b| b == b'{').count();
+    let closes = line.bytes().filter(|&b| b == b'}').count();
+    (depth + opens).saturating_sub(closes)
+}
+
+fn find_brace_block_end(cleaned: &[String], start_idx: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let mut open_line = None;
+    for (idx, line) in cleaned.iter().enumerate().skip(start_idx) {
+        for b in line.bytes() {
+            if b == b'{' {
+                open_line.get_or_insert(idx);
+                depth += 1;
+            } else if b == b'}' && open_line.is_some() {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return open_line.map(|ol| (ol, idx + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn single_line_brace_body(cleaned: &[String], open_line: usize, end_idx: usize) -> String {
+    let Some(open) = cleaned[open_line].find('{') else {
+        return String::new();
+    };
+    let after = &cleaned[open_line][open + 1..];
+    if end_idx == open_line + 1 {
+        after
+            .rfind('}')
+            .map_or(after, |c| &after[..c])
+            .trim()
+            .to_string()
+    } else {
+        after.trim().to_string()
+    }
+}
+
+fn parse_ts_named_exports(cleaned: &[String]) -> BTreeSet<String> {
+    let mut exports = BTreeSet::new();
+    for line in cleaned {
+        let Some(rest) = line.trim().strip_prefix("export ") else {
+            continue;
+        };
+        let Some(after_brace) = rest.trim_start().strip_prefix('{') else {
+            continue;
+        };
+        let Some(close) = after_brace.find('}') else {
+            continue;
+        };
+        for part in after_brace[..close].split(',') {
+            let ident = part.split(" as ").next().unwrap_or("").trim();
+            if is_frag_ident(ident) {
+                exports.insert(ident.to_string());
+            }
+        }
+    }
+    exports
+}
+
+struct BraceMeta<'a> {
+    name: &'a str,
+    start_idx: usize,
+    sig_end_idx: usize,
+    raw_params: &'a str,
+    lang: FragLang,
+    is_private: bool,
+    is_exempt: bool,
+}
+
+impl FragCallable {
+    fn from_brace(cleaned: &[String], meta: BraceMeta<'_>) -> Option<Self> {
+        let (open_line, end_idx) = find_brace_block_end(cleaned, meta.sig_end_idx)?;
+        let inline_body = single_line_brace_body(cleaned, open_line, end_idx);
+        Some(Self::from_span(
+            cleaned,
+            meta.raw_params,
+            meta.lang,
+            FragSpan {
+                name: meta.name.to_string(),
+                start_idx: meta.start_idx,
+                end_idx,
+                sig_end_idx: open_line,
+                inline_body,
+                is_private: meta.is_private,
+                is_exempt: meta.is_exempt,
+            },
+        ))
+    }
+}
+
+fn parse_ts_arrow_decl(
+    cleaned: &[String],
+    start_idx: usize,
+    rest: &str,
+    is_private: bool,
+) -> Option<FragCallable> {
+    let (lhs, rhs) = rest
+        .strip_prefix("const ")
+        .or_else(|| rest.strip_prefix("let "))
+        .or_else(|| rest.strip_prefix("var "))?
+        .split_once('=')?;
+    let name = lhs.split(':').next()?.trim();
+    let is_fn_expr = rhs
+        .trim_start()
+        .strip_prefix("async ")
+        .unwrap_or(rhs.trim_start())
+        .trim_start()
+        .starts_with("function");
+    let is_arrow = rhs
+        .trim_start()
+        .strip_prefix("async ")
+        .unwrap_or(rhs.trim_start())
+        .trim_start()
+        .starts_with('(')
+        && cleaned[start_idx].contains("=>");
+    if !is_frag_ident(name) || (!is_arrow && !is_fn_expr) {
+        return None;
+    }
+    let open_col = cleaned[start_idx].find('=')?
+        + cleaned[start_idx][cleaned[start_idx].find('=')?..].find('(')?;
+    let (raw_params, sig_end_idx, sig_tail) = collect_signature(cleaned, start_idx, open_col)?;
+    if sig_tail.contains('{') || is_fn_expr {
+        return FragCallable::from_brace(
+            cleaned,
+            BraceMeta {
+                name,
+                start_idx,
+                sig_end_idx,
+                raw_params: &raw_params,
+                lang: FragLang::Ts,
+                is_private,
+                is_exempt: false,
+            },
+        );
+    }
+    Some(FragCallable::from_span(
+        cleaned,
+        &raw_params,
+        FragLang::Ts,
+        FragSpan {
+            name: name.to_string(),
+            start_idx,
+            end_idx: sig_end_idx + 1,
+            sig_end_idx,
+            inline_body: sig_tail.split_once("=>")?.1.trim().to_string(),
+            is_private,
+            is_exempt: false,
+        },
+    ))
+}
+
+fn parse_ts_top_fn(
+    cleaned: &[String],
+    start_idx: usize,
+    named_exports: &BTreeSet<String>,
+) -> Option<FragCallable> {
+    let line = cleaned[start_idx].trim();
+    let exported = line.starts_with("export ");
+    let mut rest = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    rest = rest.strip_prefix("default ").unwrap_or(rest).trim_start();
+    rest = rest.strip_prefix("async ").unwrap_or(rest).trim_start();
+    let Some(after_fn) = rest.strip_prefix("function ") else {
+        let candidate = rest
+            .strip_prefix("const ")
+            .or_else(|| rest.strip_prefix("let "))
+            .or_else(|| rest.strip_prefix("var "))?
+            .split(['=', ':'])
+            .next()?
+            .trim();
+        let is_private = !exported && !named_exports.contains(candidate);
+        return parse_ts_arrow_decl(cleaned, start_idx, rest, is_private);
+    };
+    let name = after_fn.trim_start().split(['(', '<', ' ']).next()?.trim();
+    if !is_frag_ident(name) {
+        return None;
+    }
+    let (raw_params, sig_end_idx, _) =
+        collect_signature(cleaned, start_idx, cleaned[start_idx].find('(')?)?;
+    FragCallable::from_brace(
+        cleaned,
+        BraceMeta {
+            name,
+            start_idx,
+            sig_end_idx,
+            raw_params: &raw_params,
+            lang: FragLang::Ts,
+            is_private: !exported && !named_exports.contains(name),
+            is_exempt: false,
+        },
+    )
+}
+
+fn strip_ts_method_modifiers(mut rest: &str) -> (&str, bool, bool) {
+    let mut is_priv = false;
+    let mut is_exempt = false;
+    for _ in 0..8 {
+        if let Some(r) = rest
+            .strip_prefix("private ")
+            .or_else(|| rest.strip_prefix("protected "))
+        {
+            is_priv = true;
+            rest = r.trim_start();
+        } else if let Some(r) = rest
+            .strip_prefix("override ")
+            .or_else(|| rest.strip_prefix("get "))
+            .or_else(|| rest.strip_prefix("set "))
+        {
+            is_exempt = true;
+            rest = r.trim_start();
+        } else if let Some(r) = rest
+            .strip_prefix("public ")
+            .or_else(|| rest.strip_prefix("static "))
+            .or_else(|| rest.strip_prefix("async "))
+            .or_else(|| rest.strip_prefix("readonly "))
+        {
+            rest = r.trim_start();
+        } else {
+            break;
+        }
+    }
+    (rest, is_priv, is_exempt)
+}
+
+fn parse_ts_class_method(cleaned: &[String], start_idx: usize) -> Option<FragCallable> {
+    let (rest, mod_priv, mod_exempt) = strip_ts_method_modifiers(cleaned[start_idx].trim());
+    let raw_name = rest[..rest.find('(')?].split('<').next()?.trim();
+    let name = raw_name.trim_start_matches('#');
+    if !is_frag_ident(name)
+        || matches!(
+            name,
+            "if" | "for" | "while" | "switch" | "catch" | "return" | "new" | "super"
+        )
+    {
+        return None;
+    }
+    let (raw_params, sig_end_idx, sig_tail) =
+        collect_signature(cleaned, start_idx, cleaned[start_idx].find('(')?)?;
+    if sig_tail.trim_end().ends_with(';') && !sig_tail.contains('{') {
+        return None;
+    }
+    FragCallable::from_brace(
+        cleaned,
+        BraceMeta {
+            name,
+            start_idx,
+            sig_end_idx,
+            raw_params: &raw_params,
+            lang: FragLang::Ts,
+            is_private: mod_priv || raw_name.starts_with('#') || name.starts_with('_'),
+            is_exempt: mod_exempt || name == "constructor",
+        },
+    )
+}
+
+fn extract_ts_callables(cleaned: &[String]) -> Vec<FragCallable> {
+    let named_exports = parse_ts_named_exports(cleaned);
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut class_depths: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+
+    while i < cleaned.len() {
+        let trimmed = cleaned[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        let is_class = [
+            "class ",
+            "export class ",
+            "export default class ",
+            "abstract class ",
+            "export abstract class ",
+        ]
+        .iter()
+        .any(|p| trimmed.starts_with(p));
+        if is_class && trimmed.contains('{') {
+            brace_depth = update_brace_depth(brace_depth, trimmed);
+            class_depths.push(brace_depth);
+            i += 1;
+            continue;
+        }
+        let parsed = if brace_depth == 0 {
+            parse_ts_top_fn(cleaned, i, &named_exports)
+        } else if class_depths.last().copied() == Some(brace_depth) {
+            parse_ts_class_method(cleaned, i)
+        } else {
+            None
+        };
+        if let Some(c) = parsed {
+            let next_i = c.end_idx;
+            for line in &cleaned[i..next_i] {
+                brace_depth = update_brace_depth(brace_depth, line);
+            }
+            out.push(c);
+            i = next_i;
+        } else {
+            brace_depth = update_brace_depth(brace_depth, trimmed);
+            i += 1;
+        }
+        while class_depths.last().is_some_and(|&d| brace_depth < d) {
+            class_depths.pop();
+        }
+    }
+    out
+}
+
+fn is_rust_trait_impl_header(header: &str) -> bool {
+    let mut stripped = String::with_capacity(header.len());
+    let mut angle = 0usize;
+    let bytes = header.as_bytes();
+    for (i, ch) in header.char_indices() {
+        if ch == '<' {
+            angle += 1;
+        } else if ch == '>' && i > 0 && !matches!(bytes[i - 1], b'-' | b'=') {
+            angle = angle.saturating_sub(1);
+        } else if angle == 0 {
+            stripped.push(ch);
+        }
+    }
+    count_word_occurrences(&stripped, "for") > 0
+}
+
+fn strip_rs_fn_qualifiers(trimmed: &str) -> (bool, &str) {
+    let (is_pub, mut rest) = if let Some(r) = trimmed.strip_prefix("pub(") {
+        let after = r.split_once(')').map_or(r, |(_, tail)| tail.trim_start());
+        (true, after)
+    } else if let Some(r) = trimmed.strip_prefix("pub ") {
+        (true, r.trim_start())
+    } else {
+        (false, trimmed)
+    };
+    for _ in 0..6 {
+        if let Some(r) = rest
+            .strip_prefix("default ")
+            .or_else(|| rest.strip_prefix("const "))
+            .or_else(|| rest.strip_prefix("async "))
+            .or_else(|| rest.strip_prefix("unsafe "))
+        {
+            rest = r.trim_start();
+        } else if let Some(after_ext) = rest.strip_prefix("extern ") {
+            let a = after_ext.trim_start();
+            rest = a
+                .strip_prefix('"')
+                .and_then(|s| s.split_once('"').map(|(_, tail)| tail.trim_start()))
+                .unwrap_or(a);
+        } else {
+            break;
+        }
+    }
+    (is_pub, rest)
+}
+
+fn parse_rs_fn_at(
+    cleaned: &[String],
+    start_idx: usize,
+    in_trait_impl: bool,
+) -> Option<FragCallable> {
+    let (is_pub, rest) = strip_rs_fn_qualifiers(cleaned[start_idx].trim());
+    let name = rest
+        .strip_prefix("fn ")?
+        .trim_start()
+        .split(['(', '<', ' '])
+        .next()?
+        .trim();
+    if !is_frag_ident(name) {
+        return None;
+    }
+    let fn_pos = cleaned[start_idx].find("fn ")?;
+    let (raw_params, sig_end_idx, sig_tail) = collect_signature(
+        cleaned,
+        start_idx,
+        fn_pos + cleaned[start_idx][fn_pos..].find('(')?,
+    )?;
+    let mut bracket_depth = 0usize;
+    let first_delim = sig_tail
+        .bytes()
+        .chain(cleaned[sig_end_idx + 1..].iter().flat_map(|l| l.bytes()))
+        .find(|&b| match b {
+            b'[' => {
+                bracket_depth += 1;
+                false
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                false
+            }
+            b'{' | b';' => bracket_depth == 0,
+            _ => false,
+        });
+    if first_delim != Some(b'{') {
+        return None;
+    }
+    let is_exempt = in_trait_impl
+        || matches!(
+            name,
+            "new" | "default" | "from" | "try_from" | "into" | "try_into" | "fmt" | "drop" | "main"
+        );
+    FragCallable::from_brace(
+        cleaned,
+        BraceMeta {
+            name,
+            start_idx,
+            sig_end_idx,
+            raw_params: &raw_params,
+            lang: FragLang::Rs,
+            is_private: !is_pub && !in_trait_impl,
+            is_exempt,
+        },
+    )
+}
+
+fn consume_rs_impl_header(cleaned: &[String], start_idx: usize) -> Option<(usize, bool)> {
+    let mut header = String::new();
+    for (j, line) in cleaned.iter().enumerate().skip(start_idx) {
+        header.push_str(line.trim());
+        header.push(' ');
+        if line.contains('{') {
+            return Some((j + 1, is_rust_trait_impl_header(&header)));
+        }
+        if line.contains(';') {
+            return None;
+        }
+    }
+    None
+}
+
+fn extract_rs_callables(cleaned: &[String]) -> Vec<FragCallable> {
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut impl_stack: Vec<(usize, bool)> = Vec::new();
+    let mut i = 0usize;
+
+    while i < cleaned.len() {
+        let trimmed = cleaned[i].trim();
+        if trimmed == "#[cfg(test)]" {
+            break;
+        }
+        if brace_depth == 0
+            && (trimmed.starts_with("impl ")
+                || trimmed.starts_with("impl<")
+                || trimmed.starts_with("unsafe impl "))
+            && let Some((next_i, is_trait)) = consume_rs_impl_header(cleaned, i)
+        {
+            for line in &cleaned[i..next_i] {
+                brace_depth = update_brace_depth(brace_depth, line);
+            }
+            if brace_depth > 0 {
+                impl_stack.push((brace_depth, is_trait));
+            }
+            i = next_i;
+            continue;
+        }
+
+        let top_impl = impl_stack.last().copied();
+        let can_fn = brace_depth == 0 || top_impl.is_some_and(|(d, _)| d == brace_depth);
+        let in_trait = top_impl.is_some_and(|(d, t)| d == brace_depth && t);
+        if can_fn && let Some(c) = parse_rs_fn_at(cleaned, i, in_trait) {
+            let next_i = c.end_idx;
+            for line in &cleaned[i..next_i] {
+                brace_depth = update_brace_depth(brace_depth, line);
+            }
+            out.push(c);
+            i = next_i;
+        } else {
+            brace_depth = update_brace_depth(brace_depth, trimmed);
+            i += 1;
+        }
+        while impl_stack.last().is_some_and(|&(d, _)| brace_depth < d) {
+            impl_stack.pop();
+        }
+    }
+    out
+}
+
+fn parse_go_fn_at(cleaned: &[String], start_idx: usize) -> Option<FragCallable> {
+    let line = &cleaned[start_idx];
+    let mut cursor = line.find("func ")? + "func ".len();
+    cursor = line.len() - line[cursor..].trim_start().len();
+    if line.as_bytes().get(cursor) == Some(&b'(') {
+        cursor = find_matching_paren(line, cursor)? + 1;
+    }
+    let after_recv = line[cursor..].trim_start();
+    cursor = line.len() - after_recv.len();
+    let name = after_recv.split(['(', '[', ' ']).next()?.trim();
+    if !is_frag_ident(name) {
+        return None;
+    }
+    let open_col = cursor + name.len() + line[cursor + name.len()..].find('(')?;
+    let (raw_params, sig_end_idx, _) = collect_signature(cleaned, start_idx, open_col)?;
+    let is_private = name
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_');
+    let is_exempt = matches!(
+        name,
+        "init"
+            | "main"
+            | "new"
+            | "default"
+            | "from"
+            | "String"
+            | "Error"
+            | "Read"
+            | "Write"
+            | "Close"
+            | "Len"
+            | "Less"
+            | "Swap"
+            | "ServeHTTP"
+            | "MarshalJSON"
+            | "UnmarshalJSON"
+    );
+    FragCallable::from_brace(
+        cleaned,
+        BraceMeta {
+            name,
+            start_idx,
+            sig_end_idx,
+            raw_params: &raw_params,
+            lang: FragLang::Go,
+            is_private,
+            is_exempt,
+        },
+    )
+}
+
+fn extract_go_callables(cleaned: &[String]) -> Vec<FragCallable> {
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < cleaned.len() {
+        let trimmed = cleaned[i].trim();
+        if brace_depth == 0
+            && trimmed.starts_with("func ")
+            && let Some(c) = parse_go_fn_at(cleaned, i)
+        {
+            let next_i = c.end_idx;
+            for line in &cleaned[i..next_i] {
+                brace_depth = update_brace_depth(brace_depth, line);
+            }
+            out.push(c);
+            i = next_i;
+            continue;
+        }
+        brace_depth = update_brace_depth(brace_depth, trimmed);
+        i += 1;
+    }
+    out
+}
+
+fn iter_idents(text: &str) -> Vec<(usize, usize, &str)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push((start, i, &text[start..i]));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+struct FragGraph {
+    name_to_indices: HashMap<String, Vec<usize>>,
+    effective_in_degree: Vec<usize>,
+    is_recursive: Vec<bool>,
+    passed_as_callback: Vec<bool>,
+    edges: Vec<BTreeSet<usize>>,
+}
+
+impl FragGraph {
+    fn new(callables: &[FragCallable]) -> Self {
+        let n = callables.len();
+        let mut name_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, c) in callables.iter().enumerate() {
+            name_to_indices.entry(c.name.clone()).or_default().push(idx);
+        }
+        Self {
+            name_to_indices,
+            effective_in_degree: vec![0; n],
+            is_recursive: vec![false; n],
+            passed_as_callback: vec![false; n],
+            edges: vec![BTreeSet::new(); n],
+        }
+    }
+
+    fn mark_args_as_callbacks(&mut self, args: &str) {
+        let abytes = args.as_bytes();
+        for (_, a_end, arg_ident) in iter_idents(args) {
+            if abytes[a_end..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'(') {
+                continue;
+            }
+            if let Some(indices) = self.name_to_indices.get(arg_ident) {
+                for &idx in indices {
+                    self.passed_as_callback[idx] = true;
+                }
+            }
+        }
+    }
+
+    fn mark_callbacks(&mut self, text: &str) {
+        const COMBINATORS: [&str; 14] = [
+            "sort",
+            "sorted",
+            "sort_by",
+            "sort_by_key",
+            "sort_unstable_by",
+            "sort_unstable_by_key",
+            "map",
+            "flat_map",
+            "flatMap",
+            "filter",
+            "filter_map",
+            "spawn",
+            "spawn_blocking",
+            "SortFunc",
+        ];
+        let bytes = text.as_bytes();
+        for (_, end, ident) in iter_idents(text) {
+            if !COMBINATORS.contains(&ident) && ident != "Slice" {
+                continue;
+            }
+            let open = bytes[end..]
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|off| end + off)
+                .filter(|&p| bytes[p] == b'(');
+            let Some(open_idx) = open else {
+                continue;
+            };
+            if let Some(close_idx) = find_matching_paren(text, open_idx) {
+                self.mark_args_as_callbacks(&text[open_idx + 1..close_idx]);
+            }
+        }
+    }
+
+    fn record_edge(&mut self, owner: Option<usize>, target: usize, is_call: bool) {
+        if owner == Some(target) {
+            if is_call {
+                self.is_recursive[target] = true;
+            }
+            return;
+        }
+        self.effective_in_degree[target] += 1;
+        if let Some(u) = owner {
+            self.edges[u].insert(target);
+        }
+    }
+
+    fn scan_text(&mut self, text: &str, owner: Option<usize>, owner_params: &[String]) {
+        self.mark_callbacks(text);
+        let bytes = text.as_bytes();
+        for (start, end, ident) in iter_idents(text) {
+            if owner_params.iter().any(|p| p == ident) {
+                continue;
+            }
+            let Some(targets) = self.name_to_indices.get(ident).cloned() else {
+                continue;
+            };
+            let next_pos = bytes[end..]
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|off| end + off);
+            let is_call = next_pos.is_some_and(|p| bytes[p] == b'(');
+            let prev_ch = bytes[..start]
+                .iter()
+                .rev()
+                .find(|b| !b.is_ascii_whitespace())
+                .copied();
+            let is_lhs =
+                next_pos.is_some_and(|p| bytes[p] == b'=' && bytes.get(p + 1) != Some(&b'='));
+            let is_val_ref = !is_lhs
+                && prev_ch != Some(b'.')
+                && matches!(
+                    prev_ch,
+                    Some(b':' | b',' | b'[' | b'{' | b'(' | b'=' | b'>')
+                );
+            if is_call || is_val_ref {
+                for t in targets {
+                    self.record_edge(owner, t, is_call);
+                }
+            }
+        }
+    }
+
+    fn link_static_tables(
+        &mut self,
+        text: &str,
+        owner: usize,
+        tables: &HashMap<String, BTreeSet<usize>>,
+    ) {
+        for (table_name, targets) in tables {
+            if count_word_occurrences(text, table_name) == 0 {
+                continue;
+            }
+            for &t in targets {
+                if t != owner {
+                    self.edges[owner].insert(t);
+                }
+            }
+        }
+    }
+
+    fn mark_mutual_recursion(&mut self) {
+        let n = self.edges.len();
+        for start in 0..n {
+            if self.is_recursive[start] {
+                continue;
+            }
+            let mut stack: Vec<usize> = self.edges[start].iter().copied().collect();
+            let mut visited = vec![false; n];
+            while let Some(curr) = stack.pop() {
+                if curr == start {
+                    self.is_recursive[start] = true;
+                    break;
+                }
+                if visited[curr] {
+                    continue;
+                }
+                visited[curr] = true;
+                stack.extend(
+                    self.edges[curr]
+                        .iter()
+                        .copied()
+                        .filter(|&nxt| !visited[nxt]),
+                );
+            }
+        }
+    }
+
+    fn call_depth_p95(&self) -> usize {
+        if self.edges.is_empty() {
+            return 0;
+        }
+        let (scc_of, sccs) = TarjanState::run(&self.edges);
+        let scc_depth = condensed_dag_depths(&self.edges, &scc_of, &sccs, 32);
+        let mut depths: Vec<usize> = scc_of.iter().map(|&cid| scc_depth[cid]).collect();
+        depths.sort_unstable();
+        let idx = (depths.len() * 95)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(depths.len() - 1);
+        depths[idx]
+    }
+}
+
+fn condensed_dag_depths(
+    edges: &[BTreeSet<usize>],
+    scc_of: &[usize],
+    sccs: &[Vec<usize>],
+    cap: usize,
+) -> Vec<usize> {
+    let mut scc_depth = vec![0usize; sccs.len()];
+    for (cid, members) in sccs.iter().enumerate() {
+        let best = members
+            .iter()
+            .flat_map(|&u| edges[u].iter().copied())
+            .filter_map(|v| {
+                let target = scc_of[v];
+                (target != cid).then(|| 1 + scc_depth[target])
+            })
+            .max()
+            .unwrap_or(0);
+        scc_depth[cid] = best.min(cap);
+    }
+    scc_depth
+}
+
+struct TarjanState {
+    index: Vec<usize>,
+    lowlink: Vec<usize>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    scc_of: Vec<usize>,
+    sccs: Vec<Vec<usize>>,
+    next_index: usize,
+}
+
+impl TarjanState {
+    fn new(n: usize) -> Self {
+        Self {
+            index: vec![usize::MAX; n],
+            lowlink: vec![0; n],
+            on_stack: vec![false; n],
+            stack: Vec::with_capacity(n),
+            scc_of: vec![usize::MAX; n],
+            sccs: Vec::new(),
+            next_index: 0,
+        }
+    }
+
+    fn visit_node(&mut self, u: usize, edges: &[BTreeSet<usize>]) -> (usize, Vec<usize>, usize) {
+        let idx = self.next_index;
+        self.next_index += 1;
+        self.index[u] = idx;
+        self.lowlink[u] = idx;
+        self.stack.push(u);
+        self.on_stack[u] = true;
+        (u, edges[u].iter().copied().collect(), 0)
+    }
+
+    fn finish_node(&mut self, u: usize) {
+        if self.lowlink[u] != self.index[u] {
+            return;
+        }
+        let cid = self.sccs.len();
+        let mut members = Vec::new();
+        while let Some(w) = self.stack.pop() {
+            self.on_stack[w] = false;
+            self.scc_of[w] = cid;
+            members.push(w);
+            if w == u {
+                break;
+            }
+        }
+        self.sccs.push(members);
+    }
+
+    fn step_frame(
+        &mut self,
+        frames: &mut Vec<(usize, Vec<usize>, usize)>,
+        edges: &[BTreeSet<usize>],
+    ) {
+        let Some((u, neighbors, edge_i)) = frames.last_mut() else {
+            return;
+        };
+        let u = *u;
+        if let Some(&v) = neighbors.get(*edge_i) {
+            *edge_i += 1;
+            if self.index[v] == usize::MAX {
+                frames.push(self.visit_node(v, edges));
+            } else if self.on_stack[v] {
+                self.lowlink[u] = self.lowlink[u].min(self.index[v]);
+            }
+            return;
+        }
+        self.finish_node(u);
+        let u_low = self.lowlink[u];
+        frames.pop();
+        if let Some((parent, _, _)) = frames.last() {
+            self.lowlink[*parent] = self.lowlink[*parent].min(u_low);
+        }
+    }
+
+    fn run(edges: &[BTreeSet<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
+        let mut st = Self::new(edges.len());
+        let mut frames = Vec::new();
+        for start in 0..edges.len() {
+            if st.index[start] != usize::MAX {
+                continue;
+            }
+            frames.push(st.visit_node(start, edges));
+            while !frames.is_empty() {
+                st.step_frame(&mut frames, edges);
+            }
+        }
+        (st.scc_of, st.sccs)
+    }
+}
+
+fn parse_table_header(t: &str) -> Option<(String, &str, usize)> {
+    let (lhs_raw, rhs) = t.split_once('=')?;
+    if rhs.starts_with('=') {
+        return None;
+    }
+    let lhs = lhs_raw
+        .trim()
+        .trim_start_matches("pub ")
+        .trim_start_matches("export ")
+        .trim_start_matches("const ")
+        .trim_start_matches("static ")
+        .trim_start_matches("let ")
+        .trim_start_matches("var ")
+        .split(':')
+        .next()?
+        .trim();
+    let rhs_t = rhs.trim();
+    let opens = rhs_t
+        .bytes()
+        .filter(|b| matches!(b, b'{' | b'[' | b'('))
+        .count();
+    let closes = rhs_t
+        .bytes()
+        .filter(|b| matches!(b, b'}' | b']' | b')'))
+        .count();
+    (is_frag_ident(lhs) && opens > 0)
+        .then(|| (lhs.to_string(), rhs_t, opens.saturating_sub(closes)))
+}
+
+fn collect_static_tables(
+    cleaned: &[String],
+    line_owner: &[Option<usize>],
+    name_to_indices: &HashMap<String, Vec<usize>>,
+) -> HashMap<String, BTreeSet<usize>> {
+    let mut tables: HashMap<String, BTreeSet<usize>> = HashMap::new();
+    let mut active: Option<(String, usize)> = None;
+
+    for (idx, line) in cleaned.iter().enumerate() {
+        if line_owner[idx].is_some() {
+            active = None;
+            continue;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let (table_name, scan_slice) = if let Some((ref name, ref mut depth)) = active {
+            let opens = t
+                .bytes()
+                .filter(|b| matches!(b, b'{' | b'[' | b'('))
+                .count();
+            let closes = t
+                .bytes()
+                .filter(|b| matches!(b, b'}' | b']' | b')'))
+                .count();
+            *depth = depth.saturating_add(opens).saturating_sub(closes);
+            let out_name = name.clone();
+            if *depth == 0 {
+                active = None;
+            }
+            (out_name, t)
+        } else if let Some((name, rhs_t, depth)) = parse_table_header(t) {
+            if depth > 0 {
+                active = Some((name.clone(), depth));
+            }
+            (name, rhs_t)
+        } else {
+            continue;
+        };
+        let entry = tables.entry(table_name).or_default();
+        for (_, _, ident) in iter_idents(scan_slice) {
+            if let Some(indices) = name_to_indices.get(ident) {
+                entry.extend(indices.iter().copied());
+            }
+        }
+    }
+    tables.retain(|_, v| !v.is_empty());
+    tables
+}
+
+fn has_passthrough_blocker(body: &str) -> bool {
+    const WORDS: [&str; 9] = [
+        "with", "defer", "using", "try", "except", "catch", "throw", "raise", "as",
+    ];
+    const SUBSTRS: [&str; 20] = [
+        ".map_err(",
+        ".ok_or(",
+        ".ok_or_else(",
+        ".unwrap_or(",
+        ".unwrap_or_else(",
+        ".context(",
+        ".with_context(",
+        "fmt.Errorf(",
+        "errors.Wrap(",
+        ".into()",
+        ".try_into()",
+        "From::from(",
+        "TryFrom::try_from(",
+        ".to_string()",
+        ".to_owned()",
+        ".to_vec()",
+        ".parse(",
+        "strconv.",
+        "Array.from(",
+        "Object.fromEntries(",
+    ];
+    WORDS.iter().any(|w| count_word_occurrences(body, w) > 0)
+        || SUBSTRS.iter().any(|s| body.contains(s))
+}
+
+fn is_frag_pass_through(callable: &FragCallable, cleaned: &[String]) -> bool {
+    if callable.sloc > MAX_FRAG_PASSTHROUGH_SLOC || callable.cc != 1 || callable.is_exempt {
+        return false;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !callable.inline_body.trim().is_empty() {
+        parts.push(callable.inline_body.trim());
+    }
+    parts.extend(
+        cleaned[callable.sig_end_idx + 1..callable.end_idx]
+            .iter()
+            .map(|l| l.trim())
+            .filter(|t| !t.is_empty() && !matches!(*t, "{" | "}" | "};")),
+    );
+    let joined = parts.join(" ");
+    let trimmed = joined.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() || trimmed.contains(';') || has_passthrough_blocker(trimmed) {
+        return false;
+    }
+    let no_ret = trimmed.strip_prefix("return ").unwrap_or(trimmed).trim();
+    let expr = no_ret
+        .strip_prefix("await ")
+        .unwrap_or(no_ret)
+        .trim()
+        .trim_end_matches('?')
+        .trim_end_matches(".await")
+        .trim();
+
+    let Some(open) = expr.find('(') else {
+        return false;
+    };
+    let Some(close) = find_matching_paren(expr, open) else {
+        return false;
+    };
+    if close + 1 != expr.len() {
+        return false;
+    }
+    let callee_path = expr[..open].trim();
+    let callee_name = callee_path.rsplit(['.', ':']).next().unwrap_or("").trim();
+    let valid_callee = !callee_path.is_empty()
+        && callee_path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'<' | b'>'))
+        && is_frag_ident(callee_name)
+        && callee_name != callable.name
+        && !matches!(
+            callee_name,
+            "int"
+                | "str"
+                | "float"
+                | "bool"
+                | "list"
+                | "dict"
+                | "tuple"
+                | "set"
+                | "Number"
+                | "String"
+                | "Boolean"
+        );
+    let args_str = expr[open + 1..close].trim();
+    if !valid_callee || args_str.contains('(') {
+        return false;
+    }
+    let args = split_top_level_commas(args_str);
+    if callable.params.is_empty() {
+        return args.is_empty();
+    }
+    let forwarded = callable
+        .params
+        .iter()
+        .filter(|param| {
+            args.iter().any(|arg| {
+                let val = arg.split('=').next_back().unwrap_or(arg).trim();
+                let core = val
+                    .trim_start_matches("&mut ")
+                    .trim_start_matches('&')
+                    .trim_start_matches("**")
+                    .trim_start_matches('*')
+                    .trim_start_matches("...")
+                    .trim_end_matches("...")
+                    .trim();
+                core == param.as_str()
+            })
+        })
+        .count();
+    forwarded * 5 >= callable.params.len() * 4
+}
+
+/// Analyzes cumulative file-level micro-fragmentation and pass-through ratio across
+/// Python, TypeScript/JS, Rust, and Go.
+pub fn analyze_file_fragmentation(
+    path: &str,
+    source: &str,
+    test_refs: &BTreeSet<String>,
+) -> FileFragmentation {
+    let Some(lang) = FragLang::from_path(path) else {
+        return FileFragmentation::default();
+    };
+    let lines = py::splitlines(source, false);
+    let mut cleaner = LineCleaner::new(lang);
+    let cleaned: Vec<String> = lines.iter().map(|raw| cleaner.clean_line(raw)).collect();
+    let callables = match lang {
+        FragLang::Py => extract_py_callables(&lines, &cleaned),
+        FragLang::Ts => extract_ts_callables(&cleaned),
+        FragLang::Rs => extract_rs_callables(&cleaned),
+        FragLang::Go => extract_go_callables(&cleaned),
+    };
+    if callables.is_empty() {
+        return FileFragmentation::default();
+    }
+
+    let mut line_owner: Vec<Option<usize>> = vec![None; lines.len()];
+    for (idx, c) in callables.iter().enumerate() {
+        for slot in &mut line_owner[c.start_idx..c.end_idx] {
+            *slot = Some(idx);
+        }
+    }
+
+    let mut graph = FragGraph::new(&callables);
+    let tables = collect_static_tables(&cleaned, &line_owner, &graph.name_to_indices);
+
+    for (idx, c) in callables.iter().enumerate() {
+        if !c.inline_body.is_empty() {
+            graph.scan_text(&c.inline_body, Some(idx), &c.params);
+            graph.link_static_tables(&c.inline_body, idx, &tables);
+        }
+        for line in &cleaned[c.sig_end_idx + 1..c.end_idx] {
+            graph.scan_text(line, Some(idx), &c.params);
+            graph.link_static_tables(line, idx, &tables);
+        }
+    }
+    for (line_idx, line) in cleaned.iter().enumerate() {
+        if line_owner[line_idx].is_none() {
+            graph.scan_text(line, None, &[]);
+        }
+    }
+    graph.mark_mutual_recursion();
+
+    let single_use_micro: Vec<String> = callables
+        .iter()
+        .enumerate()
+        .filter(|&(idx, c)| {
+            c.is_private
+                && !c.is_exempt
+                && graph.effective_in_degree[idx] == 1
+                && c.sloc <= MAX_MICRO_SLOC
+                && c.cc <= MAX_MICRO_CC
+                && !graph.is_recursive[idx]
+                && !graph.passed_as_callback[idx]
+                && !test_refs.contains(&c.name)
+        })
+        .map(|(_, c)| c.name.clone())
+        .collect();
+    let pass_throughs: Vec<String> = callables
+        .iter()
+        .filter(|c| is_frag_pass_through(c, &cleaned))
+        .map(|c| c.name.clone())
+        .collect();
+
+    let callable_defs = callables.len();
+    let micro_fraction = single_use_micro.len() as f64 / callable_defs as f64;
+    FileFragmentation {
+        callable_defs,
+        single_use_micro,
+        pass_throughs,
+        call_depth_p95: graph.call_depth_p95(),
+        micro_fraction,
+    }
+}
+
+/// Checks for cumulative file-level micro-fragmentation and pass-through wrapper spam
+/// (`loki/micro-fragmentation`).
+pub fn check_file_fragmentation(
+    path: &str,
+    source: &str,
+    test_refs: &BTreeSet<String>,
+) -> Option<String> {
+    let report = analyze_file_fragmentation(path, source, test_refs);
+    let triggered = report.callable_defs >= MIN_FRAG_CALLABLE_DEFS
+        && (report.micro_fraction >= MIN_MICRO_FRACTION
+            || report.pass_throughs.len() >= MIN_PASSTHROUGH_COUNT
+            || (report.call_depth_p95 >= MIN_DEEP_CALL_DEPTH_P95
+                && report.single_use_micro.len() >= MIN_DEEP_MICRO_COUNT));
+    if !triggered {
+        return None;
+    }
+
+    let inline_list = if !report.single_use_micro.is_empty() {
+        report.single_use_micro.join(", ")
+    } else {
+        report.pass_throughs.join(", ")
+    };
+    let pt_note = if !report.pass_throughs.is_empty() && !report.single_use_micro.is_empty() {
+        format!("; pass-throughs: {}", report.pass_throughs.join(", "))
+    } else {
+        String::new()
+    };
+
+    Some(format!(
+        "{path}:1: loki/micro-fragmentation: {} callables with {} single-use micro-helpers ({:.0}%), {} pass-throughs, p95 call depth {} | Fix: inline single-caller helpers back into call sites: {inline_list}{pt_note}.",
+        report.callable_defs,
+        report.single_use_micro.len(),
+        report.micro_fraction * 100.0,
+        report.pass_throughs.len(),
+        report.call_depth_p95,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

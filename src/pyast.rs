@@ -776,20 +776,124 @@ fn request_tainted_calls(
     calls
 }
 
+fn split_ident_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for part in ident.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = part.chars().collect();
+        let mut start = 0usize;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let curr = chars[i];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            let boundary = (curr.is_ascii_uppercase() && !prev.is_ascii_uppercase())
+                || (curr.is_ascii_uppercase() && prev.is_ascii_uppercase() && next_lower);
+            if boundary {
+                words.push(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                );
+                start = i;
+            }
+        }
+        words.push(
+            chars[start..]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase(),
+        );
+    }
+    words
+}
+
+fn is_secret_identifier(name: &str) -> bool {
+    let words = split_ident_words(name);
+    words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "secret"
+                | "token"
+                | "apikey"
+                | "password"
+                | "passwd"
+                | "hmac"
+                | "mac"
+                | "signature"
+                | "sig"
+                | "jwt"
+                | "bearer"
+                | "webhook"
+                | "auth"
+                | "credential"
+                | "credentials"
+        )
+    }) || words
+        .windows(2)
+        .any(|pair| pair[0] == "api" && pair[1] == "key")
+}
+
+fn is_hmac_identifier(name: &str) -> bool {
+    split_ident_words(name)
+        .iter()
+        .any(|w| matches!(w.as_str(), "hmac" | "mac"))
+}
+
+fn is_hmac_call(tree: &Tree, node: usize) -> bool {
+    tree.kind(node) == "Call"
+        && matches!(
+            tree.func_text(node),
+            "hmac.new" | "hmac.HMAC" | "hmac.digest" | "HMAC"
+        )
+}
+
+fn is_hmac_receiver(tree: &Tree, node: usize, derived: &HashSet<String>) -> bool {
+    if is_hmac_call(tree, node) {
+        return true;
+    }
+    match tree.kind(node) {
+        "Name" => {
+            let id = tree.str(node, "id").unwrap_or("");
+            derived.contains(id) || is_hmac_identifier(id)
+        }
+        "Attribute" => {
+            let attr = tree.str(node, "attr").unwrap_or("");
+            derived.contains(attr) || is_hmac_identifier(attr)
+        }
+        _ => false,
+    }
+}
+
 fn secret_value(tree: &Tree, node: usize, derived: &HashSet<String>) -> bool {
+    if is_hmac_call(tree, node) {
+        return true;
+    }
     if tree.kind(node) == "Call"
         && let Some(func) = tree.node(node, "func")
         && tree.kind(func) == "Attribute"
     {
-        return matches!(tree.str(func, "attr"), Some("digest" | "hexdigest"));
+        let attr = tree.str(func, "attr");
+        let recv = tree.node(func, "value");
+        if matches!(attr, Some("digest" | "hexdigest")) {
+            return recv.is_some_and(|r| is_hmac_receiver(tree, r, derived));
+        }
+        if matches!(
+            attr,
+            Some("lower" | "upper" | "strip" | "lstrip" | "rstrip" | "encode" | "decode")
+        ) {
+            return recv.is_some_and(|r| secret_value(tree, r, derived));
+        }
+        return false;
     }
     let name = match tree.kind(node) {
         "Attribute" => tree.str(node, "attr").unwrap_or(""),
-        _ => tree.str(node, "id").unwrap_or(""),
+        "Name" => tree.str(node, "id").unwrap_or(""),
+        _ => return false,
     };
-    static SECRET: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)(?:signature|hmac|digest)$").expect("static"));
-    derived.contains(name) || SECRET.is_match(name)
+    derived.contains(name) || is_secret_identifier(name)
 }
 
 fn computed_call(tree: &Tree, node: usize, values: &HashMap<String, String>) -> Option<String> {
@@ -930,20 +1034,33 @@ fn check_request_auth(
     Ok(())
 }
 
+fn assign_targets(tree: &Tree, node: usize) -> Vec<usize> {
+    match tree.kind(node) {
+        "Assign" => tree.list(node, "targets"),
+        "AnnAssign" => tree.node(node, "target").into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn collect_derived_secrets(tree: &Tree, walked: &[usize]) -> HashSet<String> {
     let mut derived: HashSet<String> = HashSet::new();
     for &node in walked {
-        if tree.kind(node) == "Assign"
-            && let Some(value) = tree.node(node, "value")
-            && tree
-                .walk(value)
-                .iter()
-                .any(|&item| secret_value(tree, item, &HashSet::new()))
-        {
-            for target in tree.list(node, "targets") {
-                if tree.kind(target) == "Name" {
-                    derived.insert(tree.str(target, "id").unwrap_or("").to_string());
-                }
+        let targets = assign_targets(tree, node);
+        if targets.is_empty() {
+            continue;
+        }
+        let Some(value) = tree.node(node, "value") else {
+            continue;
+        };
+        if !secret_value(tree, value, &derived) {
+            continue;
+        }
+        for target in targets {
+            if let Some(id) = (tree.kind(target) == "Name")
+                .then(|| tree.str(target, "id"))
+                .flatten()
+            {
+                derived.insert(id.to_string());
             }
         }
     }

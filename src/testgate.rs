@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 const MIN_COVERAGE_PCT: usize = 75;
 const MAX_STOP_RETRIES: usize = 2;
 const FAILURE_TAIL_LINES: usize = 20;
+const MAX_STOP_STRUCTURAL_FINDINGS: usize = 3;
 
 pub(crate) fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -29,7 +30,7 @@ pub(crate) fn is_test_path(path: &str) -> bool {
         || lower.contains(".spec.")
 }
 
-fn is_source_path(path: &str) -> bool {
+pub(crate) fn is_source_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [
         ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".ex", ".exs",
@@ -423,6 +424,65 @@ fn run_detected_tests(
     Ok(())
 }
 
+const WAVE3_RANK_TABLE: &[(&str, u8)] = &[
+    (": loki/lossy-error-swallow:", 0),
+    (": loki/temporal-state:", 1),
+    (": loki/dict-control-flow:", 1),
+    (": loki/bumpy-road:", 2),
+    (": loki/data-clump:", 3),
+    (": loki/monolith-cohesion:", 4),
+];
+
+fn wave3_finding_rank(note: &str) -> u8 {
+    WAVE3_RANK_TABLE
+        .iter()
+        .find_map(|(rule, rank)| note.contains(rule).then_some(*rank))
+        .unwrap_or(5)
+}
+
+fn check_wave3_structural(
+    root: &Path,
+    prod_changed: &BTreeSet<String>,
+    deadline: Deadline,
+) -> Vec<String> {
+    let rel_refs: Vec<&str> = prod_changed.iter().map(String::as_str).collect();
+    let base_texts = crate::git::texts_at(root, "HEAD", &rel_refs, deadline).unwrap_or_default();
+    let loc_map = git_output(root, &["diff", "--numstat", "HEAD"], deadline, None)
+        .map(|raw| crate::pre_pr::changed_loc_by_file(&String::from_utf8_lossy(&raw)))
+        .unwrap_or_default();
+    let test_refs = crate::pre_pr::collect_test_refs(root);
+
+    let mut findings = Vec::new();
+    for rel in prod_changed {
+        let Ok(after) = std::fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        let before = base_texts
+            .get(rel)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let file_changed_loc = loc_map
+            .get(rel)
+            .copied()
+            .unwrap_or_else(|| after.lines().filter(|line| !line.trim().is_empty()).count());
+        crate::pre_pr::check_wave3_file_levers(
+            rel,
+            before,
+            &after,
+            file_changed_loc,
+            &test_refs,
+            &mut findings,
+        );
+    }
+    findings.sort_by(|a, b| {
+        wave3_finding_rank(a)
+            .cmp(&wave3_finding_rank(b))
+            .then_with(|| a.cmp(b))
+    });
+    findings.truncate(MAX_STOP_STRUCTURAL_FINDINGS);
+    findings
+}
+
 /// Runs the deterministic test & coverage stop-gate for `root`.
 pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report, CheckError> {
     let changed = changed_files(root, deadline);
@@ -441,7 +501,10 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
     let mut warnings = Vec::new();
 
     if let Some(gd) = crate::run::git_dir_for(root) {
-        let ledger = crate::obligations::ObligationLedger::load(&gd);
+        let mut ledger = crate::obligations::ObligationLedger::load(&gd);
+        if ledger.prune_resolved_duplicate_symbols(root) {
+            let _ = ledger.save(&gd);
+        }
         blocking.extend(ledger.commit_blockers());
     }
 
@@ -522,6 +585,8 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
             warnings.extend(mut_report.warnings);
         }
     }
+
+    blocking.extend(check_wave3_structural(root, &prod_changed, deadline));
 
     if blocking.is_empty() {
         if let Some(ref path) = retry_file {

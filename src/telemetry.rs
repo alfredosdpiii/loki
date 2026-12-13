@@ -53,6 +53,41 @@ pub fn extract_note_path(note: &str) -> Option<&str> {
     (!path.is_empty()).then_some(path)
 }
 
+/// Extracts the backtick-quoted symbol name from a formatted Loki note, or `""` if absent.
+pub fn extract_note_symbol(note: &str) -> &str {
+    let Some((_, rest)) = note.split_once(": loki/") else {
+        return "";
+    };
+    let rule_end = rest
+        .find(|c: char| c == ':' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let body = rest[rule_end..].split(" | ").next().unwrap_or("");
+    body.split_once('`')
+        .and_then(|(_, tail)| tail.split_once('`').map(|(sym, _)| sym.trim()))
+        .unwrap_or("")
+}
+
+/// Maps a Loki rule ID to its oscillation strike family.
+/// Couples `loki/slop-complexity` and `loki/cc-gauge` under `"complexity"` so they never decouple.
+pub fn rule_family(rule: &str) -> &str {
+    match rule {
+        "loki/slop-complexity" | "loki/cc-gauge" => "complexity",
+        other => other,
+    }
+}
+
+/// Returns the `(path, symbol, rule_family)` oscillation strike key for a formatted Loki note.
+pub fn strike_key(note: &str) -> Option<(String, String, String)> {
+    let path = extract_note_path(note)?;
+    let rule = extract_rule_id(note)?;
+    let symbol = extract_note_symbol(note);
+    Some((
+        path.to_string(),
+        symbol.to_string(),
+        rule_family(rule).to_string(),
+    ))
+}
+
 /// Appends telemetry events for a list of formatted notes (`outcome` is `"fired"` or `"bypassed"`).
 pub fn record_notes(git_dir: &Path, notes: &[String], outcome: &str) {
     record_notes_with_stage(git_dir, notes, "protect", outcome);
@@ -77,18 +112,19 @@ pub fn record_notes_with_stage(git_dir: &Path, notes: &[String], stage: &str, ou
             continue;
         };
         let path = extract_note_path(note).unwrap_or("");
-        let line = if path.is_empty() {
-            json!({ "ts": ts, "rule": rule, "stage": stage, "outcome": outcome }).to_string()
-        } else {
-            json!({
-                "ts": ts,
-                "rule": rule,
-                "stage": stage,
-                "path": path,
-                "outcome": outcome,
-            })
-            .to_string()
-        };
+        let symbol = extract_note_symbol(note);
+        let mut obj = Map::new();
+        obj.insert("ts".into(), json!(ts));
+        obj.insert("rule".into(), json!(rule));
+        obj.insert("stage".into(), json!(stage));
+        if !path.is_empty() {
+            obj.insert("path".into(), json!(path));
+        }
+        if !symbol.is_empty() {
+            obj.insert("symbol".into(), json!(symbol));
+        }
+        obj.insert("outcome".into(), json!(outcome));
+        let line = Value::Object(obj).to_string();
         if writeln!(file, "{line}").is_err() {
             break;
         }
@@ -146,6 +182,63 @@ pub fn recent_edit_count(git_dir: &Path, relative: &str, window_secs: u64) -> us
         .get(relative)
         .copied()
         .unwrap_or(0)
+}
+
+/// Counts recent consecutive `"blocked"` strikes per `(path, symbol, rule_family)` within
+/// `window_secs`, resetting strikes for a path whenever a `"clean"` pass is recorded.
+pub fn recent_blocked_strikes(
+    git_dir: &Path,
+    window_secs: u64,
+) -> HashMap<(String, String, String), usize> {
+    let Ok(raw) = std::fs::read_to_string(telemetry_path(git_dir)) else {
+        return HashMap::new();
+    };
+    count_recent_blocked_strikes(&raw, now_secs(), window_secs)
+}
+
+pub(crate) fn count_recent_blocked_strikes(
+    raw: &str,
+    now: u64,
+    window_secs: u64,
+) -> HashMap<(String, String, String), usize> {
+    let mut counts: HashMap<(String, String, String), usize> = HashMap::new();
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(ts) = v.get("ts").and_then(Value::as_u64) else {
+            continue;
+        };
+        if now.saturating_sub(ts) > window_secs {
+            continue;
+        }
+        let Some(outcome) = v.get("outcome").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(path) = v
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+        else {
+            continue;
+        };
+        if outcome == "clean" {
+            counts.retain(|(p, _, _), _| p != path);
+            continue;
+        }
+        if outcome != "blocked" {
+            continue;
+        }
+        let Some(rule) = v.get("rule").and_then(Value::as_str) else {
+            continue;
+        };
+        let symbol = v.get("symbol").and_then(Value::as_str).unwrap_or("");
+        let family = rule_family(rule);
+        *counts
+            .entry((path.to_string(), symbol.to_string(), family.to_string()))
+            .or_insert(0) += 1;
+    }
+    counts
 }
 
 /// Appends a per-analyzer wall-clock duration sample (`ms`) to `<git-dir>/loki-telemetry.jsonl`.
@@ -743,5 +836,41 @@ mod tests {
         record_latency(dir.path(), "tsc", 3800);
         assert!(should_defer_analyzer(dir.path(), "tsc", 3000));
         assert!(!should_defer_analyzer(dir.path(), "tsc", 5000));
+    }
+
+    #[test]
+    fn counts_consecutive_blocked_strikes_with_complexity_family_and_clean_reset() {
+        let now = 10_000u64;
+        let data = r#"{"ts":9950,"rule":"loki/slop-complexity","stage":"hook","path":"a.py","symbol":"dispatch","outcome":"blocked"}
+{"ts":9960,"rule":"loki/cc-gauge","stage":"hook","path":"a.py","symbol":"dispatch","outcome":"blocked"}
+{"ts":9970,"rule":"loki/cognitive-load","stage":"hook","path":"a.py","symbol":"other","outcome":"blocked"}
+{"ts":9980,"rule":"loki/micro-helper-sprawl","stage":"hook","path":"b.py","outcome":"blocked"}
+{"ts":9990,"stage":"hook","path":"b.py","outcome":"clean"}
+{"ts":9995,"rule":"loki/micro-helper-sprawl","stage":"hook","path":"b.py","outcome":"blocked"}
+{"ts":9000,"rule":"loki/cc-gauge","stage":"hook","path":"a.py","symbol":"dispatch","outcome":"blocked"}
+"#;
+        let strikes = count_recent_blocked_strikes(data, now, 600);
+        assert_eq!(
+            strikes.get(&("a.py".into(), "dispatch".into(), "complexity".into())),
+            Some(&2),
+            "slop-complexity and cc-gauge must share complexity family and ignore expired strikes"
+        );
+        assert_eq!(
+            strikes.get(&("a.py".into(), "other".into(), "loki/cognitive-load".into())),
+            Some(&1),
+        );
+        assert_eq!(
+            strikes.get(&("b.py".into(), "".into(), "loki/micro-helper-sprawl".into())),
+            Some(&1),
+            "clean event must reset prior strikes on the same file"
+        );
+        assert_eq!(
+            strike_key("a.py:10: loki/slop-complexity: CC=14 on `dispatch` | Fix: simplify `x`"),
+            Some(("a.py".into(), "dispatch".into(), "complexity".into()))
+        );
+        assert_eq!(
+            strike_key("a.py:10: loki/micro-helper-sprawl: added 3 helpers | Fix: inline `x`"),
+            Some(("a.py".into(), "".into(), "loki/micro-helper-sprawl".into()))
+        );
     }
 }

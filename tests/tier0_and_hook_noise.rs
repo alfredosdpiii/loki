@@ -384,26 +384,29 @@ def unrelated_helper(val: int) -> int:
         "passing PostToolUse must not emit additionalContext: stdout={stdout}"
     );
 
-    let with_new_debt = format!(
-        "{two_line_fix}\n\
-def newly_added_nested(items: list[int], flag: bool) -> int:\n\
-    acc = 0\n\
-    for item in items:\n\
-        if item > 0:\n\
-            for step in range(item):\n\
-                if flag:\n\
-                    if step % 2 == 0:\n\
-                        if step > 3:\n\
-                            acc += step\n\
-                        else:\n\
-                            acc += 1\n\
-                    elif step % 3 == 0:\n\
-                        acc += 2\n\
-                else:\n\
-                    if step > 5:\n\
-                        acc -= 1\n\
-    return acc\n"
-    );
+    let newly_added = r#"
+def newly_added_nested(rows: list[list[int]], mode: str) -> int:
+    result = 0
+    idx = 0
+    while idx < len(rows):
+        row = rows[idx]
+        if row:
+            for val in row:
+                if mode == "strict":
+                    if val > 10:
+                        if val % 2 == 0:
+                            result += val * 2
+                        elif val % 5 == 0:
+                            result += val
+                    else:
+                        if val < -3:
+                            result -= val
+                elif mode == "loose" and val != 0:
+                    result += 1
+        idx += 1
+    return result
+"#;
+    let with_new_debt = format!("{two_line_fix}{newly_added}");
     std::fs::write(root.join("legacy.py"), &with_new_debt).expect("write net-new debt");
 
     let new_debt_out = run_loki_stdin(
@@ -494,7 +497,106 @@ def hop_a(x: int) -> int:
 }
 
 #[test]
-fn thrash_backoff_demotes_slop_complexity_and_settle_uses_real_edit_round() {
+fn five_normal_edits_do_not_disable_structural_rules_and_skip_scope_ssm_shadow() {
+    let dir = init_repo(
+        &[("work.py", "def ok(x: int) -> int:\n    return x\n")],
+        None,
+    );
+    let root = dir.path();
+    let root_s = root.to_str().unwrap();
+
+    write_recent_edits(root, "work.py", 6);
+
+    let with_debt = "\
+def _step_a(a: int, b: int, c: int, d: int) -> int:
+    if a == 1 and b == 2:
+        return 10
+    if c == 3 or d == 4:
+        return 20
+    if a + b > c:
+        return 30
+    if c + d > a:
+        return 40
+    return 0
+
+
+def _step_b(a: int, b: int, c: int, d: int) -> int:
+    if a == 5 and b == 6:
+        return 50
+    if c == 7 or d == 8:
+        return 60
+    if a * b > c:
+        return 70
+    if c * d > a:
+        return 80
+    return 0
+
+
+def _step_c(a: int, b: int, c: int, d: int) -> int:
+    if a == 9 and b == 10:
+        return 90
+    if c == 11 or d == 12:
+        return 100
+    if a - b > c:
+        return 110
+    if c - d > a:
+        return 120
+    return 0
+
+
+def gauge_orchestrator(a: int, b: int, c: int, d: int) -> int:
+    return _step_a(a, b, c, d) + _step_b(a, b, c, d) + _step_c(a, b, c, d)
+
+
+def deep_nested(items: list[int], flag: bool) -> int:
+    total = 0
+    for item in items:
+        if item > 0:
+            for step in range(item):
+                if flag:
+                    if step % 2 == 0:
+                        if step > 3:
+                            total += step
+                        else:
+                            total += 1
+                    elif step % 3 == 0:
+                        total += 2
+                else:
+                    if step > 5:
+                        total -= 1
+    return total
+";
+    std::fs::write(root.join("work.py"), with_debt).expect("write work.py");
+
+    let hook_out = run_loki_stdin(
+        &["--root", root_s, "hook", "--harness", "claude"],
+        &json!({
+            "cwd": root_s,
+            "tool_name": "Write",
+            "tool_input": { "file_path": "work.py" }
+        }),
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&hook_out.stderr);
+    assert_eq!(
+        hook_out.status.code(),
+        Some(2),
+        "6 normal edits must NOT disable cc-gauge or cognitive-load on new functions: stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("loki/cc-gauge") || stderr.contains("loki/cognitive-load"),
+        "expected cc-gauge or cognitive-load to still block, got: {stderr}"
+    );
+    let telemetry =
+        std::fs::read_to_string(root.join(".git/loki-telemetry.jsonl")).unwrap_or_default();
+    assert!(
+        !stderr.contains("loki/scope-ssm-shadow") && !telemetry.contains("loki/scope-ssm-shadow"),
+        "scope-ssm-shadow must not fire in PostToolUse: stderr={stderr} telemetry={telemetry}"
+    );
+}
+
+#[test]
+fn two_blocked_strikes_demote_same_symbol_complexity_and_record_obligation() {
     let dir = init_repo(
         &[("complex.py", "def ok(x: int) -> int:\n    return x\n")],
         None,
@@ -502,24 +604,23 @@ fn thrash_backoff_demotes_slop_complexity_and_settle_uses_real_edit_round() {
     let root = dir.path();
     let root_s = root.to_str().unwrap();
 
-    let high_cc = "\
-def dispatch(a: int, b: int, c: int, d: int, e: int) -> int:
+    let high_cc = r#"def dispatch(a: int, b: int, c: int, d: int, e: int) -> int:
     out = 0
-    if a > 0 and b > 0:
+    if a > 0:
         out += 1
-    if b > 1 or c > 1:
+    if b > 1:
         out += 2
-    if c > 2 and d > 2:
+    if c > 2:
         out += 3
-    if d > 3 or e > 3:
+    if d > 3:
         out += 4
-    if a + b > 5:
+    if e > 4:
         out += 5
-    if b + c > 6:
+    if a + b > 5:
         out += 6
-    if c + d > 7:
+    if b + c > 6:
         out += 7
-    if d + e > 8:
+    if c + d > 7:
         out += 8
     if a == 9:
         out += 9
@@ -530,11 +631,28 @@ def dispatch(a: int, b: int, c: int, d: int, e: int) -> int:
     if d == 12:
         out += 12
     return out
-";
+"#;
     std::fs::write(root.join("complex.py"), high_cc).expect("write complex.py");
-    write_recent_edits(root, "complex.py", 5);
 
-    let thrash_out = run_loki_stdin(
+    for strike in 1..=2 {
+        let out = run_loki_stdin(
+            &["--root", root_s, "hook", "--harness", "claude"],
+            &json!({
+                "cwd": root_s,
+                "tool_name": "Write",
+                "tool_input": { "file_path": "complex.py" }
+            }),
+            &[],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "strike {strike} on (complex.py, dispatch, complexity) must still block: stderr={err}"
+        );
+    }
+
+    let demoted_out = run_loki_stdin(
         &["--root", root_s, "hook", "--harness", "claude"],
         &json!({
             "cwd": root_s,
@@ -543,14 +661,73 @@ def dispatch(a: int, b: int, c: int, d: int, e: int) -> int:
         }),
         &[],
     );
-    let thrash_err = String::from_utf8_lossy(&thrash_out.stderr);
+    let demoted_err = String::from_utf8_lossy(&demoted_out.stderr);
     assert!(
-        thrash_out.status.success(),
-        "slop-complexity and non-Tier-0 findings must demote under thrash backoff / round >= MAX_ROUNDS: stderr={thrash_err}"
+        demoted_out.status.success(),
+        "3rd attempt after 2 blocked strikes on (complex.py, dispatch, complexity) must demote: stderr={demoted_err}"
     );
     assert!(
-        thrash_out.stdout.is_empty(),
+        demoted_out.stdout.is_empty(),
         "demoted passing hook must not emit additionalContext"
+    );
+
+    let ledger = ObligationLedger::load(&root.join(".git"));
+    assert!(
+        ledger.open.iter().any(|ob| {
+            ob.file == "complex.py"
+                && (ob.rule == "loki/slop-complexity" || ob.rule == "loki/cc-gauge")
+        }),
+        "strike-demoted complexity finding must be recorded in ObligationLedger: {:?}",
+        ledger.open
+    );
+    assert!(
+        ledger
+            .commit_blockers()
+            .iter()
+            .any(|b| b.contains("dispatch") && b.contains("unresolved deferred obligation")),
+        "Stop/pre-pr commit_blockers must surface deferred complexity debt: {:?}",
+        ledger.commit_blockers()
+    );
+
+    let other_fn = r#"
+def newly_nested(items: list[int], flag: bool) -> int:
+    acc = 0
+    for item in items:
+        if item > 0:
+            for step in range(item):
+                if flag:
+                    if step % 2 == 0:
+                        if step > 3:
+                            acc += step
+                        else:
+                            acc += 1
+                    elif step % 3 == 0:
+                        acc += 2
+                else:
+                    if step > 5:
+                        acc -= 1
+    return acc
+"#;
+    let with_other_fn = format!("{high_cc}{other_fn}");
+    std::fs::write(root.join("complex.py"), with_other_fn).expect("write other fn");
+    let other_out = run_loki_stdin(
+        &["--root", root_s, "hook", "--harness", "claude"],
+        &json!({
+            "cwd": root_s,
+            "tool_name": "Write",
+            "tool_input": { "file_path": "complex.py" }
+        }),
+        &[],
+    );
+    let other_err = String::from_utf8_lossy(&other_out.stderr);
+    assert_eq!(
+        other_out.status.code(),
+        Some(2),
+        "different function/rule in same file must still block even when dispatch is strike-demoted: stderr={other_err}"
+    );
+    assert!(
+        other_err.contains("newly_nested") && other_err.contains("loki/cognitive-load"),
+        "expected newly_nested cognitive-load to block, got: {other_err}"
     );
 }
 

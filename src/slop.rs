@@ -1759,36 +1759,143 @@ fn count_verbose_lines(
     Ok(verbose)
 }
 
-fn slop_contributions(
-    eroded_share: Num,
-    eroded_count: usize,
-    duplication: Num,
-    clone_count: usize,
-    cycle_density: Num,
-    cycle_count: usize,
-) -> (Map<String, Value>, i64) {
-    let dimensions = [
-        (
-            "complexity-erosion",
-            0.5,
-            eroded_share,
-            0.25,
-            eroded_count,
-            20.0,
-        ),
-        ("duplication", 0.3, duplication, 0.15, clone_count, 15.0),
-        ("import-cycle", 0.2, cycle_density, 0.10, cycle_count, 5.0),
-    ];
-    let mut contributions = Map::new();
-    let mut total = 0.0;
-    for (name, weight, density, saturation, count, scale) in dimensions {
-        let points =
-            (saturate(density.value(), saturation) + count_points(count as f64, scale)) / 2.0;
-        let value = py::round(weight * points, 2);
-        total += value;
-        contributions.insert(name.into(), json!(value));
+const RED_BREACH_THRESHOLD: f64 = 60.0;
+
+struct DimensionSpec {
+    name: &'static str,
+    weight: f64,
+    density: f64,
+    saturation: f64,
+    count: usize,
+    scale: f64,
+    numerator: f64,
+    denominator: usize,
+}
+
+struct SlopScore {
+    contributions: Map<String, Value>,
+    dimensions: Map<String, Value>,
+    breach_floor: i64,
+    index: i64,
+}
+
+#[derive(Default)]
+struct LeverMetrics {
+    gauge_eroded: usize,
+    extra_gauge_eroded: usize,
+    bumpy_road: usize,
+    dummy_table_params: usize,
+    frag_callables: usize,
+    micro_helpers: usize,
+    pass_throughs: usize,
+    monolith_files: usize,
+    data_clumps: usize,
+    temporal_states: usize,
+    lossy_swallows: usize,
+    dict_control_flows: usize,
+}
+
+impl LeverMetrics {
+    fn integrity_defects(&self) -> usize {
+        self.data_clumps + self.temporal_states + self.lossy_swallows + self.dict_control_flows
     }
-    (contributions, ((total + 0.5) as i64).clamp(0, 100))
+
+    fn fragmentation_count(&self) -> usize {
+        self.micro_helpers + self.pass_throughs + self.dummy_table_params
+    }
+}
+
+fn collect_test_refs(files: &[(String, String)], excludes: &[String]) -> BTreeSet<String> {
+    files
+        .iter()
+        .filter(|(path, _)| is_complexity_source_with(path, excludes) && is_test_path(path))
+        .flat_map(|(_, text)| {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|tok| tok.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn collect_lever_metrics(
+    production: &[(String, String)],
+    eroded_keys: &HashSet<(&str, &str)>,
+    test_refs: &BTreeSet<String>,
+) -> LeverMetrics {
+    let mut m = LeverMetrics::default();
+    for (path, text) in production {
+        let gauge_fns = crate::cc_gauge::analyze_gauge(path, text);
+        for g in &gauge_fns {
+            if g.effective_cc > crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT {
+                m.gauge_eroded += 1;
+                if !eroded_keys.contains(&(path.as_str(), g.name.as_str())) {
+                    m.extra_gauge_eroded += 1;
+                }
+            }
+            m.dummy_table_params += g.dummy_table_params.len();
+        }
+        m.bumpy_road += crate::cc_gauge::analyze_bumpy_road(path, text)
+            .into_iter()
+            .filter(crate::cc_gauge::BumpyRoadReport::is_bumpy)
+            .count();
+        let frag = crate::cognitive::analyze_file_fragmentation(path, text, test_refs);
+        m.frag_callables += frag.callable_defs;
+        m.micro_helpers += frag.single_use_micro.len();
+        m.pass_throughs += frag.pass_throughs.len();
+        if crate::cohesion::check_intra_file_cohesion(path, text).is_some() {
+            m.monolith_files += 1;
+        }
+        let integ = crate::integrity::analyze_integrity(path, text);
+        m.data_clumps += integ.data_clump_count;
+        m.temporal_states += integ.temporal_state_count;
+        m.lossy_swallows += integ.lossy_swallow_count;
+        m.dict_control_flows += integ.dict_control_flow_count;
+    }
+    m
+}
+
+fn slop_contributions(specs: &[DimensionSpec]) -> SlopScore {
+    let mut contributions = Map::new();
+    let mut dimensions = Map::new();
+    let mut total = 0.0;
+    let mut max_red_points: f64 = 0.0;
+    for spec in specs {
+        let points = (saturate(spec.density, spec.saturation)
+            + count_points(spec.count as f64, spec.scale))
+            / 2.0;
+        let rounded_points = py::round(points, 2);
+        let contribution = py::round(spec.weight * points, 2);
+        let breach = points >= RED_BREACH_THRESHOLD;
+        if breach && points > max_red_points {
+            max_red_points = points;
+        }
+        total += contribution;
+        contributions.insert(spec.name.into(), json!(contribution));
+        dimensions.insert(
+            spec.name.into(),
+            json!({
+                "points": rounded_points,
+                "numerator": py::round(spec.numerator, 2),
+                "denominator": spec.denominator,
+                "weight": spec.weight,
+                "contribution": contribution,
+                "breach": breach,
+            }),
+        );
+    }
+    let weighted_index = ((total + 0.5) as i64).clamp(0, 100);
+    let breach_floor = if max_red_points >= RED_BREACH_THRESHOLD {
+        (max_red_points * 0.5).round() as i64
+    } else {
+        0
+    };
+    let index = weighted_index.max(breach_floor).clamp(0, 100);
+    SlopScore {
+        contributions,
+        dimensions,
+        breach_floor,
+        index,
+    }
 }
 
 fn format_hotspots(eroded: &[&FunctionMetric]) -> Vec<Value> {
@@ -1885,17 +1992,43 @@ pub fn slop_measure_with(
     graph.extend(elixir_import_graph(&production));
     let cycles = import_cycles(&graph);
     let verbose = count_verbose_lines(&production, &covered)?;
+    let test_refs = collect_test_refs(files, excludes);
+    let eroded_keys: HashSet<(&str, &str)> = eroded
+        .iter()
+        .map(|f| (f.path.as_str(), f.name.as_str()))
+        .collect();
+    let levers = collect_lever_metrics(&production, &eroded_keys, &test_refs);
+
     let eroded_mass: f64 = eroded.iter().map(|f| f.mass()).fold(0.0, |a, b| a + b);
     let eroded_share = if total_mass != 0.0 {
         Num::Float(eroded_mass / total_mass)
     } else {
         Num::Int(0)
     };
-    let duplication = ratio(cloned as f64, lines);
-    let cycle_density = ratio(
-        cycles.iter().map(Vec::len).sum::<usize>() as f64,
-        graph.len(),
+    let complexity_count = eroded.len() + levers.extra_gauge_eroded + levers.bumpy_road;
+    let fn_denom = functions.len().max(levers.frag_callables);
+    let extra_complexity_share = ratio(
+        (levers.extra_gauge_eroded + levers.bumpy_road) as f64,
+        fn_denom,
     );
+    let complexity_density = (eroded_share.value() + extra_complexity_share.value()).min(1.0);
+
+    let frag_count = levers.fragmentation_count();
+    let micro_fraction = ratio(levers.micro_helpers as f64, levers.frag_callables);
+    let fragmentation_density = ratio(frag_count as f64, fn_denom);
+
+    let duplication = ratio(cloned as f64, lines);
+
+    let cycle_nodes = cycles.iter().map(Vec::len).sum::<usize>();
+    let cycle_density = ratio(cycle_nodes as f64, graph.len());
+    let monolith_share = ratio(levers.monolith_files as f64, production.len());
+    let cohesion_count = cycles.len() + levers.monolith_files;
+    let cohesion_density = (cycle_density.value() + monolith_share.value()).min(1.0);
+
+    let integrity_count = levers.integrity_defects();
+    let integrity_denom = fn_denom.max(production.len());
+    let integrity_density = ratio(integrity_count as f64, integrity_denom);
+
     let verbosity = ratio(verbose as f64, lines);
     let languages: BTreeSet<&str> = production
         .iter()
@@ -1905,10 +2038,31 @@ pub fn slop_measure_with(
     raw.insert("functions".into(), json!(functions.len()));
     raw.insert("eroded_functions".into(), json!(eroded.len()));
     raw.insert("eroded_share".into(), eroded_share.json());
+    raw.insert("gauge_eroded_functions".into(), json!(levers.gauge_eroded));
+    raw.insert("bumpy_road_functions".into(), json!(levers.bumpy_road));
+    raw.insert("micro_helpers".into(), json!(levers.micro_helpers));
+    raw.insert("pass_throughs".into(), json!(levers.pass_throughs));
+    raw.insert(
+        "dummy_table_params".into(),
+        json!(levers.dummy_table_params),
+    );
+    raw.insert("micro_fraction".into(), micro_fraction.json());
+    raw.insert("fragmentation_density".into(), fragmentation_density.json());
     raw.insert("duplication_density".into(), duplication.json());
     raw.insert("clone_groups".into(), json!(groups.len()));
     raw.insert("cycle_density".into(), cycle_density.json());
     raw.insert("cycle_groups".into(), json!(cycles.len()));
+    raw.insert("monolith_files".into(), json!(levers.monolith_files));
+    raw.insert("monolith_share".into(), monolith_share.json());
+    raw.insert("data_clumps".into(), json!(levers.data_clumps));
+    raw.insert("temporal_states".into(), json!(levers.temporal_states));
+    raw.insert("lossy_swallows".into(), json!(levers.lossy_swallows));
+    raw.insert(
+        "dict_control_flows".into(),
+        json!(levers.dict_control_flows),
+    );
+    raw.insert("integrity_defects".into(), json!(integrity_count));
+    raw.insert("integrity_density".into(), integrity_density.json());
     raw.insert("verbosity".into(), verbosity.json());
     raw.insert("lines".into(), json!(lines));
     raw.insert(
@@ -1919,17 +2073,65 @@ pub fn slop_measure_with(
         "languages".into(),
         json!(languages.iter().collect::<Vec<_>>()),
     );
-    let (contributions, index) = slop_contributions(
-        eroded_share,
-        eroded.len(),
-        duplication,
-        groups.len(),
-        cycle_density,
-        cycles.len(),
-    );
+
+    let specs = [
+        DimensionSpec {
+            name: "complexity-erosion",
+            weight: 0.30,
+            density: complexity_density,
+            saturation: 0.25,
+            count: complexity_count,
+            scale: 20.0,
+            numerator: complexity_count as f64,
+            denominator: fn_denom,
+        },
+        DimensionSpec {
+            name: "fragmentation",
+            weight: 0.20,
+            density: fragmentation_density.value(),
+            saturation: 0.30,
+            count: frag_count,
+            scale: 10.0,
+            numerator: frag_count as f64,
+            denominator: fn_denom,
+        },
+        DimensionSpec {
+            name: "cohesion",
+            weight: 0.20,
+            density: cohesion_density,
+            saturation: 0.10,
+            count: cohesion_count,
+            scale: 5.0,
+            numerator: (cycle_nodes + levers.monolith_files) as f64,
+            denominator: graph.len().max(production.len()),
+        },
+        DimensionSpec {
+            name: "duplication",
+            weight: 0.15,
+            density: duplication.value(),
+            saturation: 0.15,
+            count: groups.len(),
+            scale: 15.0,
+            numerator: cloned as f64,
+            denominator: lines,
+        },
+        DimensionSpec {
+            name: "boundary-integrity",
+            weight: 0.15,
+            density: integrity_density.value(),
+            saturation: 0.15,
+            count: integrity_count,
+            scale: 5.0,
+            numerator: integrity_count as f64,
+            denominator: integrity_denom,
+        },
+    ];
+    let score = slop_contributions(&specs);
     Ok(json!({
-        "index": index,
-        "contributions": contributions,
+        "index": score.index,
+        "breach_floor": score.breach_floor,
+        "contributions": score.contributions,
+        "dimensions": score.dimensions,
         "metrics": raw,
         "hotspots": format_hotspots(&eroded),
         "clone_groups": format_clone_groups(&groups),
@@ -2057,7 +2259,7 @@ fn base_sources(
             continue;
         }
         let name = String::from_utf8_lossy(&row[(tab + 1).min(row.len())..]).into_owned();
-        if !skipped(&name) && is_production_source_with(&name, excludes) {
+        if !skipped(&name) && is_complexity_source_with(&name, excludes) {
             candidates.push((name, parts[2].to_string()));
         }
     }
@@ -2079,37 +2281,71 @@ fn base_sources(
 fn report_text(report: &Value, top: usize) -> String {
     let metrics = &report["metrics"];
     let contribution = |k: &str| report["contributions"][k].as_f64().unwrap_or(0.0);
+    let points = |k: &str| report["dimensions"][k]["points"].as_f64().unwrap_or(0.0);
     let number = |k: &str| metrics[k].as_f64().unwrap_or(0.0);
+    let breach_floor = report["breach_floor"].as_i64().unwrap_or(0);
     let mut lines = vec![
         format!(
-            "Sloppiness index: {}/100 (lower is better; trellis 0.2.0-provisional weights)",
+            "Sloppiness index: {}/100 (lower is better; 5d non-compensatory weights)",
             report["index"]
         ),
         format!(
-            "  complexity-erosion {:5.1}  eroded share {:.2}, {} of {} functions with CC > {SLOP_COMPLEXITY}",
+            "  complexity-erosion {:5.1} (pts {:5.1})  eroded share {:.2}, {} of {} fns CC > {SLOP_COMPLEXITY}, {} gauge, {} bumpy",
             contribution("complexity-erosion"),
+            points("complexity-erosion"),
             number("eroded_share"),
             metrics["eroded_functions"],
-            metrics["functions"]
+            metrics["functions"],
+            metrics["gauge_eroded_functions"],
+            metrics["bumpy_road_functions"],
         ),
         format!(
-            "  duplication        {:5.1}  density {:.2}, {} clone groups",
-            contribution("duplication"),
-            number("duplication_density"),
-            metrics["clone_groups"]
+            "  fragmentation      {:5.1} (pts {:5.1})  density {:.2}, {} micro, {} pass-through, {} dummy params",
+            contribution("fragmentation"),
+            points("fragmentation"),
+            number("fragmentation_density"),
+            metrics["micro_helpers"],
+            metrics["pass_throughs"],
+            metrics["dummy_table_params"],
         ),
         format!(
-            "  import-cycle       {:5.1}  density {:.2}, {} cycles",
-            contribution("import-cycle"),
+            "  cohesion           {:5.1} (pts {:5.1})  cycle density {:.2}, {} cycles, {} monolith files",
+            contribution("cohesion"),
+            points("cohesion"),
             number("cycle_density"),
-            metrics["cycle_groups"]
+            metrics["cycle_groups"],
+            metrics["monolith_files"],
         ),
         format!(
-            "Verbosity {:.2} over {} lines (reported, not scored)",
-            number("verbosity"),
-            metrics["lines"]
+            "  duplication        {:5.1} (pts {:5.1})  density {:.2}, {} clone groups",
+            contribution("duplication"),
+            points("duplication"),
+            number("duplication_density"),
+            metrics["clone_groups"],
+        ),
+        format!(
+            "  boundary-integrity {:5.1} (pts {:5.1})  density {:.2}, {} defects ({} clumps, {} temporal, {} swallow, {} dict-cf)",
+            contribution("boundary-integrity"),
+            points("boundary-integrity"),
+            number("integrity_density"),
+            metrics["integrity_defects"],
+            metrics["data_clumps"],
+            metrics["temporal_states"],
+            metrics["lossy_swallows"],
+            metrics["dict_control_flows"],
         ),
     ];
+    if breach_floor > 0 {
+        lines.push(format!(
+            "  breach-floor       {:5}  non-compensatory red-dimension floor active",
+            breach_floor
+        ));
+    }
+    lines.push(format!(
+        "Verbosity {:.2} over {} lines (reported, not scored)",
+        number("verbosity"),
+        metrics["lines"]
+    ));
     let approximate: Vec<&str> = metrics["approximate_complexity"]
         .as_array()
         .into_iter()

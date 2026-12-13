@@ -77,6 +77,37 @@ const SCATTERED_MIN_FILES: usize = 6;
 const SCATTERED_MIN_DIRS: usize = 3;
 const SCATTERED_MAX_MEDIAN_LINES: f64 = 15.0;
 const MOCK_INFLATION_MIN_CALLS: usize = 6;
+pub(crate) const SMALL_PATCH_EXEMPT_SLOC: usize = 20;
+const MAX_TEST_REF_FILES: usize = 512;
+const MAX_TEST_REF_FILE_BYTES: u64 = 256 * 1024;
+const MAX_TEST_REF_IDENTIFIERS: usize = 50_000;
+const SKIP_TEST_REF_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    "__pycache__",
+];
+
+const BUDGET_EXCLUDED_DIRS: &[&str] = &[".loki", ".claude", ".cursor", ".pi", ".ultron", "vendor"];
+const BUDGET_EXCLUDED_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "uv.lock",
+    "poetry.lock",
+];
+
+fn is_budget_excluded_path(path: &str) -> bool {
+    let clean = path.trim_start_matches("./");
+    let mut segments = clean.split('/');
+    let file_name = segments.next_back().unwrap_or(clean);
+    if file_name.ends_with(".lock") || BUDGET_EXCLUDED_LOCKFILES.contains(&file_name) {
+        return true;
+    }
+    segments.any(|dir| BUDGET_EXCLUDED_DIRS.contains(&dir))
+}
 
 /// Configuration for one `loki pre-pr` run.
 #[derive(Debug, Clone)]
@@ -120,10 +151,8 @@ pub fn check_pr_size_budget(
         let Some(add_s) = parts.next() else { continue };
         let Some(del_s) = parts.next() else { continue };
         let Some(path) = parts.next() else { continue };
-        if path.ends_with(".lock")
-            || path.ends_with("package-lock.json")
-            || path.starts_with(".loki/")
-        {
+        let normalized = normalize_numstat_path(path);
+        if is_budget_excluded_path(&normalized) {
             continue;
         }
         files += 1;
@@ -623,7 +652,7 @@ fn collect_git_diff_inputs(
     ) {
         for rel in String::from_utf8_lossy(&raw).lines() {
             if !rel.is_empty()
-                && !rel.starts_with(".loki/")
+                && !is_budget_excluded_path(rel)
                 && !changed.iter().any(|existing| existing == rel)
             {
                 changed.push(rel.to_string());
@@ -652,11 +681,7 @@ const SOURCE_FILE_EXTS: &[&str] = &[
 ];
 
 fn is_non_test_source_path(path: &str) -> bool {
-    if path.ends_with(".lock")
-        || path.ends_with("package-lock.json")
-        || path.starts_with(".loki/")
-        || crate::testgate::is_test_path(path)
-    {
+    if is_budget_excluded_path(path) || crate::testgate::is_test_path(path) {
         return false;
     }
     let lower = path.to_ascii_lowercase();
@@ -771,6 +796,433 @@ pub fn check_test_mock_inflation(diff_u0: &str) -> Option<String> {
     ))
 }
 
+const NOT_CHECKED_TAG: &str = "NOT CHECKED";
+
+fn parse_leading_usize(text: &str) -> Option<usize> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+}
+
+fn extract_identifiers(text: &str, out: &mut BTreeSet<String>, limit: usize) {
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(&first) = token.as_bytes().first() else {
+            continue;
+        };
+        if token.len() >= 2 && (first.is_ascii_alphabetic() || first == b'_') {
+            out.insert(token.to_string());
+        }
+    }
+}
+
+fn is_skippable_dir(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    s.starts_with('.') || SKIP_TEST_REF_DIRS.contains(&s.as_ref())
+}
+
+fn is_candidate_test_file(root: &Path, file: &Path) -> bool {
+    let Ok(rel_path) = file.strip_prefix(root) else {
+        return false;
+    };
+    let rel = rel_path.to_string_lossy().replace('\\', "/");
+    if !crate::testgate::is_test_path(&rel) || !crate::testgate::is_source_path(&rel) {
+        return false;
+    }
+    std::fs::metadata(file).is_ok_and(|m| m.len() <= MAX_TEST_REF_FILE_BYTES)
+}
+
+fn scan_test_dir(
+    root: &Path,
+    dir: &Path,
+    stack: &mut Vec<std::path::PathBuf>,
+    refs: &mut BTreeSet<String>,
+    scanned: &mut usize,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *scanned >= MAX_TEST_REF_FILES || refs.len() >= MAX_TEST_REF_IDENTIFIERS {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() && !is_skippable_dir(&entry.file_name()) {
+            stack.push(path);
+            continue;
+        }
+        if !ft.is_file() || !is_candidate_test_file(root, &path) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            *scanned += 1;
+            extract_identifiers(&text, refs, MAX_TEST_REF_IDENTIFIERS);
+        }
+    }
+}
+
+/// Collects identifier tokens from repository test files so `check_file_fragmentation`
+/// exempts helpers invoked by tests. Bounded for speed and skips hidden/build directories.
+pub(crate) fn collect_test_refs(root: &Path) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        if scanned >= MAX_TEST_REF_FILES || refs.len() >= MAX_TEST_REF_IDENTIFIERS {
+            break;
+        }
+        scan_test_dir(root, &dir, &mut stack, &mut refs, &mut scanned);
+    }
+    refs
+}
+
+fn structural_severity(note: &str) -> Option<(usize, usize)> {
+    if note.contains(": loki/cc-gauge:") {
+        return note
+            .split_once("CC* ")
+            .and_then(|(_, tail)| parse_leading_usize(tail))
+            .map(|cc| (cc, 0));
+    }
+    if note.contains(": loki/bumpy-road:") {
+        let bumps = note
+            .split_once(" has ")
+            .and_then(|(_, tail)| parse_leading_usize(tail))
+            .unwrap_or(0);
+        let depth = note
+            .split_once("(max depth ")
+            .and_then(|(_, tail)| parse_leading_usize(tail))
+            .unwrap_or(0);
+        return Some((bumps, depth));
+    }
+    if note.contains(": loki/cognitive-load:") {
+        let cog = note
+            .split_once("cognitive complexity ")
+            .and_then(|(_, tail)| parse_leading_usize(tail))
+            .unwrap_or(0);
+        let live = note
+            .split_once("peak live locals ")
+            .and_then(|(_, tail)| parse_leading_usize(tail))
+            .unwrap_or(0);
+        return Some((cog, live));
+    }
+    for (rule, marker) in [
+        (": loki/concept-overload:", "imports "),
+        (": loki/file-grab-bag:", "mixes "),
+        (": loki/shallow-module:", "exposes "),
+    ] {
+        if note.contains(rule) {
+            return note
+                .split_once(marker)
+                .and_then(|(_, tail)| parse_leading_usize(tail))
+                .map(|n| (n, 0));
+        }
+    }
+    None
+}
+
+fn filter_net_new_structural(after_notes: Vec<String>, before_notes: Vec<String>) -> Vec<String> {
+    if before_notes.is_empty() {
+        return after_notes;
+    }
+    let mut baseline: BTreeMap<String, (Option<(usize, usize)>, usize)> = BTreeMap::new();
+    for note in &before_notes {
+        let sev = structural_severity(note);
+        baseline
+            .entry(crate::hygiene::refusal_key(note))
+            .and_modify(|(prev_sev, count)| {
+                *count += 1;
+                if let Some((a, b)) = sev {
+                    *prev_sev = Some(prev_sev.map_or((a, b), |(pa, pb)| (pa.max(a), pb.max(b))));
+                }
+            })
+            .or_insert((sev, 1));
+    }
+    after_notes
+        .into_iter()
+        .filter(|note| {
+            let Some((prev_sev, remaining)) = baseline.get_mut(&crate::hygiene::refusal_key(note))
+            else {
+                return true;
+            };
+            if matches!(
+                (structural_severity(note), *prev_sev),
+                (Some((ca, cb)), Some((pa, pb))) if ca > pa || cb > pb
+            ) || *remaining == 0
+            {
+                return true;
+            }
+            *remaining -= 1;
+            false
+        })
+        .collect()
+}
+
+pub(crate) fn net_new_structural<F>(
+    before: Option<&str>,
+    after_notes: Vec<String>,
+    run_before: F,
+) -> Vec<String>
+where
+    F: FnOnce(&str) -> Vec<String>,
+{
+    if after_notes.is_empty() {
+        return after_notes;
+    }
+    let Some(before_text) = before.filter(|s| !s.is_empty()) else {
+        return after_notes;
+    };
+    filter_net_new_structural(after_notes, run_before(before_text))
+}
+
+pub(crate) fn changed_loc_by_file(numstat: &str) -> BTreeMap<String, usize> {
+    let mut by_file = BTreeMap::new();
+    for line in numstat.lines() {
+        let mut parts = line.split('\t');
+        let (Some(add_s), Some(del_s), Some(raw_path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let loc = add_s.parse::<usize>().unwrap_or(0) + del_s.parse::<usize>().unwrap_or(0);
+        *by_file.entry(normalize_numstat_path(raw_path)).or_insert(0) += loc;
+    }
+    by_file
+}
+
+fn is_file_ratio_cognitive_rule(note: &str) -> bool {
+    note.contains(": loki/shallow-module:") || note.contains(": loki/concept-overload:")
+}
+
+fn is_blocking_cognitive_rule(note: &str) -> bool {
+    note.contains(": loki/cognitive-load:")
+        || note.contains(": loki/shallow-module:")
+        || note.contains(": loki/concept-overload:")
+        || note.contains(": loki/file-grab-bag:")
+}
+
+fn check_hygiene_gate(
+    root: &Path,
+    base: &str,
+    cfg: &crate::config::Config,
+    report: &mut PrePrReport,
+) {
+    let env_level = std::env::var(crate::hygiene::HYGIENE_ENV).ok();
+    let level = crate::hygiene::level(env_level.as_deref(), cfg);
+    if level == crate::hygiene::Level::Off {
+        return;
+    }
+    for note in crate::hygiene::changed(root, base, level) {
+        if note.starts_with(NOT_CHECKED_TAG) {
+            report.not_checked.push(note);
+            continue;
+        }
+        let Some(path) = crate::telemetry::extract_note_path(&note) else {
+            continue;
+        };
+        if !is_non_test_source_path(path) {
+            continue;
+        }
+        if note.contains(": loki/hygiene-swallowed-error:") {
+            report.blocking.push(note);
+        } else {
+            report.warnings.push(note);
+        }
+    }
+}
+
+pub(crate) fn check_wave3_file_levers(
+    rel: &str,
+    before: Option<&str>,
+    after: &str,
+    file_changed_loc: usize,
+    test_refs: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    out.extend(net_new_structural(
+        before,
+        crate::cc_gauge::check_bumpy_road(rel, after),
+        |prev| crate::cc_gauge::check_bumpy_road(rel, prev),
+    ));
+    out.extend(net_new_structural(
+        before,
+        crate::integrity::check_integrity(rel, after),
+        |prev| crate::integrity::check_integrity(rel, prev),
+    ));
+    if file_changed_loc < SMALL_PATCH_EXEMPT_SLOC {
+        return;
+    }
+    out.extend(net_new_structural(
+        before,
+        crate::cognitive::check_file_fragmentation(rel, after, test_refs)
+            .into_iter()
+            .collect(),
+        |prev| {
+            crate::cognitive::check_file_fragmentation(rel, prev, test_refs)
+                .into_iter()
+                .collect()
+        },
+    ));
+    out.extend(net_new_structural(
+        before,
+        crate::cohesion::check_intra_file_cohesion(rel, after)
+            .into_iter()
+            .collect(),
+        |prev| {
+            crate::cohesion::check_intra_file_cohesion(rel, prev)
+                .into_iter()
+                .collect()
+        },
+    ));
+}
+
+fn check_single_file_structural(
+    root: &Path,
+    rel: &str,
+    before: Option<&str>,
+    changed_loc: Option<usize>,
+    test_refs: &BTreeSet<String>,
+    report: &mut PrePrReport,
+) {
+    let Ok(after) = std::fs::read_to_string(root.join(rel)) else {
+        return;
+    };
+    report.blocking.extend(net_new_structural(
+        before,
+        crate::cc_gauge::check_cc_gauge_in_package(
+            root,
+            rel,
+            &after,
+            crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+        ),
+        |prev| {
+            crate::cc_gauge::check_cc_gauge_in_package(
+                root,
+                rel,
+                prev,
+                crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+            )
+        },
+    ));
+
+    let file_changed_loc =
+        changed_loc.unwrap_or_else(|| after.lines().filter(|line| !line.trim().is_empty()).count());
+    check_wave3_file_levers(
+        rel,
+        before,
+        &after,
+        file_changed_loc,
+        test_refs,
+        &mut report.blocking,
+    );
+    let cog_notes = net_new_structural(
+        before,
+        crate::cognitive::check_cognitive_load(rel, &after),
+        |prev| crate::cognitive::check_cognitive_load(rel, prev),
+    );
+    for note in cog_notes {
+        if file_changed_loc < SMALL_PATCH_EXEMPT_SLOC && is_file_ratio_cognitive_rule(&note) {
+            continue;
+        }
+        if is_blocking_cognitive_rule(&note) {
+            report.blocking.push(note);
+        } else {
+            report.warnings.push(note);
+        }
+    }
+    if file_changed_loc >= SMALL_PATCH_EXEMPT_SLOC {
+        report.blocking.extend(net_new_structural(
+            before,
+            crate::cognitive::check_file_grab_bag(rel, &after)
+                .into_iter()
+                .collect(),
+            |prev| {
+                crate::cognitive::check_file_grab_bag(rel, prev)
+                    .into_iter()
+                    .collect()
+            },
+        ));
+    }
+}
+
+fn check_slop_gate(
+    root: &Path,
+    cfg: &crate::config::Config,
+    prod_sources: &[String],
+    deadline: Deadline,
+    report: &mut PrePrReport,
+) {
+    let excludes = crate::config::slop_excludes(cfg).unwrap_or_default();
+    let block_slop = crate::config::slop_block(cfg).unwrap_or(false);
+    let targets: Vec<std::path::PathBuf> = prod_sources.iter().map(|rel| root.join(rel)).collect();
+    match crate::slop::written_slop_with(root, &targets, &excludes, deadline) {
+        Ok(slop_notes) => {
+            for note in slop_notes {
+                if note.contains(NOT_CHECKED_TAG) {
+                    report.not_checked.push(note);
+                } else if block_slop {
+                    report.blocking.push(note);
+                } else {
+                    report.warnings.push(note);
+                }
+            }
+        }
+        Err(err) => {
+            report
+                .not_checked
+                .push(format!("{NOT_CHECKED_TAG} slop: {}", err.message()));
+        }
+    }
+}
+
+fn check_structural_and_hygiene_gates(
+    root: &Path,
+    base: &str,
+    numstat: &str,
+    changed_files: &[String],
+    deadline: Deadline,
+    report: &mut PrePrReport,
+) {
+    let prod_sources: Vec<String> = changed_files
+        .iter()
+        .filter(|rel| is_non_test_source_path(rel) && root.join(rel).is_file())
+        .cloned()
+        .collect();
+    if prod_sources.is_empty() {
+        return;
+    }
+
+    let cfg = crate::config::load_config(root).unwrap_or_default();
+    check_hygiene_gate(root, base, &cfg, report);
+
+    {
+        let rel_refs: Vec<&str> = prod_sources.iter().map(String::as_str).collect();
+        let base_texts = crate::git::texts_at(root, base, &rel_refs, deadline).unwrap_or_default();
+        let loc_map = changed_loc_by_file(numstat);
+        let test_refs = collect_test_refs(root);
+        for rel in &prod_sources {
+            let before = base_texts
+                .get(rel)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            check_single_file_structural(
+                root,
+                rel,
+                before,
+                loc_map.get(rel).copied(),
+                &test_refs,
+                report,
+            );
+        }
+    }
+
+    check_slop_gate(root, &cfg, &prod_sources, deadline, report);
+}
+
 /// Runs the full deterministic `loki pre-pr` suite against `opts.base`.
 pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
     let deadline = Deadline::after(90.0);
@@ -828,19 +1280,30 @@ pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
         );
     }
 
-    let tree_sha256 = current_tree_sha256(root);
-    if blocking.is_empty() {
-        drop(record_pass(root, &tree_sha256));
-    }
-
-    PrePrReport {
+    let mut report = PrePrReport {
         blocking,
         warnings,
         not_checked,
         changed_files: file_count,
         total_loc,
-        tree_sha256,
+        tree_sha256: String::new(),
+    };
+
+    check_structural_and_hygiene_gates(
+        root,
+        &opts.base,
+        &numstat,
+        &changed_files,
+        deadline,
+        &mut report,
+    );
+
+    report.tree_sha256 = current_tree_sha256(root);
+    if report.blocking.is_empty() {
+        drop(record_pass(root, &report.tree_sha256));
     }
+
+    report
 }
 
 #[cfg(test)]

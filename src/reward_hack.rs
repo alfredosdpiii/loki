@@ -255,11 +255,42 @@ pub fn check_suppression_dodge(path: &str, before: Option<&str>, after: &str) ->
 const TRIVIAL_PREFIXES: [&str; 4] = ["http://", "https://", "error", "invalid"];
 const TRIVIAL_SUBSTRINGS: [&str; 3] = ["utf-8", "application/json", "content-type"];
 
+fn is_upper_snake_tag(lit: &str) -> bool {
+    !lit.is_empty()
+        && lit.bytes().any(|b| b.is_ascii_uppercase())
+        && lit
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_cli_flag(lit: &str) -> bool {
+    lit.strip_prefix("--").is_some_and(|rest| {
+        rest.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+fn is_python_dunder(lit: &str) -> bool {
+    if lit.len() < 5 || !lit.starts_with("__") || !lit.ends_with("__") {
+        return false;
+    }
+    let inner = &lit[2..lit.len() - 2];
+    inner
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && inner.bytes().any(|b| b.is_ascii_lowercase())
+}
+
 fn is_trivial_literal(lit: &str) -> bool {
     let lower = lit.to_ascii_lowercase();
     TRIVIAL_PREFIXES.iter().any(|p| lower.starts_with(p))
         || TRIVIAL_SUBSTRINGS.iter().any(|s| lower.contains(s))
         || lit.chars().all(|c| c.is_ascii_whitespace() || c == '-')
+        || is_upper_snake_tag(lit)
+        || is_cli_flag(lit)
+        || is_python_dunder(lit)
 }
 
 fn extract_distinctive_literals(text: &str) -> Vec<String> {
@@ -439,5 +470,35 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(hits[0].contains("loki/test-hardcoding"));
         assert!(hits[0].contains("ACME-CORP-9942"));
+    }
+
+    #[test]
+    fn python_dunder_literals_are_trivial_while_non_dunders_stay_nontrivial() {
+        for dunder in [
+            "__main__",
+            "__init__",
+            "__name__",
+            "__file__",
+            "__version__",
+        ] {
+            assert!(is_python_dunder(dunder), "{dunder} should be a dunder");
+            assert!(is_trivial_literal(dunder), "{dunder} should be trivial");
+        }
+        for non_dunder in [
+            "____",
+            "_____",
+            "__123__",
+            "__my_Secret__",
+            "customer-42-gold",
+        ] {
+            assert!(
+                !is_python_dunder(non_dunder),
+                "{non_dunder} should not be a dunder"
+            );
+            assert!(
+                !is_trivial_literal(non_dunder),
+                "{non_dunder} should remain non-trivial"
+            );
+        }
     }
 }

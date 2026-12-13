@@ -126,9 +126,24 @@ static COUNT_NOT_NONE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
+static MD_HEADING_OUTLINE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^(?:\d+(?:\.\d+)+[.)]?|\d+[.)])\s+").ok());
+
+static MD_HEADING_QUALIFIER_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:",
+        r"v\d+(?:\.\d+)*|",
+        r"\d+\.\d+(?:\.\d+)*|",
+        r"(?:wave|tier|phase|step|checkpoint|cp|section|part|chapter|",
+        r"stage|level|sprint|release|milestone|version|ver)\s+\d+(?:\.\d+)*",
+        r")\b",
+    ))
+    .ok()
+});
+
 static MD_HEADING_COUNT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)^(#{1,6})\s+.*?\b(\d{1,3})\s+(?:[a-z0-9_-]+\s+)?(",
+        r"(?i)\b(\d{1,3})\s+(?:[a-z0-9_-]+\s+)?(",
         r"codes?|rules?|checks?|steps?|endpoints?|statuses|fields?|",
         r"stages?|modes?|tiers?|phases?|errors?|items?|flags?|",
         r"hooks?|gates?|categories|types?|events?|signals?",
@@ -802,6 +817,32 @@ fn find_section_end(all_lines: &[&str], start_idx: usize, level: usize) -> usize
     end
 }
 
+fn parse_md_heading(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim();
+    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = trimmed.get(level..)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((level, rest.trim()))
+}
+
+fn normalize_heading_for_count(title: &str) -> String {
+    let stripped = MD_HEADING_OUTLINE_RE
+        .as_ref()
+        .map_or(title, |re| match re.find(title) {
+            Some(m) => &title[m.end()..],
+            None => title,
+        });
+    MD_HEADING_QUALIFIER_RE.as_ref().map_or_else(
+        || stripped.to_string(),
+        |re| re.replace_all(stripped, " ").into_owned(),
+    )
+}
+
 /// Checks Markdown headings claiming an item count (e.g. `## 22 outcome codes`) against the
 /// actual bullet/table item count in that section when touched by the diff.
 pub fn check_doc_count_mismatch(path: &str, after: &str, added: &[(usize, &str)]) -> Vec<String> {
@@ -817,16 +858,20 @@ pub fn check_doc_count_mismatch(path: &str, after: &str, added: &[(usize, &str)]
     let mut idx = 0usize;
 
     while idx < all_lines.len() {
-        let Some(cap) = heading_re.captures(all_lines[idx].trim()) else {
+        let Some((level, title)) = parse_md_heading(all_lines[idx]) else {
             idx += 1;
             continue;
         };
-        let level = cap.get(1).map_or(1, |m| m.as_str().len());
+        let normalized = normalize_heading_for_count(title);
+        let Some(cap) = heading_re.captures(&normalized) else {
+            idx += 1;
+            continue;
+        };
         let claimed: usize = cap
-            .get(2)
+            .get(1)
             .and_then(|m| m.as_str().parse().ok())
             .unwrap_or(0);
-        let noun = cap.get(3).map_or("items", |m| m.as_str());
+        let noun = cap.get(2).map_or("items", |m| m.as_str());
         if claimed < 2 {
             idx += 1;
             continue;

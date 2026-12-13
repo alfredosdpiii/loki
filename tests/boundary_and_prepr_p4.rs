@@ -1,5 +1,8 @@
 use loki::datamodel::check_lossy_error_boundary;
-use loki::pre_pr::{PrePrOptions, check_diff_scatteredness, check_test_mock_inflation, run_pre_pr};
+use loki::pre_pr::{
+    PrePrOptions, check_diff_scatteredness, check_pr_size_budget, check_test_mock_inflation,
+    run_pre_pr,
+};
 use loki::run;
 use std::path::Path;
 use std::process::Command;
@@ -432,5 +435,154 @@ def validate_job(job: dict) -> bool:
             .any(|b| b.contains("loki/lossy-error-boundary")),
         "lossy-error-boundary must never block: blocking={:?}",
         report.blocking
+    );
+}
+
+#[test]
+fn pr_size_budget_excludes_harness_dirs_lockfiles_and_vendor() {
+    let numstat = "\
+40\t10\tsrc/app.py
+2500\t500\t.loki/state.json
+1200\t300\t.claude/hooks/pre.sh
+800\t200\t.cursor/rules/style.mdc
+700\t100\t.pi/skills/check.md
+900\t150\t.ultron/workstream/plan.md
+5000\t1000\tpnpm-lock.yaml
+4000\t500\tpackage-lock.json
+3000\t200\tyarn.lock
+2000\t100\tuv.lock
+2000\t100\tpoetry.lock
+4500\t800\tCargo.lock
+6000\t400\tvendor/third_party/parser.py
+";
+    let (files, loc, blocking, warnings) = check_pr_size_budget(numstat, 1000, 3000, 50);
+    assert_eq!(files, 1, "only src/app.py should count toward file budget");
+    assert_eq!(loc, 50, "only src/app.py should count toward LOC budget");
+    assert!(
+        blocking.is_empty(),
+        "excluded paths must not trigger pr-too-large: blocking={blocking:?}"
+    );
+    assert!(
+        warnings.is_empty(),
+        "excluded paths must not trigger pr-size-warn: warnings={warnings:?}"
+    );
+}
+
+fn run_pre_pr_after_prod_edit(
+    prod_rel: &str,
+    before_prod: &str,
+    after_prod: &str,
+) -> loki::pre_pr::PrePrReport {
+    let dir = tempfile::tempdir().expect("tempdir");
+    git(dir.path(), &["init", "-q"]);
+    std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+    std::fs::create_dir_all(dir.path().join("tests")).expect("mkdir tests");
+    std::fs::write(dir.path().join(prod_rel), before_prod).expect("seed prod");
+    std::fs::write(
+        dir.path().join("tests/test_unit.py"),
+        "def test_seed():\n    assert 1 + 1 == 2\n",
+    )
+    .expect("seed test");
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "base"]);
+
+    std::fs::write(dir.path().join(prod_rel), after_prod).expect("update prod");
+    std::fs::write(
+        dir.path().join("tests/test_unit.py"),
+        "def test_seed():\n    assert 1 + 1 == 2\n\ndef test_updated():\n    assert 2 + 2 == 4\n",
+    )
+    .expect("update test");
+
+    run_pre_pr(
+        dir.path(),
+        &PrePrOptions {
+            base: "HEAD".into(),
+            warn_loc: 1000,
+            block_loc: 3000,
+            block_files: 50,
+            run_ci: false,
+            stress_tests: false,
+        },
+    )
+}
+
+#[test]
+fn run_pre_pr_blocks_broad_swallowed_error_in_modified_production_file() {
+    let report = run_pre_pr_after_prod_edit(
+        "src/loader.py",
+        "def load_config(path: str) -> dict:\n    return {'path': path}\n",
+        "\
+import json
+
+def load_config(path: str) -> dict:
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+",
+    );
+    assert!(
+        !report.passed(),
+        "swallowed error must block pre-pr: blocking={:?} warnings={:?}",
+        report.blocking,
+        report.warnings
+    );
+    assert!(
+        report
+            .blocking
+            .iter()
+            .any(|b| b.contains("loki/hygiene-swallowed-error")),
+        "expected loki/hygiene-swallowed-error in blocking={:?} (warnings={:?})",
+        report.blocking,
+        report.warnings
+    );
+}
+
+#[test]
+fn run_pre_pr_blocks_gauge_complex_function_in_modified_production_file() {
+    let report = run_pre_pr_after_prod_edit(
+        "src/router.py",
+        "def orchestrate(a, b, c, d, flag=False):\n    return 0\n",
+        "\
+def orchestrate(a, b, c, d, flag=False):
+    if a:
+        x = _part_one(a, b, c, d, flag=flag)
+    if b:
+        y = _part_two(a, b, c, d, flag=flag)
+    if c:
+        return x + y
+    return 0
+
+def _part_one(a, b, c, d, flag=False):
+    if a and b:
+        return c
+    if d or flag:
+        return a
+    if c and d:
+        return b
+    return 0
+
+def _part_two(a, b, c, d, flag=False):
+    if a or b:
+        return d
+    if c and flag:
+        return a
+    if b and d:
+        return c
+    return 0
+",
+    );
+    assert!(
+        !report.passed(),
+        "gauge-complex function must block pre-pr: blocking={:?} warnings={:?}",
+        report.blocking,
+        report.warnings
+    );
+    assert!(
+        report.blocking.iter().any(|b| b.contains("loki/cc-gauge")),
+        "expected loki/cc-gauge in blocking={:?} (warnings={:?})",
+        report.blocking,
+        report.warnings
     );
 }
