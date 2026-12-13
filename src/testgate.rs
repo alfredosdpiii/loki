@@ -500,14 +500,6 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
     let mut blocking = Vec::new();
     let mut warnings = Vec::new();
 
-    if let Some(gd) = crate::run::git_dir_for(root) {
-        let mut ledger = crate::obligations::ObligationLedger::load(&gd);
-        if ledger.prune_resolved_duplicate_symbols(root) {
-            let _ = ledger.save(&gd);
-        }
-        blocking.extend(ledger.commit_blockers());
-    }
-
     if crate::config::pre_write_security_only(config) {
         let files: Vec<String> = prod_changed
             .iter()
@@ -519,6 +511,14 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
         {
             blocking.extend(report.blocking);
         }
+    }
+
+    if let Some(gd) = crate::run::git_dir_for(root) {
+        let mut ledger = crate::obligations::ObligationLedger::load(&gd);
+        if ledger.retain_files(&changed) | ledger.prune_resolved_duplicate_symbols(root) {
+            let _ = ledger.save(&gd);
+        }
+        blocking.extend(ledger.commit_blockers());
     }
 
     for rel in &prod_changed {
@@ -586,7 +586,11 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
         }
     }
 
-    blocking.extend(check_wave3_structural(root, &prod_changed, deadline));
+    for finding in check_wave3_structural(root, &prod_changed, deadline) {
+        if !blocking.iter().any(|b| b.starts_with(&finding)) {
+            blocking.push(finding);
+        }
+    }
 
     if blocking.is_empty() {
         if let Some(ref path) = retry_file {

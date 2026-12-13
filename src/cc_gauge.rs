@@ -20,6 +20,9 @@ use std::sync::LazyLock;
 const TRANSPARENT_CUT_THRESHOLD: usize = 3;
 const TRANSPARENT_PUBLIC_CUT_THRESHOLD: usize = 4;
 const TRANSPARENT_MICRO_SLOC: usize = 6;
+const PURE_HELPER_MAX_CUT: usize = 2;
+const PIPELINE_STAGE_MIN_SLOC: usize = 12;
+const PIPELINE_STAGE_MAX_CUT: usize = 5;
 const TRANSPARENT_TABLE_SLOC: usize = 8;
 const CONTEXT_BAG_READ_THRESHOLD: usize = 4;
 const MAX_GAUGE_SIBLINGS: usize = 32;
@@ -208,6 +211,7 @@ struct ParsedFn {
     raw_cc: usize,
     dispatch_adjusted_cc: usize,
     cut: usize,
+    context_bag_penalty: usize,
     raw_calls: Vec<(Option<String>, String)>,
     callees: BTreeSet<String>,
     unused_params: Vec<String>,
@@ -810,6 +814,7 @@ fn build_parsed_fn(
     let (base_cut, param_names) = count_cut_and_params(&header);
     let body_text = cleaned.join("\n");
     let (bumps, max_depth) = measure_py_bumpy_road(body, &cleaned);
+    let context_bag_penalty = context_bag_cut_penalty(body, &param_names);
 
     ParsedFn {
         is_public: !short_fn_name(&name).starts_with('_'),
@@ -821,7 +826,8 @@ fn build_parsed_fn(
         sloc: count_body_sloc(body),
         raw_cc,
         dispatch_adjusted_cc,
-        cut: base_cut + context_bag_cut_penalty(body, &param_names),
+        cut: base_cut + context_bag_penalty,
+        context_bag_penalty,
         raw_calls: collect_raw_calls(&cleaned),
         callees: BTreeSet::new(),
         unused_params: find_unused_params(&body_text, &param_names),
@@ -2079,7 +2085,7 @@ fn measure_brace_cut(
     masked: &Text,
     bounds: &BraceBounds,
     lang: GaugeLang,
-) -> (usize, BTreeSet<String>) {
+) -> (usize, usize, BTreeSet<String>) {
     let (param_cut, param_names) = match lang {
         GaugeLang::TypeScript => {
             parse_ts_params(raw.sl(bounds.open_paren + 1, bounds.close_paren.saturating_sub(1)))
@@ -2092,16 +2098,18 @@ fn measure_brace_cut(
         }
         GaugeLang::Python => (0, BTreeSet::new()),
     };
+    let context_bag_penalty = context_bag_cut_penalty_brace(
+        raw,
+        masked,
+        bounds.open_brace + 1,
+        bounds.close_brace.saturating_sub(1),
+        &param_names,
+    );
     (
         param_cut
             + count_brace_return_arity(masked.sl(bounds.close_paren, bounds.open_brace), lang)
-            + context_bag_cut_penalty_brace(
-                raw,
-                masked,
-                bounds.open_brace + 1,
-                bounds.close_brace.saturating_sub(1),
-                &param_names,
-            ),
+            + context_bag_penalty,
+        context_bag_penalty,
         param_names,
     )
 }
@@ -2130,9 +2138,10 @@ fn build_brace_parsed_fn(
         raw_cc: cc.0,
         dispatch_adjusted_cc: cc.1,
         cut: cut_info.0,
+        context_bag_penalty: cut_info.1,
         raw_calls: collect_brace_raw_calls(body_masked),
         callees: BTreeSet::new(),
-        unused_params: find_unused_params(body_masked, &cut_info.1),
+        unused_params: find_unused_params(body_masked, &cut_info.2),
         table_bound: false,
         has_external_table_ref: false,
         body_text: body_masked.to_string(),
@@ -2246,32 +2255,29 @@ fn tarjan_cycle_anchors(
     state.anchors
 }
 
-fn fold_cc(
+fn fold_direct_callees(
     idx: usize,
     fns: &[ParsedFn],
     name_to_idx: &BTreeMap<String, usize>,
     transparent: &[bool],
-    visiting: &mut Vec<bool>,
-    folded: &mut Vec<String>,
-) -> usize {
-    if visiting[idx] {
-        return fns[idx].dispatch_adjusted_cc;
-    }
-    visiting[idx] = true;
-    let mut total = fns[idx].dispatch_adjusted_cc;
-    for callee_name in &fns[idx].callees {
-        let Some(&c_idx) = name_to_idx.get(callee_name) else {
-            continue;
-        };
-        if !transparent[c_idx] || visiting[c_idx] {
-            continue;
-        }
-        let child_cc = fold_cc(c_idx, fns, name_to_idx, transparent, visiting, folded);
-        total += child_cc.saturating_sub(1);
-        folded.push(fns[c_idx].name.clone());
-    }
-    visiting[idx] = false;
-    total
+) -> (usize, Vec<String>) {
+    let folded: Vec<usize> = fns[idx]
+        .callees
+        .iter()
+        .filter_map(|name| name_to_idx.get(name).copied())
+        .filter(|&c_idx| c_idx != idx && transparent[c_idx])
+        .collect();
+    let extra: usize = folded
+        .iter()
+        .map(|&c_idx| fns[c_idx].dispatch_adjusted_cc.saturating_sub(1))
+        .sum();
+    (
+        fns[idx].dispatch_adjusted_cc + extra,
+        folded
+            .iter()
+            .map(|&c_idx| fns[c_idx].name.clone())
+            .collect(),
+    )
 }
 
 fn build_name_index(fns: &[ParsedFn], primary_count: usize) -> BTreeMap<String, usize> {
@@ -2764,7 +2770,13 @@ fn is_fn_transparent(func: &ParsedFn, in_deg: usize, is_sibling: bool) -> bool {
     } else {
         TRANSPARENT_CUT_THRESHOLD
     };
-    func.cut > cut_limit || func.sloc <= TRANSPARENT_MICRO_SLOC
+    let honest_params = func.unused_params.is_empty() && func.context_bag_penalty == 0;
+    if func.cut > cut_limit {
+        return !(honest_params
+            && func.cut <= PIPELINE_STAGE_MAX_CUT
+            && func.sloc >= PIPELINE_STAGE_MIN_SLOC);
+    }
+    func.sloc <= TRANSPARENT_MICRO_SLOC && !(honest_params && func.cut <= PURE_HELPER_MAX_CUT)
 }
 
 fn compute_transparency(
@@ -2823,16 +2835,7 @@ fn analyze_gauge_with_siblings(
 
     let mut results = Vec::with_capacity(primary_count);
     for (i, f) in fns.iter().take(primary_count).enumerate() {
-        let mut visiting = vec![false; fns.len()];
-        let mut folded = Vec::new();
-        let effective_cc = fold_cc(
-            i,
-            &fns,
-            &name_to_idx,
-            &transparent,
-            &mut visiting,
-            &mut folded,
-        );
+        let (effective_cc, folded) = fold_direct_callees(i, &fns, &name_to_idx, &transparent);
         let dummy_table_params = if f.table_bound && !f.is_public && !f.has_external_table_ref {
             f.unused_params.clone()
         } else {

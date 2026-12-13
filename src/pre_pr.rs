@@ -912,7 +912,6 @@ fn structural_severity(note: &str) -> Option<(usize, usize)> {
         return Some((cog, live));
     }
     for (rule, marker) in [
-        (": loki/concept-overload:", "imports "),
         (": loki/file-grab-bag:", "mixes "),
         (": loki/shallow-module:", "exposes "),
     ] {
@@ -995,13 +994,12 @@ pub(crate) fn changed_loc_by_file(numstat: &str) -> BTreeMap<String, usize> {
 }
 
 fn is_file_ratio_cognitive_rule(note: &str) -> bool {
-    note.contains(": loki/shallow-module:") || note.contains(": loki/concept-overload:")
+    note.contains(": loki/shallow-module:")
 }
 
 fn is_blocking_cognitive_rule(note: &str) -> bool {
     note.contains(": loki/cognitive-load:")
         || note.contains(": loki/shallow-module:")
-        || note.contains(": loki/concept-overload:")
         || note.contains(": loki/file-grab-bag:")
 }
 

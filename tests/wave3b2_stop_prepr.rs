@@ -288,6 +288,7 @@ fn pre_pr_exempts_small_patches_for_file_level_frag_and_cohesion_and_respects_te
     fs::write(
         root.join("tests/test_tested_frag.py"),
         "from src.tested_frag import _trim, _lower, _split_words, _drop_empty, _join_dash\n\
+         from src.tested_frag import public_b, public_c, public_d, public_e\n\
          def test_helpers():\n    assert _trim(' a ') == 'a'\n    assert _lower('A') == 'a'\n\
          \x20\x20\x20\x20assert _split_words('a b') == ['a', 'b']\n    assert _drop_empty(['a']) == ['a']\n\
          \x20\x20\x20\x20assert _join_dash(['a', 'b']) == 'a-b'\n",

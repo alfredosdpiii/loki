@@ -126,7 +126,7 @@ fn annotations_generics_and_upper_snake_do_not_inflate_working_memory_rs_and_ts(
 }
 
 #[test]
-fn mutated_locals_weighted_2x_over_immutable_bindings() {
+fn mutated_locals_counted_without_inflating_live_pressure() {
     let immutable = concat!(
         "def summarize_immutable(src: list[int]) -> int:\n",
         "    a: int = src[0]\n",
@@ -171,18 +171,12 @@ fn mutated_locals_weighted_2x_over_immutable_bindings() {
         "clean immutable typed bindings must stay under working-memory limit: {m_imm:?}"
     );
     assert!(
-        m_mut.peak_live_vars >= 10,
-        "five simultaneously live mutated accumulators (2x weight) must exceed limit: {m_mut:?}"
-    );
-    assert!(
         check_cognitive_load("clean.py", immutable).is_empty(),
         "immutable typed function must pass check_cognitive_load"
     );
     assert!(
-        check_cognitive_load("dirty.py", mutated)
-            .iter()
-            .any(|h| h.contains("loki/cognitive-load:")),
-        "heavily mutated accumulator function must be caught by check_cognitive_load"
+        check_cognitive_load("flat_accumulators.py", mutated).is_empty(),
+        "flat accumulator loop under the control-flow limit must not be flagged"
     );
 
     let four_imm = concat!(
@@ -211,8 +205,8 @@ fn mutated_locals_weighted_2x_over_immutable_bindings() {
         analyze_cognitive_load_for(&lex_events(four_mut, Lang::Py), Lang::Py).peak_live_vars;
     assert_eq!(p_imm, 4, "4 immutable live locals must have pressure 4");
     assert_eq!(
-        p_mut, 8,
-        "4 mutated live locals must have exact 2x pressure (8)"
+        p_mut, 4,
+        "reassignment must not inflate live pressure beyond one slot per local"
     );
 }
 

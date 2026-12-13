@@ -1,11 +1,14 @@
 //! SQL `DEFERRABLE INITIALLY DEFERRED` obligation ledger (`.git/loki-obligations.jsonl`).
 //!
 //! Write-time denials on mid-refactor findings (`F821`, `F401`, `RUF100`, `TS2304`, `TS6133`,
-//! `unused_imports`, `dead_code`, `unused_variables`, `loki/unwired-function`)
-//! discard ~27% of written characters verbatim even though 15 of 16 `F821` symbols are
-//! defined within the next few writes. This ledger admits deferrable findings during active
-//! edits, ages any unresolved obligation back to immediate denial after [`MAX_DEFER_EDITS`]
-//! writes to the same file, and blocks at the Stop / pre-PR commit boundary if open.
+//! `unused_imports`, `dead_code`, `unused_variables`) discard ~27% of written characters verbatim
+//! even though 15 of 16 `F821` symbols are defined within the next few writes. This ledger admits
+//! those findings during active edits and ages any unresolved one back to immediate denial after
+//! [`MAX_DEFER_EDITS`] writes to the same file.
+//!
+//! Tier-2 structural rules ([`DEFERRED_STRUCTURAL_RULES`]) need multi-file restructuring, so they
+//! never block a write and never age out; each write of a file replaces its open obligations, so
+//! they clear once the file stops triggering them. Every open obligation blocks at Stop / pre-PR.
 //!
 //! Tier-0 security rules, executed witnesses, protected paths, and syntax errors are never
 //! deferred.
@@ -38,6 +41,7 @@ pub struct Obligation {
     pub rule: String,
     pub message: String,
     pub opened_edit: u32,
+    pub structural: bool,
 }
 
 /// Persistent obligation ledger keyed by `(file, rule, message)`.
@@ -54,9 +58,33 @@ pub struct AdmitVerdict {
     pub deferred: Vec<Obligation>,
 }
 
+/// Tier-2 structural rules deferred from write time to the Stop / pre-PR boundary.
+pub const DEFERRED_STRUCTURAL_RULES: [&str; 14] = [
+    "loki/cc-gauge",
+    "loki/slop-complexity",
+    "loki/cognitive-load",
+    "loki/bumpy-road",
+    "loki/data-clump",
+    "loki/file-fragmentation",
+    "loki/unwired-function",
+    "loki/trivial-wrapper",
+    "loki/micro-helper-sprawl",
+    "loki/package-cycle",
+    "loki/shallow-module",
+    "loki/module-conductance",
+    "loki/file-grab-bag",
+    "loki/temporal-state",
+];
+
 /// True only for mid-refactor rules safe to defer until commit/Stop.
 pub fn is_deferrable_rule(rule: &str) -> bool {
     DEFERRABLE_RULES.contains(&rule)
+}
+
+/// True when `note`'s rule is a Tier-2 structural rule deferred to Stop without aging.
+pub fn is_deferred_structural_note(note: &str) -> bool {
+    crate::telemetry::extract_rule_id(note)
+        .is_some_and(|rule| DEFERRED_STRUCTURAL_RULES.contains(&rule))
 }
 
 impl ObligationLedger {
@@ -88,6 +116,7 @@ impl ObligationLedger {
                     rule: rule.to_string(),
                     message: message.to_string(),
                     opened_edit: opened as u32,
+                    structural: val.get("structural").and_then(|v| v.as_bool()) == Some(true),
                 });
             }
         }
@@ -108,6 +137,7 @@ impl ObligationLedger {
                 "rule": ob.rule,
                 "message": ob.message,
                 "opened_edit": ob.opened_edit,
+                "structural": ob.structural,
             });
             out.push_str(&row.to_string());
             out.push('\n');
@@ -153,37 +183,45 @@ impl ObligationLedger {
                 rule: rule.to_string(),
                 message: note.clone(),
                 opened_edit,
+                structural: false,
             };
             verdict.deferred.push(ob.clone());
             still_open.push(ob);
         }
 
-        self.open.retain(|ob| ob.file != file);
+        self.open.retain(|ob| ob.file != file || ob.structural);
         self.open.extend(still_open);
         verdict
     }
 
-    /// Records externally-deferred findings (such as strike-demoted Tier 2 structural rules)
-    /// as open obligations so they surface at the Stop / pre-PR boundary.
-    pub fn record_deferred(&mut self, file: &str, findings: &[String]) {
-        let edit_num = self.file_edits.get(file).copied().unwrap_or(1);
-        for note in findings {
-            let (note_file, rule) = parse_site(note)
-                .map(|(f, _, r)| (f, r))
-                .unwrap_or((file, "loki/deferred"));
-            let already_open = self
+    /// Replaces `file`'s open structural obligations with `notes`, deduplicated.
+    pub fn defer_structural(&mut self, file: &str, notes: &[String]) {
+        self.open.retain(|ob| ob.file != file || !ob.structural);
+        let edit_num = self.file_edits.get(file).copied().unwrap_or(0);
+        for note in notes {
+            if self
                 .open
                 .iter()
-                .any(|ob| ob.file == note_file && ob.rule == rule && ob.message == *note);
-            if !already_open {
-                self.open.push(Obligation {
-                    file: note_file.to_string(),
-                    rule: rule.to_string(),
-                    message: note.clone(),
-                    opened_edit: edit_num,
-                });
+                .any(|ob| ob.structural && ob.file == file && ob.message == *note)
+            {
+                continue;
             }
+            let rule = crate::telemetry::extract_rule_id(note).unwrap_or_default();
+            self.open.push(Obligation {
+                file: file.to_string(),
+                rule: rule.to_string(),
+                message: note.clone(),
+                opened_edit: edit_num,
+                structural: true,
+            });
         }
+    }
+
+    /// Drops obligations on files outside `changed` (committed, reverted or deleted since).
+    pub fn retain_files(&mut self, changed: &[String]) -> bool {
+        let before = self.open.len();
+        self.open.retain(|ob| changed.contains(&ob.file));
+        self.open.len() < before
     }
 
     /// Drops open `loki/duplicate-symbol` obligations whose symbol no longer exists in both files.
@@ -202,12 +240,16 @@ impl ObligationLedger {
         self.open.len() < before
     }
 
-    /// Commit / Stop-gate check: returns all open obligations as blocking diagnostics.
+    /// Commit / Stop-gate check: returns all open obligations as blocking diagnostics, deduplicated.
     pub fn commit_blockers(&self) -> Vec<String> {
-        self.open
+        let mut out: Vec<String> = self
+            .open
             .iter()
             .map(|ob| format!("{} | unresolved deferred obligation", ob.message))
-            .collect()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 }
 
@@ -303,15 +345,27 @@ mod tests {
     }
 
     #[test]
-    fn records_strike_demoted_obligations_for_stop_and_pre_pr() {
+    fn structural_obligations_never_age_and_clear_when_resolved() {
         let mut ledger = ObligationLedger::default();
         let note = "complex.py:1: loki/slop-complexity: CC=16 on `dispatch`".to_string();
-        ledger.record_deferred("complex.py", std::slice::from_ref(&note));
-        ledger.record_deferred("complex.py", std::slice::from_ref(&note));
-        assert_eq!(ledger.open.len(), 1, "duplicate deferred note must dedupe");
-        assert_eq!(ledger.open[0].rule, "loki/slop-complexity");
-        assert_eq!(ledger.commit_blockers().len(), 1);
+        for _ in 0..=MAX_DEFER_EDITS + 2 {
+            let verdict = ledger.admit("complex.py", &[]);
+            assert!(verdict.deny.is_empty(), "{verdict:?}");
+            ledger.defer_structural("complex.py", &[note.clone(), note.clone()]);
+        }
+        assert_eq!(
+            ledger.commit_blockers().len(),
+            1,
+            "duplicate notes must dedupe"
+        );
         assert!(ledger.commit_blockers()[0].contains("loki/slop-complexity"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        ledger.save(dir.path()).expect("save ledger");
+        assert!(ObligationLedger::load(dir.path()).open[0].structural);
+
+        ledger.defer_structural("complex.py", &[]);
+        assert!(ledger.commit_blockers().is_empty());
     }
 
     #[test]
@@ -332,7 +386,7 @@ mod tests {
         let mut ledger = ObligationLedger::default();
         let moved_note = "strategies.py:1: loki/duplicate-symbol: redefines `Strategy` (already at `backup_scheduler.py:123`); import and reuse `backup_scheduler.py`".to_string();
         let live_note = "strategies.py:4: loki/duplicate-symbol: redefines `retry_with_backoff` (already at `backup_scheduler.py:3`); import and reuse `backup_scheduler.py`".to_string();
-        ledger.record_deferred("strategies.py", &[moved_note, live_note.clone()]);
+        ledger.defer_structural("strategies.py", &[moved_note, live_note.clone()]);
         assert_eq!(ledger.open.len(), 2);
 
         assert!(

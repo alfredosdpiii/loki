@@ -6,10 +6,10 @@
 //!    `while`, `catch`, and ternary `?`; `+1` flat for `else`/`match`; `+1` per boolean
 //!    operator sequence.
 //! 2. **Peak Working-Memory Load (`peak_live_vars`):** exact interval sweep `[first_def, last_use]`
-//!    over `event.slot` (Miller's Law: `> 7` simultaneously live locals overloads comprehension).
+//!    over `event.slot`, reported as context; only control flow gates the finding.
 //! 3. **Mutation Density (`mutated_vars`):** count of distinct locals reassigned multiple times.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::event_lex::{Event, Lang, ev, lex_events};
@@ -18,8 +18,6 @@ use crate::shape::{FunctionShape, extract_function_bodies};
 
 /// Default SonarSource-aligned threshold for control-flow cognitive complexity.
 pub const DEFAULT_COGNITIVE_LIMIT: usize = 15;
-/// Default Miller's-Law threshold for simultaneously live local variables.
-pub const DEFAULT_LIVE_VARS_LIMIT: usize = 9;
 /// Maximum distinct imported modules before flagging concept overload.
 pub const DEFAULT_IMPORT_FANOUT_LIMIT: usize = 14;
 const MIN_COGNITIVE_SLOC: usize = 10;
@@ -133,6 +131,7 @@ fn is_annotated_assign(events: &[Event], idx: usize) -> bool {
 fn measure_working_memory(events: &[Event]) -> (usize, usize) {
     let mut spans: HashMap<u16, (usize, usize)> = HashMap::new();
     let mut writes: HashMap<u16, usize> = HashMap::new();
+    let mut bare_uses: HashSet<u16> = HashSet::new();
 
     for (idx, event) in events.iter().enumerate() {
         if event.ty != ev::NAME || event.slot == u16::MAX {
@@ -144,23 +143,21 @@ fn measure_working_memory(events: &[Event]) -> (usize, usize) {
             .or_insert((idx, idx));
 
         let next_ty = events.get(idx + 1).map_or(0, |next| next.ty);
-        if next_ty == ev::AUG {
-            *writes.entry(event.slot).or_insert(0) += 2;
-        } else if next_ty == ev::ASSIGN || is_annotated_assign(events, idx) {
+        if next_ty != ev::DOT {
+            bare_uses.insert(event.slot);
+        }
+        if next_ty == ev::AUG || next_ty == ev::ASSIGN || is_annotated_assign(events, idx) {
             *writes.entry(event.slot).or_insert(0) += 1;
         }
     }
 
+    // A name only ever seen as `name.attr` and never bound here is a module or global prefix
+    // (`tarfile.open`, `os.path`), not a local the reader has to track.
     let mut deltas: Vec<(usize, i32)> = Vec::with_capacity(spans.len() * 2);
     for (slot, (first, last)) in spans {
-        if last > first {
-            let weight = if writes.get(&slot).copied().unwrap_or(0) >= 2 {
-                2
-            } else {
-                1
-            };
-            deltas.push((first, weight));
-            deltas.push((last + 1, -weight));
+        if last > first && bare_uses.contains(&slot) {
+            deltas.push((first, 1));
+            deltas.push((last + 1, -1));
         }
     }
     deltas.sort_unstable_by_key(|&(pos, delta)| (pos, delta));
@@ -289,7 +286,52 @@ fn parse_import_module(lang: Lang, line: &str) -> Option<String> {
     }
 }
 
-/// Flags files importing `> 14` distinct modules (concept overload / high change amplification).
+fn is_stdlib_module(lang: Lang, module: &str) -> bool {
+    match lang {
+        Lang::Py => matches!(
+            module,
+            "__future__"
+                | "typing"
+                | "dataclasses"
+                | "pathlib"
+                | "datetime"
+                | "zoneinfo"
+                | "argparse"
+                | "collections"
+                | "enum"
+                | "functools"
+                | "itertools"
+                | "json"
+                | "os"
+                | "sys"
+                | "re"
+                | "math"
+                | "io"
+                | "tarfile"
+                | "hashlib"
+                | "shutil"
+                | "tempfile"
+                | "subprocess"
+                | "logging"
+                | "time"
+                | "contextlib"
+                | "abc"
+                | "copy"
+                | "csv"
+                | "glob"
+                | "fnmatch"
+                | "stat"
+                | "struct"
+                | "uuid"
+                | "unittest"
+        ),
+        Lang::Rs => matches!(module, "std" | "core" | "alloc"),
+        Lang::Ts => module.starts_with("node:"),
+    }
+}
+
+/// Flags files importing `> 14` distinct non-stdlib modules (concept overload / high change
+/// amplification).
 fn check_concept_overload(path: &str, lang: Lang, lines: &[&str]) -> Option<String> {
     if is_barrel_or_root(path) {
         return None;
@@ -298,6 +340,7 @@ fn check_concept_overload(path: &str, lang: Lang, lines: &[&str]) -> Option<Stri
     for line in lines {
         if let Some(module) = parse_import_module(lang, line)
             && !module.is_empty()
+            && !is_stdlib_module(lang, &module)
         {
             modules.insert(module);
         }
@@ -417,15 +460,13 @@ pub fn check_cognitive_load(path: &str, text: &str) -> Vec<String> {
         let body = body_lines.join("\n");
         let events = lex_events(&body, lang);
         let metrics = analyze_cognitive_load_for(&events, lang);
-        if metrics.control_flow <= DEFAULT_COGNITIVE_LIMIT
-            && metrics.peak_live_vars <= DEFAULT_LIVE_VARS_LIMIT
-        {
+        if metrics.control_flow <= DEFAULT_COGNITIVE_LIMIT {
             continue;
         }
         let msg = format!(
             concat!(
                 "{}:{}: loki/cognitive-load: `{}` has cognitive complexity {} (limit {}), ",
-                "peak live locals {} (limit {}), {} mutated locals ",
+                "peak live locals {}, {} mutated locals ",
                 "| Fix: flatten nested blocks into early guards and narrow variable lifetimes.",
             ),
             path,
@@ -434,7 +475,6 @@ pub fn check_cognitive_load(path: &str, text: &str) -> Vec<String> {
             metrics.control_flow,
             DEFAULT_COGNITIVE_LIMIT,
             metrics.peak_live_vars,
-            DEFAULT_LIVE_VARS_LIMIT,
             metrics.mutated_vars,
         );
         findings.push(msg);
@@ -2093,6 +2133,10 @@ fn has_exempt_py_decorator(
     false
 }
 
+fn is_py_entrypoint_name(name: &str) -> bool {
+    matches!(name, "main" | "cli" | "run" | "app" | "handler") || name.starts_with("test_")
+}
+
 fn parse_py_def_at(
     lines: &[&str],
     cleaned: &[String],
@@ -2126,7 +2170,7 @@ fn parse_py_def_at(
     let is_private = if is_method {
         name.starts_with('_') && !is_dunder
     } else {
-        explicit_all.map_or(name.starts_with('_') && !is_dunder, |all| {
+        explicit_all.map_or(!is_dunder && !is_py_entrypoint_name(name), |all| {
             !all.contains(name)
         })
     };
@@ -3418,7 +3462,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_working_memory_overload() {
+    fn wide_live_locals_are_measured_but_do_not_gate() {
         let wide_live = concat!(
             "def too_many_live(src):\n",
             "    v1 = src[0]\n",
@@ -3433,15 +3477,14 @@ mod tests {
             "    v10 = src[9]\n",
             "    return v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10\n",
         );
-        let hits = check_cognitive_load("mem.py", wide_live);
-        assert_eq!(
-            hits.len(),
-            1,
-            "expected working-memory overload hit: {hits:?}"
+        let metrics = analyze_cognitive_load(&lex_events(wide_live, Lang::Py));
+        assert!(
+            metrics.peak_live_vars >= 10,
+            "expected >=10 live locals: {metrics:?}"
         );
         assert!(
-            hits[0].contains("peak live locals 11") || hits[0].contains("peak live locals 10"),
-            "expected >=10 live locals: {hits:?}"
+            check_cognitive_load("mem.py", wide_live).is_empty(),
+            "live locals alone must not gate a flat function"
         );
     }
 

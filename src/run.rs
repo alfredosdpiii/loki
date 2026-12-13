@@ -174,7 +174,7 @@ const THRASH_BACKOFF_WINDOW_SECS: u64 = 600;
 const THRASH_BACKOFF_MIN_EDITS: usize = 5;
 pub const MAX_CONSECUTIVE_RULE_STRIKES: usize = 2;
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 25] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 23] = [
     ": loki/positional-record:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
@@ -184,7 +184,6 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 25] = [
     ": loki/untyped-callable:",
     ": loki/python-cast-dodge:",
     ": loki/mixed-raw-parsed-field:",
-    ": loki/mutable-call-state:",
     ": loki/anonymous-dispatch-handler:",
     ": loki/file-fragmentation:",
     ": loki/unwired-function:",
@@ -197,7 +196,6 @@ const SLOP_BLOCK_HYGIENE_RULES: [&str; 25] = [
     ": loki/cc-gauge:",
     ": loki/shallow-module:",
     ": loki/cognitive-load:",
-    ": loki/concept-overload:",
     ": loki/module-conductance:",
     ": loki/file-grab-bag:",
 ];
@@ -229,6 +227,7 @@ fn is_tier2_thrash_demoted(note: &str, recent_edits: &HashMap<String, usize>) ->
 
 fn is_tier2_strike_demoted(note: &str, strikes: &HashMap<(String, String, String), usize>) -> bool {
     !is_tier0_note(note)
+        && !crate::obligations::is_deferred_structural_note(note)
         && crate::telemetry::strike_key(note)
             .and_then(|key| strikes.get(&key))
             .is_some_and(|&count| count >= MAX_CONSECUTIVE_RULE_STRIKES)
@@ -341,7 +340,6 @@ fn structural_severity(note: &str) -> Option<(usize, usize)> {
         return Some((cog, live));
     }
     for (rule, marker) in [
-        (": loki/concept-overload:", "imports "),
         (": loki/file-grab-bag:", "mixes "),
         (": loki/shallow-module:", "exposes "),
     ] {
@@ -488,11 +486,6 @@ fn collect_file_hygiene(
     };
     notes.extend(
         crate::datamodel::check_loose_python_types(rel, before.unwrap_or(""), after)
-            .into_iter()
-            .map(fmt),
-    );
-    notes.extend(
-        crate::datamodel::check_mutable_call_state(rel, before.unwrap_or(""), after)
             .into_iter()
             .map(fmt),
     );
@@ -856,12 +849,12 @@ fn defer_hook_obligations(
     gd: &Path,
     rels: &[String],
     messages: &mut Vec<String>,
-    strike_demoted: &[String],
+    structural: Option<&[String]>,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let mut ledger = crate::obligations::ObligationLedger::load(gd);
     if messages.is_empty()
-        && strike_demoted.is_empty()
+        && structural.is_none_or(<[String]>::is_empty)
         && !rels
             .iter()
             .any(|r| ledger.open.iter().any(|o| o.file == *r))
@@ -890,12 +883,23 @@ fn defer_hook_obligations(
         }
         messages.extend(rest);
     }
-    let primary = rels.first().map_or("", String::as_str);
-    for note in strike_demoted {
-        let file = crate::settle::parse_site(note)
-            .map(|(f, _, _)| f)
-            .unwrap_or(primary);
-        ledger.record_deferred(file, std::slice::from_ref(note));
+    let structural = structural.unwrap_or_default();
+    for (i, rel) in rels.iter().enumerate() {
+        let owned: Vec<String> = structural
+            .iter()
+            .filter(|n| {
+                let file = crate::settle::parse_site(n).map(|(f, _, _)| f);
+                file == Some(rel.as_str()) || (i == 0 && !rels.iter().any(|r| file == Some(r)))
+            })
+            .cloned()
+            .collect();
+        ledger.defer_structural(rel, &owned);
+    }
+    if !structural.is_empty() {
+        warnings.push(format!(
+            "loki: {} structural obligation(s) deferred to Stop",
+            structural.len()
+        ));
     }
     let _ = ledger.save(gd);
     aged_out
@@ -906,7 +910,7 @@ fn record_hook_telemetry(
     rel_targets: &[String],
     messages: &[String],
     warnings: &[String],
-    strike_demoted: &[String],
+    held: &[&[String]],
 ) {
     crate::telemetry::record_notes_with_stage(gd, messages, "hook", "blocked");
     let adv: Vec<String> = warnings
@@ -915,7 +919,7 @@ fn record_hook_telemetry(
         .cloned()
         .collect();
     crate::telemetry::record_notes_with_stage(gd, &adv, "hook", "warned");
-    if messages.is_empty() && strike_demoted.is_empty() {
+    if messages.is_empty() && held.iter().all(|notes| notes.is_empty()) {
         crate::telemetry::record_clean(gd, "hook", rel_targets);
     }
 }
@@ -949,6 +953,7 @@ pub fn hook_violations(
         .map(|gd| crate::telemetry::recent_blocked_strikes(gd, THRASH_BACKOFF_WINDOW_SECS))
         .unwrap_or_default();
     let mut strike_demoted = Vec::new();
+    let mut checked_files = false;
     let mut tier0_security = collect_written_tier0_security(root, &targets, deadline);
     messages.extend(crate::hook::write_guardrail_violations(
         &targets,
@@ -958,6 +963,7 @@ pub fn hook_violations(
         Some(&mut *warnings),
     )?);
     if messages.is_empty() {
+        checked_files = true;
         crate::hook::self_heal_python_files(root, &targets, deadline);
         let mut sink = StageSink::default();
         run_parallel_hook_checks(
@@ -979,10 +985,22 @@ pub fn hook_violations(
         }
         messages = kept;
     }
+    let (mut structural, rest): (Vec<String>, Vec<String>) = messages
+        .into_iter()
+        .partition(|m| crate::obligations::is_deferred_structural_note(m));
+    messages = rest;
+    structural.sort();
+    structural.dedup();
     let aged_out = git_dir
         .as_deref()
         .map(|gd| {
-            defer_hook_obligations(gd, &rel_targets, &mut messages, &strike_demoted, warnings)
+            defer_hook_obligations(
+                gd,
+                &rel_targets,
+                &mut messages,
+                checked_files.then_some(structural.as_slice()),
+                warnings,
+            )
         })
         .unwrap_or_default();
     if !messages.is_empty() {
@@ -1011,15 +1029,23 @@ pub fn hook_violations(
             &target_refs,
         ));
         for rel in &rel_targets {
+            let scored: Vec<String> = messages.iter().chain(&structural).cloned().collect();
             let (score, flagged_lines) =
-                crate::monotone::score_from_findings(rel, &messages, warnings);
+                crate::monotone::score_from_findings(rel, &scored, warnings);
             if let Some(reg) =
                 crate::monotone::record_and_check_monotone(gd, rel, score, &flagged_lines)
             {
                 warnings.push(reg);
             }
         }
-        record_hook_telemetry(gd, &rel_targets, &messages, warnings, &strike_demoted);
+        crate::telemetry::record_notes_with_stage(gd, &structural, "hook", "deferred");
+        record_hook_telemetry(
+            gd,
+            &rel_targets,
+            &messages,
+            warnings,
+            &[&strike_demoted, &structural],
+        );
     }
     Ok(messages)
 }
@@ -1126,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_promoted_complexity_rules() {
+    fn partitions_complexity_rules_and_keeps_concept_overload_advisory() {
         let cc_gauge =
             "pipe.py:167: loki/cc-gauge: `read_block` has raw CC 2 but gauge-invariant CC* 19";
         let shallow = "wrap.py:1: loki/shallow-module: 6 public functions with mean SLOC 2.0";
@@ -1148,13 +1174,13 @@ mod tests {
             &mut msgs,
             &mut warns,
         );
-        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs.len(), 3);
         assert!(msgs.iter().any(|m| m.contains("loki/cc-gauge:")));
         assert!(msgs.iter().any(|m| m.contains("loki/shallow-module:")));
         assert!(msgs.iter().any(|m| m.contains("loki/cognitive-load:")));
-        assert!(msgs.iter().any(|m| m.contains("loki/concept-overload:")));
-        assert_eq!(warns.len(), 1);
-        assert!(warns[0].contains("loki/indirection-chain:"));
+        assert_eq!(warns.len(), 2);
+        assert!(warns.iter().any(|w| w.contains("loki/concept-overload:")));
+        assert!(warns.iter().any(|w| w.contains("loki/indirection-chain:")));
 
         let demoted = vec!["loki/cc-gauge".to_string()];
         let (mut msgs, mut warns) = (Vec::new(), Vec::new());
@@ -1166,8 +1192,8 @@ mod tests {
             &mut msgs,
             &mut warns,
         );
-        assert_eq!(msgs.len(), 3);
-        assert_eq!(warns.len(), 2);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(warns.len(), 3);
         assert!(warns.iter().any(|w| w.contains("loki/cc-gauge:")));
     }
 

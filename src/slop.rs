@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 pub const SLOP_COMPLEXITY: i64 = 10;
-pub const SLOP_COMPLEXITY_GATE: i64 = 10;
+pub const SLOP_COMPLEXITY_GATE: i64 = 15;
 const CLONE_MIN_TOKENS: usize = 100;
 const CLONE_MIN_LINES: i64 = 3;
 const SLOP_WRITE_BUDGET: u64 = 2 * 1024 * 1024;
@@ -2805,7 +2805,7 @@ pub fn written_slop_with(
     deadline: Deadline,
 ) -> Result<Vec<String>, CheckError> {
     let root = resolve(root);
-    let complexity_names: Vec<String> = targets
+    let prod_names: Vec<String> = targets
         .iter()
         .filter(|p| p.is_file() && slop_language(&p.to_string_lossy()).is_some())
         .filter_map(|p| {
@@ -2813,21 +2813,13 @@ pub fn written_slop_with(
                 .ok()
                 .map(|r| r.to_string_lossy().into_owned())
         })
-        .filter(|name| is_complexity_source_with(name, excludes))
-        .collect();
-    if complexity_names.is_empty() {
-        return Ok(vec![]);
-    }
-    let (before, after) = load_written_texts(&root, &complexity_names, deadline)?;
-    let mut notes = written_complexity_notes(&root, &complexity_names, &before, &after, deadline)?;
-    let prod_names: Vec<String> = complexity_names
-        .into_iter()
-        .filter(|name| !is_test_path(name))
+        .filter(|name| is_production_source_with(name, excludes))
         .collect();
     if prod_names.is_empty() {
-        notes.truncate(MAX_VIOLATIONS);
-        return Ok(notes);
+        return Ok(vec![]);
     }
+    let (before, after) = load_written_texts(&root, &prod_names, deadline)?;
+    let mut notes = written_complexity_notes(&root, &prod_names, &before, &after, deadline)?;
     let repository = match repository_sources(&root, Some(SLOP_WRITE_BUDGET)) {
         Ok(files) => files
             .into_iter()

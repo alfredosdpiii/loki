@@ -623,9 +623,6 @@ fn scan_structural_file(
     for f in crate::datamodel::check_loose_python_types(rel, "", after) {
         out.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
     }
-    for f in crate::datamodel::check_mutable_call_state(rel, "", after) {
-        out.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
-    }
     for f in crate::datamodel::check_anonymous_dispatch_handlers(rel, "", after) {
         out.push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
     }

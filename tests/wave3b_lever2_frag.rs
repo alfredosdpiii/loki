@@ -50,7 +50,11 @@ fn python_lasagna_micro_fragmentation_fires_and_names_helpers() {
             "_lower",
             "_split_words",
             "_drop_empty",
-            "_join_dash"
+            "_join_dash",
+            "public_b",
+            "public_c",
+            "public_d",
+            "public_e"
         ]
     );
     assert!(report.micro_fraction >= 0.30);
@@ -495,17 +499,17 @@ fn rust_array_params_utf8_and_python_dunder_all_comments_are_safe() {
         r#""""Module docstring mentioning __all__ = ["fake"] and café.""""#,
         "# __all__ is intentionally not set here",
         r#"ITEMS = ["unrelated"]"#,
-        "def alpha(x):",
+        "def run(x):",
         "    return x + 1",
         "def beta(x):",
-        "    return alpha(x) + 1",
+        "    return run(x) + 1",
     ]
     .join("\n");
     let py_rep = analyze_file_fragmentation("pkg/no_all.py", &py_comment_only, &empty);
     assert_eq!(py_rep.callable_defs, 2);
     assert!(
         py_rep.single_use_micro.is_empty(),
-        "comment # __all__ must not make alpha private: {:?}",
+        "comment # __all__ must not make entrypoint `run` private: {:?}",
         py_rep.single_use_micro
     );
 

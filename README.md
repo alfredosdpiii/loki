@@ -255,14 +255,14 @@ from pipeline.types import CacheEntry
 
 ### Additional package-level checks
 
-- **`loki/shallow-module` & `loki/concept-overload`:** Flags thin pass-through files and modules importing too many unrelated external subsystems.
+- **`loki/shallow-module` & `loki/concept-overload`:** Flags thin pass-through files and modules importing too many unrelated external subsystems. Both are advisory (non-blocking); stdlib imports are exempt from `loki/concept-overload`.
 - **`loki/monolithic-test-file`:** Flags dumping hundreds of tests into one `test_all.py` when production code spans multiple modules.
 - **`loki/slop-import-cycle` & `loki/package-cycle`:** Blocks circular imports before the write lands.
 - **`loki/arch-boundary`:** Enforces custom layer rules configured in `.loki/loki.json`.
 
 ## Strict typing, data-model, and semantic guardrails
 
-When type checkers tighten, agents reach for `: object`, `Any`, `typing.cast(...)`, bare `Callable`, or per-call state stashed on `self`. `src/datamodel.rs`, `src/py_pr_rules.rs`, `src/py_audit_rules.rs`, and `src/schema_guard.rs` block these workarounds directly:
+When type checkers tighten, agents reach for `: object`, `Any`, `typing.cast(...)`, bare `Callable`. `src/datamodel.rs`, `src/py_pr_rules.rs`, `src/py_audit_rules.rs`, and `src/schema_guard.rs` block these workarounds directly:
 
 | Rule | Pattern blocked | Required fix |
 | --- | --- | --- |
@@ -270,7 +270,6 @@ When type checkers tighten, agents reach for `: object`, `Any`, `typing.cast(...
 | `loki/python-cast-dodge` | `>= 2` `typing.cast(...)` calls bypassing type checks | Narrow with `isinstance(...)` or fix the union type |
 | `loki/untyped-callable` | `Callable[..., X]` or bare `Callable` in type annotations | Use `Callable[[ArgType], RetType]` or a `Protocol` |
 | `loki/mixed-raw-parsed-field` | Dataclass field mixing raw text and parsed scalars (`timeout: float \| str`) | Separate raw input types from validated domain models |
-| `loki/mutable-call-state` | Methods writing per-call arguments onto `self.*` instead of passing context | Pass a per-call state/context object |
 | `loki/anonymous-dispatch-handler` | `@*.register` followed by `def _(` (turns tracebacks into `_` frames) | Give each handler a descriptive name |
 | `loki/stringly-typed-record` | Dicts indexed with repeated string schema keys (`node["kind"]`, `node["left"]`) | Replace with `@dataclass`, `NamedTuple`, or `TypedDict` |
 | `loki/positional-record` / `loki/wide-tuple-return` | 4+-element positional tuples used as records | Return a named `@dataclass` or `NamedTuple` |

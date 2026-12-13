@@ -87,6 +87,10 @@ def score_orders(rows, flag, strict):
         total += 10
     if total < -100 and strict:
         total -= 10
+    if total > 50 and strict:
+        total += 5
+    if total < -50 and flag:
+        total -= 5
     return total
 ";
     let extract_path = write_repo_file(&repo, "extractable.py", extractable);
@@ -103,8 +107,8 @@ def score_orders(rows, flag, strict):
         "expected observed CC= in {extract_diag}"
     );
     assert!(
-        extract_diag.contains("(expected CC<=10)"),
-        "expected (expected CC<=10) in {extract_diag}"
+        extract_diag.contains("(expected CC<=15)"),
+        "expected (expected CC<=15) in {extract_diag}"
     );
     assert!(
         extract_diag.contains("| Fix: extract lines "),
@@ -130,6 +134,10 @@ def wide_branching(alpha, beta, gamma, delta, epsilon):
             out -= alpha
         if alpha + beta > gamma + delta and epsilon != 0:
             out += 1
+        if alpha < delta and beta < epsilon:
+            out -= gamma
+        if gamma < epsilon or alpha < beta:
+            out += delta
     return out
 ";
     let wide_path = write_repo_file(&repo, "wide_cut.py", wide_cut);
@@ -146,8 +154,8 @@ def wide_branching(alpha, beta, gamma, delta, epsilon):
         "expected observed CC= in {wide_diag}"
     );
     assert!(
-        wide_diag.contains("(expected CC<=10)"),
-        "expected (expected CC<=10) in {wide_diag}"
+        wide_diag.contains("(expected CC<=15)"),
+        "expected (expected CC<=15) in {wide_diag}"
     );
     assert!(
         wide_diag.contains("| Fix: flatten nested branches with early returns or a dispatch table"),

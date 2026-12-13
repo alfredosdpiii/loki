@@ -112,6 +112,10 @@ pub fn nested_dispatch(active: bool, items: &[Tag]) -> usize {
                 Tag::J => 10,
                 Tag::K => 11,
                 Tag::L => 12,
+                Tag::M => 13,
+                Tag::N => 14,
+                Tag::O => 15,
+                Tag::P => 16,
             };
         }
     }
@@ -329,6 +333,10 @@ def strictly_wide(alpha, beta, gamma, delta):
     if alpha > beta and gamma > delta:
         total += alpha + beta + gamma + delta
     if beta > gamma and delta > alpha:
+        total += alpha + beta + gamma + delta
+    if alpha < gamma or beta < delta:
+        total += alpha + beta + gamma + delta
+    if gamma < alpha and delta < beta:
         total += alpha + beta + gamma + delta
     return total
 ";

@@ -1037,8 +1037,8 @@ fn extra_diff_notes(
             }
         }
         if let Some(ref gd) = git_dir
-            && let (Some(&lo), Some(&hi)) = (added.iter().min(), added.iter().max())
-            && let Some(msg) = crate::thrash::record_and_check(gd, name, after, lo, hi)
+            && let Some(&first) = added.iter().min()
+            && let Some(msg) = crate::thrash::record_and_check(gd, name, after, first)
         {
             out.push(msg);
         }
@@ -1050,7 +1050,6 @@ fn is_preview_complexity_rule(note: &str) -> bool {
     note.contains(": loki/cc-gauge:")
         || note.contains(": loki/shallow-module:")
         || note.contains(": loki/cognitive-load:")
-        || note.contains(": loki/concept-overload:")
         || note.contains(": loki/module-conductance:")
         || note.contains(": loki/file-grab-bag:")
 }
@@ -1128,9 +1127,6 @@ fn preview_structural_notes(
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
     for f in crate::datamodel::check_loose_python_types(name, before, after) {
-        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
-    }
-    for f in crate::datamodel::check_mutable_call_state(name, before, after) {
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
     for f in crate::datamodel::check_anonymous_dispatch_handlers(name, before, after) {
