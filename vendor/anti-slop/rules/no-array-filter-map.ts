@@ -1,5 +1,5 @@
-import { defineRule } from "@oxlint/plugins";
-import type { ESTree } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
+import type { ESTree } from "../../oxlint-shim.ts";
 
 function isMethodCall(node: ESTree.Node | null | undefined, method: string): node is ESTree.CallExpression {
   return (

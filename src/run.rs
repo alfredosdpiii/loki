@@ -314,92 +314,6 @@ fn partition_hygiene_notes_by_strikes(
     );
 }
 
-fn parse_leading_usize(text: &str) -> Option<usize> {
-    text.split(|c: char| !c.is_ascii_digit())
-        .next()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<usize>().ok())
-}
-
-fn structural_severity(note: &str) -> Option<(usize, usize)> {
-    if note.contains(": loki/cc-gauge:") {
-        return note
-            .split_once("CC* ")
-            .and_then(|(_, tail)| parse_leading_usize(tail))
-            .map(|cc| (cc, 0));
-    }
-    if note.contains(": loki/cognitive-load:") {
-        let cog = note
-            .split_once("cognitive complexity ")
-            .and_then(|(_, tail)| parse_leading_usize(tail))
-            .unwrap_or(0);
-        let live = note
-            .split_once("peak live locals ")
-            .and_then(|(_, tail)| parse_leading_usize(tail))
-            .unwrap_or(0);
-        return Some((cog, live));
-    }
-    for (rule, marker) in [
-        (": loki/file-grab-bag:", "mixes "),
-        (": loki/shallow-module:", "exposes "),
-    ] {
-        if note.contains(rule) {
-            return note
-                .split_once(marker)
-                .and_then(|(_, tail)| parse_leading_usize(tail))
-                .map(|n| (n, 0));
-        }
-    }
-    None
-}
-
-fn filter_net_new_structural(after_notes: Vec<String>, before_notes: Vec<String>) -> Vec<String> {
-    if before_notes.is_empty() {
-        return after_notes;
-    }
-    let mut baseline: HashMap<String, Option<(usize, usize)>> = HashMap::new();
-    for note in &before_notes {
-        let sev = structural_severity(note);
-        baseline
-            .entry(crate::hygiene::refusal_key(note))
-            .and_modify(|prev| {
-                if let Some((a, b)) = sev {
-                    *prev = Some(prev.map_or((a, b), |(pa, pb)| (pa.max(a), pb.max(b))));
-                }
-            })
-            .or_insert(sev);
-    }
-    after_notes
-        .into_iter()
-        .filter(|note| {
-            let Some(&prev_sev) = baseline.get(&crate::hygiene::refusal_key(note)) else {
-                return true;
-            };
-            match (structural_severity(note), prev_sev) {
-                (Some((ca, cb)), Some((pa, pb))) => ca > pa || cb > pb,
-                _ => false,
-            }
-        })
-        .collect()
-}
-
-fn net_new_structural<F>(
-    before: Option<&str>,
-    after_notes: Vec<String>,
-    run_before: F,
-) -> Vec<String>
-where
-    F: FnOnce(&str) -> Vec<String>,
-{
-    if after_notes.is_empty() {
-        return after_notes;
-    }
-    let Some(before_text) = before.filter(|s| !s.is_empty()) else {
-        return after_notes;
-    };
-    filter_net_new_structural(after_notes, run_before(before_text))
-}
-
 fn collect_file_hygiene(
     root: &Path,
     rel: &str,
@@ -411,7 +325,7 @@ fn collect_file_hygiene(
     notes.extend(crate::graph_jepa::check_graph_and_package(
         root, rel, before, after,
     ));
-    notes.extend(net_new_structural(
+    notes.extend(crate::pre_pr::net_new_structural(
         before,
         crate::role_knn::check_role_outlier(root, rel, after)
             .into_iter()
@@ -424,27 +338,32 @@ fn collect_file_hygiene(
             prev_notes
         },
     ));
-    notes.extend(net_new_structural(
+    notes.extend(crate::pre_pr::net_new_structural(
         before,
         crate::wl_hash::find_intra_file_clones(rel, after),
         |prev| crate::wl_hash::find_intra_file_clones(rel, prev),
     ));
-    warnings.extend(net_new_structural(
+    warnings.extend(crate::pre_pr::net_new_structural(
         before,
         crate::wl_hash::find_package_clones(root, rel, after),
         |prev| crate::wl_hash::find_package_clones(root, rel, prev),
     ));
-    notes.extend(net_new_structural(
+    warnings.extend(crate::pre_pr::net_new_structural(
+        before,
+        crate::wl_hash::find_template_clones(root, rel, after),
+        |prev| crate::wl_hash::find_template_clones(root, rel, prev),
+    ));
+    notes.extend(crate::pre_pr::net_new_structural(
         before,
         crate::hdc_clone::find_hdc_clones(rel, after),
         |prev| crate::hdc_clone::find_hdc_clones(rel, prev),
     ));
-    warnings.extend(net_new_structural(
+    warnings.extend(crate::pre_pr::net_new_structural(
         before,
         crate::verifier_lock::check_mdl_boilerplate(rel, after),
         |prev| crate::verifier_lock::check_mdl_boilerplate(rel, prev),
     ));
-    notes.extend(net_new_structural(
+    notes.extend(crate::pre_pr::net_new_structural(
         before,
         crate::cognitive::check_cognitive_load(rel, after),
         |prev| crate::cognitive::check_cognitive_load(rel, prev),
@@ -455,7 +374,7 @@ fn collect_file_hygiene(
         before.unwrap_or(""),
         after,
     ));
-    notes.extend(net_new_structural(
+    notes.extend(crate::pre_pr::net_new_structural(
         before,
         crate::cognitive::check_module_conductance(root, rel, after)
             .into_iter()
@@ -466,7 +385,7 @@ fn collect_file_hygiene(
                 .collect()
         },
     ));
-    notes.extend(net_new_structural(
+    notes.extend(crate::pre_pr::net_new_structural(
         before,
         crate::cognitive::check_file_grab_bag(rel, after)
             .into_iter()
@@ -499,7 +418,7 @@ fn collect_file_hygiene(
             .into_iter()
             .map(fmt),
     );
-    notes.extend(net_new_structural(
+    notes.extend(crate::pre_pr::net_new_structural(
         before,
         crate::cc_gauge::check_cc_gauge_in_package(
             root,
@@ -545,17 +464,18 @@ fn collect_written_hygiene(
     let warn_rules = config::rules_warn(config).map_err(CheckError::Value)?;
     let mut notes = crate::hygiene::written(root, &relatives, level);
     for rel in &relatives {
-        if let Ok(after) = std::fs::read_to_string(root.join(rel)) {
-            let before = crate::git::head_text(root, rel, crate::proc::Deadline::hook()).ok();
-            collect_file_hygiene(
-                root,
-                rel,
-                before.as_deref(),
-                &after,
-                &mut notes,
-                &mut sink.warnings,
-            );
-        }
+        let Ok(after) = std::fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        let before = crate::git::head_text(root, rel, crate::proc::Deadline::hook()).ok();
+        collect_file_hygiene(
+            root,
+            rel,
+            before.as_deref(),
+            &after,
+            &mut notes,
+            &mut sink.warnings,
+        );
     }
     partition_hygiene_notes_by_strikes(notes, block_shape, &warn_rules, strikes, sink);
     Ok(())
@@ -1106,7 +1026,9 @@ pub fn protect_violations(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_file_hygiene, partition_hygiene_notes_adaptive};
+    use super::{
+        StageSink, collect_file_hygiene, collect_written_hygiene, partition_hygiene_notes_adaptive,
+    };
     use std::collections::HashMap;
 
     #[test]
@@ -1274,6 +1196,97 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("loki/package-clone:")),
             "pre-existing package clone should be filtered out by net-new check: {prev_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn template_clone_is_advisory_and_net_new() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tpl = dir.path().join("templates");
+        std::fs::create_dir_all(&tpl).expect("mkdir");
+        let block: String = (0..12)
+            .map(|i| format!("<input name=\"f{i}\">\n"))
+            .collect();
+        let create = format!("<h1>Create</h1>\n{block}");
+        std::fs::write(
+            tpl.join("query_edit.html"),
+            format!("<h1>Edit</h1>\n{block}"),
+        )
+        .expect("write");
+        std::fs::write(tpl.join("query_create.html"), &create).expect("write");
+
+        let (mut notes, mut warnings) = (Vec::new(), Vec::new());
+        collect_file_hygiene(
+            dir.path(),
+            "templates/query_create.html",
+            Some("<h1>Create</h1>\n"),
+            &create,
+            &mut notes,
+            &mut warnings,
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("loki/template-clone:")),
+            "expected advisory warning: {warnings:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("loki/template-clone:")),
+            "must not block: {notes:?}"
+        );
+
+        let (mut notes, mut warnings) = (Vec::new(), Vec::new());
+        collect_file_hygiene(
+            dir.path(),
+            "templates/query_create.html",
+            Some(&create),
+            &create,
+            &mut notes,
+            &mut warnings,
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("loki/template-clone:")),
+            "pre-existing clone must be filtered: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn written_hygiene_runs_in_repo_without_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        let tpl = dir.path().join("templates");
+        std::fs::create_dir_all(&tpl).expect("mkdir");
+        let block: String = (0..12)
+            .map(|i| format!("<input name=\"f{i}\">\n"))
+            .collect();
+        std::fs::write(
+            tpl.join("query_edit.html"),
+            format!("<h1>Edit</h1>\n{block}"),
+        )
+        .expect("write");
+        let target = tpl.join("query_create.html");
+        std::fs::write(&target, format!("<h1>Create</h1>\n{block}")).expect("write");
+
+        let mut sink = StageSink::default();
+        collect_written_hygiene(
+            dir.path(),
+            &crate::config::Config::new(),
+            &[target],
+            &HashMap::new(),
+            &mut sink,
+        )
+        .expect("hygiene");
+        assert!(
+            sink.warnings
+                .iter()
+                .chain(&sink.messages)
+                .any(|w| w.contains("loki/template-clone:")),
+            "unborn HEAD must not skip per-file hygiene: {:?} {:?}",
+            sink.warnings,
+            sink.messages
         );
     }
 }

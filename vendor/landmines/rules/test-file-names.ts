@@ -1,5 +1,5 @@
 import { basename, dirname, relative, sep } from "node:path";
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
 
 import { packageDirectory } from "../lib/test-owner.ts";
 

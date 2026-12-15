@@ -1,4 +1,4 @@
-import { eslintCompatPlugin } from "@oxlint/plugins";
+import { eslintCompatPlugin } from "../oxlint-shim.ts";
 
 import { noManualEffectErrorTagRule } from "./rules/effect/no-manual-effect-error-tag.ts";
 import { noManualTagComparisonRule } from "./rules/effect/no-manual-tag-comparison.ts";

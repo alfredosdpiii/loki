@@ -14,6 +14,11 @@ use std::sync::LazyLock;
 
 const MAX_TEST_FILES_SCANNED: usize = 60;
 const MAX_TEST_FILE_BYTES: u64 = 128 * 1024;
+const MAX_PROD_FILES_SCANNED: usize = 120;
+const MAX_PROD_FILE_BYTES: u64 = 128 * 1024;
+const PROD_SOURCE_EXTS: [&str; 12] = [
+    "py", "js", "ts", "tsx", "jsx", "rs", "go", "html", "jinja", "jinja2", "ex", "exs",
+];
 const MIN_HARDCODE_STR_LEN: usize = 8;
 
 const SKIP_MARKERS: [&str; 11] = [
@@ -283,6 +288,10 @@ fn is_python_dunder(lit: &str) -> bool {
         && inner.bytes().any(|b| b.is_ascii_lowercase())
 }
 
+fn is_plain_lowercase_word(lit: &str) -> bool {
+    !lit.is_empty() && lit.bytes().all(|b| b.is_ascii_lowercase())
+}
+
 fn is_trivial_literal(lit: &str) -> bool {
     let lower = lit.to_ascii_lowercase();
     TRIVIAL_PREFIXES.iter().any(|p| lower.starts_with(p))
@@ -291,6 +300,7 @@ fn is_trivial_literal(lit: &str) -> bool {
         || is_upper_snake_tag(lit)
         || is_cli_flag(lit)
         || is_python_dunder(lit)
+        || is_plain_lowercase_word(lit)
 }
 
 fn extract_distinctive_literals(text: &str) -> Vec<String> {
@@ -362,6 +372,66 @@ fn collect_test_literals(root: &Path) -> HashSet<String> {
     literals
 }
 
+fn read_prod_source(root: &Path, path: &Path, exclude_rel: &str) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    if !PROD_SOURCE_EXTS.contains(&ext) {
+        return None;
+    }
+    let rel = path
+        .strip_prefix(root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel == exclude_rel || testgate::is_test_path(&rel) {
+        return None;
+    }
+    if std::fs::metadata(path).ok()?.len() > MAX_PROD_FILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn collect_prod_literals(root: &Path, exclude_rel: &str) -> HashSet<String> {
+    let mut literals = HashSet::new();
+    let mut scanned = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if scanned >= MAX_PROD_FILES_SCANNED {
+                return literals;
+            }
+            let path = entry.path();
+            if is_skipped_dir_name(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Some(content) = read_prod_source(root, &path, exclude_rel) {
+                literals.extend(extract_distinctive_literals(&content));
+                scanned += 1;
+            }
+        }
+    }
+    literals
+}
+
+fn drop_production_vocabulary(
+    hits: &mut Vec<(usize, String)>,
+    root: &Path,
+    path: &str,
+    before: Option<&str>,
+) {
+    if hits.is_empty() {
+        return;
+    }
+    let mut prod_literals = collect_prod_literals(root, path);
+    prod_literals.extend(extract_distinctive_literals(before.unwrap_or("")));
+    hits.retain(|(_, lit)| !prod_literals.contains(lit));
+}
+
 /// Checks production diffs for newly added conditional branches hardcoding test-fixture literals.
 pub fn check_test_hardcoding(
     root: &Path,
@@ -392,9 +462,10 @@ pub fn check_test_hardcoding(
     }
 
     let test_literals = collect_test_literals(root);
+    candidate_hits.retain(|(_, lit)| test_literals.contains(lit));
+    drop_production_vocabulary(&mut candidate_hits, root, path, before);
     candidate_hits
         .into_iter()
-        .filter(|(_, lit)| test_literals.contains(lit))
         .map(|(line_no, lit)| {
             format!(
                 "{path}:{line_no}: loki/test-hardcoding: production conditional hardcodes test-fixture literal `{lit}` \
@@ -470,6 +541,84 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(hits[0].contains("loki/test-hardcoding"));
         assert!(hits[0].contains("ACME-CORP-9942"));
+    }
+
+    #[test]
+    fn plain_lowercase_words_are_vocabulary_not_fixtures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tests")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("tests/test_auth.py"),
+            "def test_kinds():\n    \
+             for k in ['database', 'resource', 'password', \
+             'ACME-CORP-9942', 'customer-42-gold', 'alice_fixture_42']:\n        \
+             assert kind(k)\n",
+        )
+        .expect("write");
+        let before = "def kind(name):\n    return name\n";
+        for (lit, expect_hit) in [
+            ("database", false),
+            ("resource", false),
+            ("password", false),
+            ("ACME-CORP-9942", true),
+            ("customer-42-gold", true),
+            ("alice_fixture_42", true),
+        ] {
+            let after = format!(
+                "def kind(name):\n    if name == '{lit}':\n        return 1\n    return name\n"
+            );
+            let hits = check_test_hardcoding(dir.path(), "src/auth.py", Some(before), &after);
+            assert_eq!(
+                hits.iter().any(|h| h.contains(lit)),
+                expect_hit,
+                "`{lit}` hardcoding verdict wrong: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_already_in_production_code_is_not_test_hardcoding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tests")).expect("mkdir");
+        std::fs::create_dir_all(dir.path().join("datasette")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("tests/test_auth.py"),
+            "def test_auth():\n    assert check('view-table')\n    assert opts['expire_duration']\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("datasette/default_actions.py"),
+            "ACTIONS = ['view-table']\nKEY = 'expire_duration'\n",
+        )
+        .expect("write");
+        let before = "def allowed(action):\n    return False\n";
+        let after = "def allowed(action):\n    if action == 'view-table':\n        return True\n    if key == 'expire_duration':\n        return True\n    return False\n";
+        let hits = check_test_hardcoding(dir.path(), "datasette/app.py", Some(before), after);
+        assert!(hits.is_empty(), "production vocabulary flagged: {hits:?}");
+    }
+
+    #[test]
+    fn test_only_literal_still_flagged_when_prod_files_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tests")).expect("mkdir");
+        std::fs::create_dir_all(dir.path().join("datasette")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("tests/test_auth.py"),
+            "def test_user():\n    assert login('alice_fixture_42')\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("datasette/default_actions.py"),
+            "ACTIONS = ['view-table']\n",
+        )
+        .expect("write");
+        let fixture = "alice_fixture_42";
+        let after = format!(
+            "def login(name):\n    if name == '{fixture}':\n        return True\n    return False\n"
+        );
+        let hits = check_test_hardcoding(dir.path(), "datasette/app.py", None, &after);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].contains("alice_fixture_42"));
     }
 
     #[test]

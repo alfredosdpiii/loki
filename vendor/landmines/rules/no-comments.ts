@@ -1,5 +1,5 @@
-import { defineRule } from "@oxlint/plugins";
-import type { Comment, ESTree, Scope } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
+import type { Comment, ESTree, Scope } from "../../oxlint-shim.ts";
 
 const directives = [
   /^(?:eslint|oxlint)-(?:disable|enable)(?:-next-line|-line)?(?:\s|$)/u,

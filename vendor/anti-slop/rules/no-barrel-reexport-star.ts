@@ -1,5 +1,5 @@
-import { defineRule } from "@oxlint/plugins";
-import type { ESTree } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
+import type { ESTree } from "../../oxlint-shim.ts";
 
 /** Disallow wildcard barrel re-exports (`export * from "..."`). */
 export const noBarrelReexportStarRule = defineRule({

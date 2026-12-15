@@ -31,12 +31,7 @@ const SHIM: &[u8] = include_bytes!("../shim/loki.ts");
 const OMP_SHIM: &str = include_str!("../shim/loki-omp.ts");
 
 /// Owned configuration files written only when absent: destination, template name, template.
-const OWNED_TEMPLATES: [(&str, &str, &[u8]); 3] = [
-    (
-        ".ruff.toml",
-        ".ruff.toml",
-        include_bytes!("../templates/.ruff.toml"),
-    ),
+const OWNED_TEMPLATES: [(&str, &str, &[u8]); 2] = [
     (
         ".golangci.yml",
         ".golangci.yml",
@@ -91,6 +86,10 @@ const ANTI_SLOP: [(&str, &[u8]); 37] = [
 ];
 
 /// `vendor/landmines`, installed as `.loki/oxlint/landmines`.
+/// Stands in for `@oxlint/plugins` so the vendored plugins load without `node_modules`; installed as
+/// `.loki/oxlint/oxlint-shim.ts`.
+const OXLINT_SHIM: &[u8] = include_bytes!("../vendor/oxlint-shim.ts");
+
 const LANDMINES: [(&str, &[u8]); 18] = [
     asset!("vendor/landmines/LICENSE"),
     asset!("vendor/landmines/UPSTREAM.md"),
@@ -363,19 +362,27 @@ pub fn expand_target(target: &str) -> PathBuf {
     crate::resolve(Path::new(&expanded))
 }
 
-fn install_vendored_assets(target: &Path, force: bool) -> Result<(), InitError> {
+fn install_oxlint_plugins(oxlint_dir: &Path, force: bool) -> Result<(), InitError> {
+    let shim = oxlint_dir.join("oxlint-shim.ts");
+    if force || !shim.exists() {
+        write_in(&shim, OXLINT_SHIM)?;
+    }
     copy_owned_tree(
         &ANTI_SLOP,
         "vendor/anti-slop/",
-        &target.join(".loki/oxlint/anti-slop"),
+        &oxlint_dir.join("anti-slop"),
         force,
     )?;
     copy_owned_tree(
         &LANDMINES,
         "vendor/landmines/",
-        &target.join(".loki/oxlint/landmines"),
+        &oxlint_dir.join("landmines"),
         force,
-    )?;
+    )
+}
+
+fn install_vendored_assets(target: &Path, force: bool) -> Result<(), InitError> {
+    install_oxlint_plugins(&target.join(".loki/oxlint"), force)?;
     let config_path = target.join(".loki/loki.json");
     if !config_path.exists() {
         write(&config_path, TEMPLATE)?;
@@ -388,18 +395,7 @@ fn install_vendored_assets(target: &Path, force: bool) -> Result<(), InitError> 
 }
 
 fn refresh_oxlint_plugins(root: &Path, loki_dir: &Path) -> Result<(), InitError> {
-    copy_owned_tree(
-        &ANTI_SLOP,
-        "vendor/anti-slop/",
-        &loki_dir.join("oxlint/anti-slop"),
-        true,
-    )?;
-    copy_owned_tree(
-        &LANDMINES,
-        "vendor/landmines/",
-        &loki_dir.join("oxlint/landmines"),
-        true,
-    )?;
+    install_oxlint_plugins(&loki_dir.join("oxlint"), true)?;
     if root.join(".oxlintrc.json").is_file() {
         install_oxlint_config(root)?;
     }
@@ -477,13 +473,13 @@ fn install_agent_hooks(target: &Path) -> Result<(), InitError> {
 pub(crate) fn js_install_command(target: &Path) -> &'static str {
     let has = |name: &str| target.join(name).exists();
     if has("bun.lock") || has("bun.lockb") {
-        "bun add -d oxlint @oxlint/plugins"
+        "bun add -d oxlint"
     } else if has("pnpm-lock.yaml") {
-        "pnpm add -D oxlint @oxlint/plugins"
+        "pnpm add -D oxlint"
     } else if has("yarn.lock") {
-        "yarn add -D oxlint @oxlint/plugins"
+        "yarn add -D oxlint"
     } else {
-        "npm i -D oxlint @oxlint/plugins"
+        "npm i -D oxlint"
     }
 }
 
@@ -524,6 +520,7 @@ fn install_linter_configs(target: &Path) -> Result<(), InitError> {
         }
         write_in(&destination, bytes)?;
     }
+    install_ruff_config(target)?;
     install_credo_config(target)?;
     if target.join("package.json").is_file() {
         println!(
@@ -532,6 +529,178 @@ fn install_linter_configs(target: &Path) -> Result<(), InitError> {
         );
     }
     Ok(())
+}
+
+const RUFF_TOML: &[u8] = include_bytes!("../templates/.ruff.toml");
+const PY_TYPE_CONFIGS: [&str; 4] = ["mypy.ini", ".mypy.ini", "pyrightconfig.json", "ty.toml"];
+const PYPROJECT: &str = "pyproject.toml";
+const PY_TYPE_SECTIONS: [&str; 3] = ["[tool.mypy]", "[tool.pyright]", "[tool.ty]"];
+const MAX_SAMPLED_PY_FILES: usize = 40;
+const MAX_SAMPLED_PY_BYTES: u64 = 128 * 1024;
+const DEF_HEADER_MAX_LINES: usize = 6;
+
+fn install_ruff_config(target: &Path) -> Result<(), InitError> {
+    let ruff = target.join(".ruff.toml");
+    if ruff.exists() {
+        println!("SKIP .ruff.toml (exists; reconcile with templates/.ruff.toml)");
+        return Ok(());
+    }
+    write_in(&ruff, &ruff_config_bytes(target))
+}
+
+/// `.ruff.toml` for `target`: the `ANN` rules only where the repo already types its Python.
+fn ruff_config_bytes(target: &Path) -> Vec<u8> {
+    if repo_uses_python_types(target) {
+        return RUFF_TOML.to_vec();
+    }
+    strip_ann_from_ruff_toml(&String::from_utf8_lossy(RUFF_TOML)).into_bytes()
+}
+
+/// Removes `"ANN"` elements from TOML arrays, with the comma that separated them.
+fn strip_ann_from_ruff_toml(raw: &str) -> String {
+    const ANN: &str = "\"ANN\"";
+    let mut out = raw.to_string();
+    let mut from = 0;
+    while let Some(off) = out[from..].find(ANN) {
+        let start = from + off;
+        let end = start + ANN.len();
+        let before = out[..start].trim_end();
+        if !(before.ends_with('[') || before.ends_with(',')) {
+            from = end;
+            continue;
+        }
+        let after = out[end..].trim_start();
+        let (cut_start, cut_end) = match after.strip_prefix(',') {
+            Some(rest) => (start, out.len() - rest.trim_start().len()),
+            None if before.ends_with(',') => (before[..before.len() - 1].trim_end().len(), end),
+            None => (start, end),
+        };
+        out.replace_range(cut_start..cut_end, "");
+        from = cut_start;
+    }
+    out
+}
+
+/// Whether the repo at `root` opts into Python typing: a type-checker config,
+/// a `py.typed` marker, or production defs that mostly annotate return types.
+pub fn repo_uses_python_types(root: &Path) -> bool {
+    if PY_TYPE_CONFIGS.iter().any(|name| root.join(name).is_file()) {
+        return true;
+    }
+    let pyproject = std::fs::read_to_string(root.join(PYPROJECT)).unwrap_or_default();
+    if pyproject
+        .lines()
+        .any(|line| PY_TYPE_SECTIONS.contains(&line.trim()))
+    {
+        return true;
+    }
+    if has_py_typed(root, 2) {
+        return true;
+    }
+    let (total, annotated) = sample_python_files(root)
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .map(|text| count_def_annotations(&text))
+        .fold((0, 0), |(t, a), (dt, da)| (t + dt, a + da));
+    total > 0 && annotated * 10 >= total * 3
+}
+
+fn skipped_python_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || name.contains("venv")
+        || matches!(
+            name,
+            "node_modules" | "target" | "__pycache__" | "site-packages"
+        )
+}
+
+fn sampled_python_dir(name: &str) -> bool {
+    !skipped_python_dir(name) && !matches!(name, "test" | "tests" | "testing")
+}
+
+fn sampled_python_file(entry: &std::fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    name.ends_with(".py")
+        && !name.starts_with("test_")
+        && !name.ends_with("_test.py")
+        && name != "conftest.py"
+        && entry
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_SAMPLED_PY_BYTES)
+}
+
+fn sorted_entries(dir: &Path) -> Vec<std::fs::DirEntry> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map(|it| it.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    entries
+}
+
+fn subdirs(dir: &Path, keep: fn(&str) -> bool) -> impl Iterator<Item = PathBuf> {
+    sorted_entries(dir).into_iter().filter_map(move |entry| {
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        (is_dir && keep(&entry.file_name().to_string_lossy())).then(|| entry.path())
+    })
+}
+
+fn has_py_typed(dir: &Path, depth: usize) -> bool {
+    dir.join("py.typed").is_file()
+        || (depth > 0
+            && subdirs(dir, |name| !skipped_python_dir(name))
+                .any(|sub| has_py_typed(&sub, depth - 1)))
+}
+
+/// Breadth-first, so shallow production modules are sampled before deep ones.
+fn sample_python_files(root: &Path) -> Vec<PathBuf> {
+    let mut sampled = Vec::new();
+    let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = queue.pop_front()
+        && sampled.len() < MAX_SAMPLED_PY_FILES
+    {
+        let files = sorted_entries(&dir).into_iter().filter(sampled_python_file);
+        sampled.extend(files.map(|entry| entry.path()));
+        queue.extend(subdirs(&dir, sampled_python_dir));
+    }
+    sampled.truncate(MAX_SAMPLED_PY_FILES);
+    sampled
+}
+
+/// `(defs, defs with a return annotation)` in one Python source.
+fn count_def_annotations(text: &str) -> (usize, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let headers = lines.iter().enumerate().filter(|(_, line)| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("def ") || trimmed.starts_with("async def ")
+    });
+    let mut total = 0;
+    let mut annotated = 0;
+    for (i, _) in headers {
+        total += 1;
+        if def_header(&lines[i..]).contains(")->") {
+            annotated += 1;
+        }
+    }
+    (total, annotated)
+}
+
+/// The def header starting at `lines[0]`, whitespace removed, through its closing `:`.
+fn def_header(lines: &[&str]) -> String {
+    let mut header = String::new();
+    for line in lines.iter().take(DEF_HEADER_MAX_LINES) {
+        header.extend(line.chars().filter(|c| !c.is_whitespace()));
+        if line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .ends_with(':')
+        {
+            break;
+        }
+    }
+    header
 }
 
 fn install_single_host_hook(target: &Path, host: &str) -> Result<(), InitError> {
@@ -950,4 +1119,166 @@ pub fn init(
         install_managed(&root(), &crate::resolve(Path::new(managed)))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, text) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        }
+        dir
+    }
+
+    fn ruff(dir: &tempfile::TempDir) -> String {
+        String::from_utf8(ruff_config_bytes(dir.path())).expect("utf8")
+    }
+
+    const UNTYPED: &str =
+        "def a(x):\n    return x\n\nasync def b(y):\n    return y\n\ndef c():\n    pass\n";
+
+    #[test]
+    fn empty_repo_is_untyped_and_ruff_drops_ann() {
+        let dir = repo(&[]);
+        assert!(!repo_uses_python_types(dir.path()), "no evidence of typing");
+        let config = ruff(&dir);
+        assert!(
+            !config.contains("\"ANN\""),
+            "ANN stripped everywhere: {config}"
+        );
+        assert!(
+            config.contains("\"BLE001\"]"),
+            "other select rules kept: {config}"
+        );
+        assert!(
+            config.contains("\"tests/**\" = [\"S101\"]"),
+            "per-file ignores kept: {config}"
+        );
+    }
+
+    #[test]
+    fn install_writes_adaptive_ruff_config() {
+        let dir = repo(&[("pkg/app.py", UNTYPED)]);
+        install_ruff_config(dir.path()).expect("install");
+        let written = std::fs::read_to_string(dir.path().join(".ruff.toml")).expect("read");
+        assert_eq!(written, ruff(&dir), "install writes the adaptive config");
+        assert!(
+            !written.contains("\"ANN\""),
+            "untyped repo gets no ANN: {written}"
+        );
+    }
+
+    #[test]
+    fn strip_ann_handles_every_array_position() {
+        for (raw, want) in [
+            ("a = [\"ANN\", \"E\"]", "a = [\"E\"]"),
+            ("a = [\"E\", \"ANN\", \"F\"]", "a = [\"E\", \"F\"]"),
+            ("a = [\"S101\",\"ANN\"]", "a = [\"S101\"]"),
+            ("a = [\"S101\" ,  \"ANN\" ]", "a = [\"S101\" ]"),
+            ("a = [\"ANN\"]", "a = []"),
+            (
+                "# keep \"ANN\" in comments\na = [\"ANN\" , \"E\"]",
+                "# keep \"ANN\" in comments\na = [\"E\"]",
+            ),
+        ] {
+            assert_eq!(strip_ann_from_ruff_toml(raw), want, "input: {raw}");
+        }
+        let stripped = strip_ann_from_ruff_toml(&String::from_utf8_lossy(RUFF_TOML));
+        toml::from_str::<toml::Value>(&stripped).expect("stripped template is valid TOML");
+        assert!(!stripped.contains("\"ANN\""), "{stripped}");
+    }
+
+    #[test]
+    fn untyped_sources_are_untyped() {
+        let dir = repo(&[("pkg/app.py", UNTYPED)]);
+        assert!(!repo_uses_python_types(dir.path()));
+    }
+
+    #[test]
+    fn type_checker_configs_mark_repo_typed() {
+        for name in PY_TYPE_CONFIGS {
+            let dir = repo(&[(name, ""), ("app.py", UNTYPED)]);
+            assert!(
+                repo_uses_python_types(dir.path()),
+                "{name} should mark typed"
+            );
+        }
+        for section in PY_TYPE_SECTIONS {
+            let text = format!("[project]\nname = \"x\"\n\n{section}\nstrict = true\n");
+            let dir = repo(&[(PYPROJECT, &text), ("app.py", UNTYPED)]);
+            assert!(
+                repo_uses_python_types(dir.path()),
+                "{section} should mark typed"
+            );
+        }
+        let dir = repo(&[(PYPROJECT, "[tool.ruff]\nline-length = 100\n")]);
+        assert!(
+            !repo_uses_python_types(dir.path()),
+            "unrelated tool sections do not count"
+        );
+    }
+
+    #[test]
+    fn py_typed_marker_within_two_levels_marks_typed() {
+        let dir = repo(&[("src/pkg/py.typed", ""), ("src/pkg/app.py", UNTYPED)]);
+        assert!(repo_uses_python_types(dir.path()));
+        let deep = repo(&[("a/b/c/py.typed", "")]);
+        assert!(
+            !repo_uses_python_types(deep.path()),
+            "three levels deep is out of range"
+        );
+        let hidden = repo(&[(".venv/pkg/py.typed", "")]);
+        assert!(
+            !repo_uses_python_types(hidden.path()),
+            "venv markers are ignored"
+        );
+    }
+
+    #[test]
+    fn mostly_annotated_defs_mark_typed_and_keep_ann() {
+        let source = "def a(x: int) -> int:\n    return x\n\nasync def b(\n    y: str,\n    z: str,\n) -> str:\n    return y\n\ndef c(x):\n    return x\n";
+        let dir = repo(&[("pkg/app.py", source)]);
+        assert_eq!(count_def_annotations(source), (3, 2));
+        assert!(repo_uses_python_types(dir.path()));
+        let config = ruff(&dir);
+        assert_eq!(
+            config.as_bytes(),
+            RUFF_TOML,
+            "typed repo gets the template as-is"
+        );
+        assert!(config.contains("\"ANN\"]"));
+    }
+
+    #[test]
+    fn sparsely_annotated_legacy_repo_is_untyped() {
+        let mut source = String::from("def typed(x) -> int:\n    return x\n");
+        for i in 0..9 {
+            source.push_str(&format!(
+                "\nclass View{i}:\n    async def get(self, request):\n        return None\n"
+            ));
+        }
+        let dir = repo(&[("datasette/views.py", &source)]);
+        assert_eq!(count_def_annotations(&source), (10, 1));
+        assert!(
+            !repo_uses_python_types(dir.path()),
+            "10% annotated is below the bar"
+        );
+    }
+
+    #[test]
+    fn test_files_are_not_sampled() {
+        let typed = "def t() -> None:\n    pass\n";
+        let dir = repo(&[
+            ("tests/test_a.py", typed),
+            ("test_b.py", typed),
+            ("pkg/b_test.py", typed),
+            ("pkg/app.py", UNTYPED),
+        ]);
+        assert!(!repo_uses_python_types(dir.path()));
+    }
 }

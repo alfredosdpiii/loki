@@ -80,6 +80,25 @@ fn is_indented_py_private_def(raw: &str, trimmed: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('_') && !rest.starts_with("__"))
 }
 
+fn header_end_line(lines: &[&str], start: usize, limit: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, raw) in lines.iter().enumerate().take(limit).skip(start) {
+        let code = raw.split("//").next().unwrap_or(raw);
+        let code = code.split('#').next().unwrap_or(code);
+        for b in code.bytes() {
+            match b {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth <= 0 {
+            return i + 1;
+        }
+    }
+    start + 1
+}
+
 fn extract_internal_fns(text: &str) -> Vec<InternalFn> {
     let lines = py::splitlines(text, false);
     let mut headers: Vec<(usize, usize, String)> = Vec::new();
@@ -105,15 +124,16 @@ fn extract_internal_fns(text: &str) -> Vec<InternalFn> {
             .get(idx + 1)
             .map_or(stop, |(next, _, _)| *next)
             .min(stop);
+        let body_start = header_end_line(&lines, *start, limit);
         let mut body_lines = Vec::new();
         let mut end_idx = limit;
-        for (offset, raw) in lines[*start + 1..limit].iter().enumerate() {
+        for (offset, raw) in lines[body_start..limit].iter().enumerate() {
             let t = raw.trim();
             if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
                 continue;
             }
             if leading_spaces(raw) <= *fn_indent {
-                end_idx = *start + 1 + offset + usize::from(t == "}");
+                end_idx = body_start + offset + usize::from(t == "}");
                 break;
             }
             if t == "{" || t == "}" {
@@ -673,6 +693,127 @@ HANDLERS = {\"a\": _h1, \"b\": _h2, \"c\": _h3}
                 .iter()
                 .any(|f| f.rule == "loki/micro-helper-sprawl"),
             "{dispatch_findings:?}"
+        );
+    }
+
+    fn sprawl_count(path: &str, after: &str) -> usize {
+        check_dead_and_wrappers(path, "", after)
+            .iter()
+            .filter(|f| matches!(f.rule, "loki/micro-helper-sprawl"))
+            .count()
+    }
+
+    #[test]
+    fn multi_line_python_signatures_measure_the_real_body() {
+        let long = "\
+class View:
+    def _parse_form(
+        self, form: dict, strict: bool = False
+    ) -> dict:
+        out = {}
+        for key, value in form.items():
+            out[key] = value.strip()
+        if strict:
+            out.pop(\"csrf\", None)
+        return out
+
+    def _describe_access(
+        self,
+        actor: str,
+    ) -> str:
+        parts = [actor]
+        parts.append(\"read\")
+        parts.append(\"write\")
+        joined = \", \".join(parts)
+        return joined
+
+    def _example_paths(
+        self, base: str
+    ) -> list[str]:
+        paths = []
+        for suffix in (\"a\", \"b\"):
+            paths.append(base + suffix)
+        paths.sort()
+        return paths
+
+    def run(self, form):
+        return self._parse_form(form), self._describe_access(\"x\"), self._example_paths(\"/\")
+";
+        assert_eq!(
+            sprawl_count("view.py", long),
+            0,
+            "multi-line signatures with long bodies are not micro-helpers"
+        );
+
+        let short = "\
+class View:
+    def _step_a(
+        self, x: int
+    ) -> int:
+        y = x + 1
+        return y * 2
+
+    def _step_b(
+        self, x: int
+    ) -> int:
+        y = x - 1
+        return y * 3
+
+    def _step_c(
+        self, x: int
+    ) -> int:
+        y = x + 5
+        return y // 2
+
+    def run(self, x):
+        return self._step_a(x) + self._step_b(x) + self._step_c(x)
+";
+        assert_eq!(
+            sprawl_count("view.py", short),
+            1,
+            "multi-line signatures with <=3-line bodies are still micro-helpers"
+        );
+    }
+
+    #[test]
+    fn multi_line_rust_signatures_measure_the_real_body() {
+        let src = "\
+fn step_a(
+    x: i32,
+    y: i32,
+) -> i32 {
+    let a = x + y;
+    let b = a * 2;
+    let c = b - 1;
+    c + a
+}
+
+fn step_b(
+    x: i32,
+) -> i32 {
+    let a = x + 1;
+    let b = a * 3;
+    let c = b - 2;
+    c + a
+}
+
+fn step_c(
+    x: i32, // comment (unbalanced
+) -> i32 {
+    let a = x + 5;
+    let b = a / 2;
+    let c = b - 3;
+    c + a
+}
+
+pub fn run(x: i32) -> i32 {
+    step_a(x, 1) + step_b(x) + step_c(x)
+}
+";
+        assert_eq!(
+            sprawl_count("lib.rs", src),
+            0,
+            "multi-line Rust signatures with long bodies are not micro-helpers"
         );
     }
 

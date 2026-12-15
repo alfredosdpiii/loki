@@ -1525,7 +1525,7 @@ fn python_type_violations(
     paths: &[String],
     deadline: Deadline,
 ) -> Result<Vec<String>, CheckError> {
-    if paths.is_empty() {
+    if paths.is_empty() || !crate::init::repo_uses_python_types(root) {
         return Ok(vec![]);
     }
     if let Some(ty) = resolve_tool(root, "ty") {

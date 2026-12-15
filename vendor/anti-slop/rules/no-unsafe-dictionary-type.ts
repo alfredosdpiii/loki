@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
 
 import {
 	classifyUnsafeDictionary,
@@ -7,7 +7,7 @@ import {
 	type TypeEnvironment,
 } from "../shared/dictionary-types.ts";
 
-import type { ESTree } from "@oxlint/plugins";
+import type { ESTree } from "../../oxlint-shim.ts";
 
 const typeNodeKinds: ReadonlySet<string> = new Set([
 	"JSDocNonNullableType",

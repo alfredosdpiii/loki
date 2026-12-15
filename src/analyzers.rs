@@ -37,7 +37,7 @@ pub const ANALYZERS: [Analyzer; 8] = [
         language: "JavaScript/TypeScript",
         command: "oxlint",
         args: &["--version"],
-        install_hint: "npm i -D oxlint @oxlint/plugins in the project (node_modules/.bin/oxlint is used when present)",
+        install_hint: "npm i -D oxlint in the project (node_modules/.bin/oxlint is used when present)",
     },
     Analyzer {
         name: "golangci-lint",

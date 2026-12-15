@@ -16,6 +16,9 @@ use std::sync::{LazyLock, Mutex};
 
 pub const SLOP_COMPLEXITY: i64 = 10;
 pub const SLOP_COMPLEXITY_GATE: i64 = 15;
+/// Complexity a function already over the gate may gain in one write before it is flagged again, so a
+/// surgical fix to legacy code does not trap the agent in a gate it did not create.
+pub const LEGACY_CC_RATCHET_DELTA: i64 = 3;
 const CLONE_MIN_TOKENS: usize = 100;
 const CLONE_MIN_LINES: i64 = 3;
 const SLOP_WRITE_BUDGET: u64 = 2 * 1024 * 1024;
@@ -2658,11 +2661,13 @@ fn written_complexity_notes(
         let old = function_metrics(name, &before[name], side("before/", name))?;
         let new = function_metrics(name, &after[name], side("after/", name))?;
         for (item, prior) in changed_functions(old, new, &before[name], &after[name]) {
-            if item.complexity > SLOP_COMPLEXITY_GATE
-                && prior
-                    .as_ref()
-                    .is_none_or(|p| item.complexity > p.complexity)
-            {
+            let flagged = match prior.as_ref() {
+                Some(p) if p.complexity > SLOP_COMPLEXITY_GATE => {
+                    item.complexity >= p.complexity + LEGACY_CC_RATCHET_DELTA
+                }
+                _ => item.complexity > SLOP_COMPLEXITY_GATE,
+            };
+            if flagged {
                 let start_usize = usize::try_from(item.start).unwrap_or(1);
                 let end_usize = usize::try_from(item.end).unwrap_or(start_usize);
                 let observed = match prior.as_ref() {

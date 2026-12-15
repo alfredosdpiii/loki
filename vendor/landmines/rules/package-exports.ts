@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
 
 import { packageDirectory } from "../lib/test-owner.ts";
 

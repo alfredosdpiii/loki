@@ -914,6 +914,7 @@ fn structural_severity(note: &str) -> Option<(usize, usize)> {
     for (rule, marker) in [
         (": loki/file-grab-bag:", "mixes "),
         (": loki/shallow-module:", "exposes "),
+        (": loki/template-clone:", "duplicated "),
     ] {
         if note.contains(rule) {
             return note
@@ -923,6 +924,19 @@ fn structural_severity(note: &str) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+pub const LEGACY_COMPLEXITY_RATCHET_DELTA: usize = 3;
+
+fn structural_ratchet_delta(note: &str) -> usize {
+    if note.contains(": loki/cognitive-load:")
+        || note.contains(": loki/cc-gauge:")
+        || note.contains(": loki/template-clone:")
+    {
+        LEGACY_COMPLEXITY_RATCHET_DELTA
+    } else {
+        1
+    }
 }
 
 fn filter_net_new_structural(after_notes: Vec<String>, before_notes: Vec<String>) -> Vec<String> {
@@ -949,9 +963,10 @@ fn filter_net_new_structural(after_notes: Vec<String>, before_notes: Vec<String>
             else {
                 return true;
             };
+            let delta = structural_ratchet_delta(note);
             if matches!(
                 (structural_severity(note), *prev_sev),
-                (Some((ca, cb)), Some((pa, pb))) if ca > pa || cb > pb
+                (Some((ca, cb)), Some((pa, pb))) if ca >= pa + delta || cb >= pb + delta
             ) || *remaining == 0
             {
                 return true;
@@ -962,7 +977,7 @@ fn filter_net_new_structural(after_notes: Vec<String>, before_notes: Vec<String>
         .collect()
 }
 
-pub(crate) fn net_new_structural<F>(
+pub fn net_new_structural<F>(
     before: Option<&str>,
     after_notes: Vec<String>,
     run_before: F,
@@ -1307,6 +1322,66 @@ pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn template_clone_delta(sibling: &str, before: &str, after: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tpl = dir.path().join("templates");
+        std::fs::create_dir_all(&tpl).expect("mkdir");
+        std::fs::write(tpl.join("query_edit.html"), sibling).expect("write");
+        let rel = "templates/query_create.html";
+        std::fs::write(dir.path().join(rel), after).expect("write");
+        net_new_structural(
+            Some(before),
+            crate::wl_hash::find_template_clones(dir.path(), rel, after),
+            |prev| crate::wl_hash::find_template_clones(dir.path(), rel, prev),
+        )
+    }
+
+    fn tpl_lines(tag: &str, n: usize) -> String {
+        (0..n).map(|i| format!("<p>{tag}{i}</p>\n")).collect()
+    }
+
+    #[test]
+    fn template_clone_second_disjoint_block_is_net_new() {
+        let (a, b) = (tpl_lines("a", 15), tpl_lines("b", 12));
+        let sibling = format!("{a}<h1>edit</h1>\n{b}");
+        let before = format!("{a}<h1>create</h1>\n");
+        let after = format!("{a}<h1>create</h1>\n{b}");
+        let found = template_clone_delta(&sibling, &before, &after);
+        assert_eq!(found.len(), 1, "only the new block: {found:?}");
+        assert!(found[0].contains("duplicated 12-line block"), "{found:?}");
+    }
+
+    #[test]
+    fn template_clone_grown_block_is_net_new() {
+        let grown = tpl_lines("a", 25);
+        let sibling = format!("{grown}<h1>edit</h1>\n");
+        let before = format!("{}<h1>create</h1>\n", tpl_lines("a", 15));
+        let after = format!("{grown}<h1>create</h1>\n");
+        let found = template_clone_delta(&sibling, &before, &after);
+        assert_eq!(found.len(), 1, "grown block reported: {found:?}");
+        assert!(found[0].contains("duplicated 25-line block"), "{found:?}");
+    }
+
+    #[test]
+    fn template_clone_unrelated_edit_is_filtered() {
+        let a = tpl_lines("a", 15);
+        let sibling = format!("{a}<h1>edit</h1>\n");
+        let before = format!("{a}<h1>create</h1>\n");
+        let after = format!("{a}<h1>create new query</h1>\n<p>hint</p>\n");
+        let found = template_clone_delta(&sibling, &before, &after);
+        assert!(found.is_empty(), "pre-existing clone filtered: {found:?}");
+    }
+
+    #[test]
+    fn template_clone_severity_parses_block_length() {
+        let note = "t/a.html:3: loki/template-clone: duplicated 59-line block also in `t/b.html:4` | Fix: x";
+        assert_eq!(structural_severity(note), Some((59, 0)));
+        assert_eq!(
+            structural_ratchet_delta(note),
+            LEGACY_COMPLEXITY_RATCHET_DELTA
+        );
+    }
 
     #[test]
     fn enforces_pr_size_budget_and_ignores_lockfiles() {

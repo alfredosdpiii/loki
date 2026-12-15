@@ -216,6 +216,12 @@ def _shave(x, p, q, r, s, flag):
         x -= 4
     if x < 0:
         x = 0
+    if x > 50:
+        x -= 5
+    if x > 70:
+        x -= 6
+    if x > 90:
+        x -= 7
     return x
 ";
 
@@ -249,6 +255,12 @@ def _collect(ctx, total):
         total -= 4
     if total < 0:
         total = 0
+    if total > 50:
+        total -= 5
+    if total > 70:
+        total -= 6
+    if total > 90:
+        total -= 7
     return total
 ";
 

@@ -405,6 +405,8 @@ class ClassA:
             return a
         if a and d:
             return b
+        if b and c:
+            return d
         return 0
 
     def _part_two(self, a, b, c, d):
@@ -414,6 +416,8 @@ class ClassA:
             return a
         if b and d:
             return c
+        if a and c:
+            return b
         return 0
 
 class ClassB:
@@ -481,6 +485,8 @@ def _phase_one(ctx):
         total += ctx.a
     if ctx.c and ctx.e:
         total += ctx.b
+    if ctx.a and ctx.d:
+        total += ctx.e
     return total
 
 def _phase_two(ctx):
@@ -528,6 +534,8 @@ def _phase_one(ctx):
         total += ctx['a']
     if ctx['c'] and ctx['e']:
         total += ctx['b']
+    if ctx['a'] and ctx['d']:
+        total += ctx['e']
     return total
 
 def _phase_two(ctx):

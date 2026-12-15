@@ -961,11 +961,13 @@ fn cc_gauge_cross_file_parity_across_claude_codex_and_scan() {
             "    if a and b:\n        return 1\n",
             "    if c or d:\n        return 2\n",
             "    if flag:\n        return 3\n",
+            "    if a and d:\n        return 7\n",
             "    return 0\n\n\n",
             "def _sibling_part_b(a: int, b: int, c: int, d: int, flag: bool = False) -> int:\n",
             "    if a or b:\n        return 4\n",
             "    if c and d:\n        return 5\n",
             "    if flag:\n        return 6\n",
+            "    if b and c:\n        return 8\n",
             "    return 0\n",
         ),
     )

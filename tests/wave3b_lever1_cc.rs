@@ -84,6 +84,8 @@ def _step_one(x, _pad):
         return 1
     if x == 20 or x == 30:
         return 2
+    if x == 80 or x == 90:
+        return 7
     return 0
 
 def _step_two(x, _pad):
@@ -91,6 +93,8 @@ def _step_two(x, _pad):
         return 3
     if x == 40 or x == 50:
         return 4
+    if x == 85 or x == 95:
+        return 8
     return 0
 
 def _step_three(x, _pad):
@@ -98,6 +102,8 @@ def _step_three(x, _pad):
         return 5
     if x == 60 or x == 70:
         return 6
+    if x == 75 or x == 65:
+        return 9
     return 0
 
 STEPS = [_step_one, _step_two, _step_three]
@@ -113,7 +119,11 @@ def run_list(idx, x, pad):
         .find(|g| g.name == "run_list")
         .expect("run_list gauge");
     assert_eq!(runner.folded_callees.len(), 3);
-    assert!(runner.effective_cc > DEFAULT_GAUGE_CC_LIMIT);
+    assert!(
+        runner.effective_cc > DEFAULT_GAUGE_CC_LIMIT,
+        "expected folded CC* > {DEFAULT_GAUGE_CC_LIMIT}, got {}",
+        runner.effective_cc
+    );
 
     let src_get = r#"
 def _a(x, _unused):
@@ -153,6 +163,9 @@ function handleA(ctx: Ctx, _token: string): number {
     if (ctx.d || ctx.e || ctx.z) {
         return 2;
     }
+    if (ctx.a || ctx.d) {
+        return 5;
+    }
     return 0;
 }
 
@@ -162,6 +175,9 @@ function handleB(ctx: Ctx, _token: string): number {
     }
     if (ctx.i || ctx.j || ctx.y) {
         return 4;
+    }
+    if (ctx.f || ctx.i) {
+        return 6;
     }
     return 0;
 }
@@ -181,7 +197,11 @@ export function dispatch(kind: string, ctx: Ctx, token: string): number {
         .find(|g| g.name == "dispatch")
         .expect("ts dispatch");
     assert_eq!(ts_disp.folded_callees.len(), 2);
-    assert!(ts_disp.effective_cc > DEFAULT_GAUGE_CC_LIMIT);
+    assert!(
+        ts_disp.effective_cc > DEFAULT_GAUGE_CC_LIMIT,
+        "expected folded CC* > {DEFAULT_GAUGE_CC_LIMIT}, got {}",
+        ts_disp.effective_cc
+    );
     let ts_a = ts_gauges
         .iter()
         .find(|g| g.name == "handleA")
@@ -196,6 +216,9 @@ fn handle_a(ctx: &Ctx, _start: usize) -> i32 {
     if ctx.d || ctx.e || ctx.z {
         return 2;
     }
+    if ctx.a || ctx.d {
+        return 5;
+    }
     0
 }
 
@@ -205,6 +228,9 @@ fn handle_b(ctx: &Ctx, _start: usize) -> i32 {
     }
     if ctx.i || ctx.j || ctx.y {
         return 4;
+    }
+    if ctx.f || ctx.i {
+        return 6;
     }
     0
 }
@@ -221,7 +247,11 @@ pub fn dispatch(idx: usize, ctx: &Ctx, start: usize) -> i32 {
         .find(|g| g.name == "dispatch")
         .expect("rs dispatch");
     assert_eq!(rs_disp.folded_callees.len(), 2);
-    assert!(rs_disp.effective_cc > DEFAULT_GAUGE_CC_LIMIT);
+    assert!(
+        rs_disp.effective_cc > DEFAULT_GAUGE_CC_LIMIT,
+        "expected folded CC* > {DEFAULT_GAUGE_CC_LIMIT}, got {}",
+        rs_disp.effective_cc
+    );
     let rs_a = rs_gauges
         .iter()
         .find(|g| g.name == "handle_a")
@@ -274,6 +304,9 @@ func handleA(ctx Ctx, _ int) int {
 	if ctx.D || ctx.E || ctx.Z {
 		return 2
 	}
+	if ctx.A || ctx.D {
+		return 5
+	}
 	return 0
 }
 
@@ -283,6 +316,9 @@ func handleB(ctx Ctx, _ int) int {
 	}
 	if ctx.I || ctx.J || ctx.Y {
 		return 4
+	}
+	if ctx.F || ctx.I {
+		return 6
 	}
 	return 0
 }
@@ -305,7 +341,11 @@ func Dispatch(kind string, ctx Ctx, start int) int {
         .find(|g| g.name == "Dispatch")
         .expect("go Dispatch");
     assert_eq!(go_disp.folded_callees.len(), 2);
-    assert!(go_disp.effective_cc > DEFAULT_GAUGE_CC_LIMIT);
+    assert!(
+        go_disp.effective_cc > DEFAULT_GAUGE_CC_LIMIT,
+        "expected folded CC* > {DEFAULT_GAUGE_CC_LIMIT}, got {}",
+        go_disp.effective_cc
+    );
     let go_a = go_gauges
         .iter()
         .find(|g| g.name == "handleA")

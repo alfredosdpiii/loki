@@ -1,5 +1,5 @@
-import { defineRule, eslintCompatPlugin } from "@oxlint/plugins";
-import type { ESTree } from "@oxlint/plugins";
+import { defineRule, eslintCompatPlugin } from "../oxlint-shim.ts";
+import type { ESTree } from "../oxlint-shim.ts";
 
 type EffectFn = ESTree.ArrowFunctionExpression | ESTree.FunctionExpression;
 

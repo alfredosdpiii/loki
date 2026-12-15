@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
 
 import { isGlobalReflectMethodCall } from "../shared/reflect-method.ts";
 

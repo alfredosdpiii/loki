@@ -1,4 +1,4 @@
-import { definePlugin } from "@oxlint/plugins";
+import { definePlugin } from "../../oxlint-shim.ts";
 
 import { noComments } from "../rules/no-comments.ts";
 

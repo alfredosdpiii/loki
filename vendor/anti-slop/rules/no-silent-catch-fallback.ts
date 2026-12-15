@@ -1,5 +1,5 @@
-import { defineRule } from "@oxlint/plugins";
-import type { ESTree } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
+import type { ESTree } from "../../oxlint-shim.ts";
 
 function isTrivialFallbackArg(arg: ESTree.Expression | null | undefined): boolean {
   if (!arg) return true;

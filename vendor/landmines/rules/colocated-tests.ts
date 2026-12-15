@@ -1,5 +1,5 @@
 import { relative } from "node:path";
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
 
 import { isOwnedTest, testOwner } from "../lib/test-owner.ts";
 

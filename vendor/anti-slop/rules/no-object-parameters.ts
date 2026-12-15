@@ -1,6 +1,6 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
 
-import type { ESTree, SourceCode } from "@oxlint/plugins";
+import type { ESTree, SourceCode } from "../../oxlint-shim.ts";
 
 import { lexicalTypeParameterNames } from "../shared/lexical-type-parameters.ts";
 

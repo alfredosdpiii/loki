@@ -1,4 +1,4 @@
-import type { Context, ESTree } from "@oxlint/plugins";
+import type { Context, ESTree } from "../../oxlint-shim.ts";
 
 export const allowlistProperties = {
   allow: {

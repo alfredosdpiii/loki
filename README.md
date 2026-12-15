@@ -492,7 +492,7 @@ git add .loki .agents/hooks.json .claude .codex .factory .pi .omp .ruff.toml .ox
 git commit -m "Add Loki"
 ```
 
-For JS/TS projects, install Oxlint with `npm i -D oxlint @oxlint/plugins`. Antigravity (`agy`), Claude Code, and OMP load hooks automatically; Codex asks you to approve them via `/hooks`; Pi asks you to trust the project.
+For JS/TS projects, install Oxlint with `npm i -D oxlint`. Antigravity (`agy`), Claude Code, and OMP load hooks automatically; Codex asks you to approve them via `/hooks`; Pi asks you to trust the project.
 
 **4. Run on-demand CLI checks:**
 
@@ -578,7 +578,7 @@ Every recording below is real `loki` output (`docs/demo/record-scenarios.sh`).
 
 ### Oxlint + `landmines` + `anti-slop` (TypeScript and React)
 
-For JS/TS repos, `loki init` installs four vendored Oxlint plugin suites into `.loki/oxlint/` with no npm packages required beyond `oxlint` and `@oxlint/plugins`:
+For JS/TS repos, `loki init` installs four vendored Oxlint plugin suites into `.loki/oxlint/` with no npm packages required beyond `oxlint` (a vendored `.loki/oxlint/oxlint-shim.ts` stands in for `@oxlint/plugins`):
 
 - **`anti-slop` (25 rules):** extends [dmmulroy/anti-slop](https://github.com/dmmulroy/anti-slop) with `no-json-parse-cast`, `no-silent-catch-fallback`, `no-boolean-flag-params`, `no-pass-through-wrapper`, `no-barrel-reexport-star`, `no-dynamic-delete`, `no-type-predicate-without-check`, and `no-direct-use-effect`.
 - **`anti-slop-effect` (5 rules):** `no-manual-effect-error-tag`, `no-manual-tag-comparison`, `no-manual-tagged-construction`, `no-service-constructor-imports`, `prefer-effect-match`.

@@ -300,6 +300,9 @@ function phaseOne(ctx: Record<string, any>): number {
     if (ctx.c && ctx.e) {
         acc += ctx.b;
     }
+    if (ctx.a && ctx.d) {
+        acc += ctx.e;
+    }
     return acc;
 }
 
@@ -427,6 +430,9 @@ impl Runner {
         if ctx.c > 0 && ctx.e > 0 {
             acc += ctx.b;
         }
+        if ctx.a > 0 && ctx.d > 0 {
+            acc += ctx.e;
+        }
         acc
     }
 
@@ -547,6 +553,9 @@ func (s *Service) partOne(ctx map[string]int) int {
 	}
 	if ctx["c"] > 0 && ctx["e"] > 0 {
 		acc += ctx["b"]
+	}
+	if ctx["a"] > 0 && ctx["d"] > 0 {
+		acc += ctx["e"]
 	}
 	return acc
 }

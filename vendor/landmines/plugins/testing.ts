@@ -1,4 +1,4 @@
-import { definePlugin } from "@oxlint/plugins";
+import { definePlugin } from "../../oxlint-shim.ts";
 
 import { noFixedSleep } from "../rules/no-fixed-sleep.ts";
 import { noFlakeMasking } from "../rules/no-flake-masking.ts";

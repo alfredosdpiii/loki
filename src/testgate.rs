@@ -440,14 +440,15 @@ fn wave3_finding_rank(note: &str) -> u8 {
         .unwrap_or(5)
 }
 
-fn check_wave3_structural(
-    root: &Path,
-    prod_changed: &BTreeSet<String>,
-    deadline: Deadline,
-) -> Vec<String> {
+// Runs on its own git deadline: the test run may already have spent the caller's, and a
+// failed HEAD read would make every legacy finding look net-new.
+fn check_wave3_structural(root: &Path, prod_changed: &BTreeSet<String>) -> Vec<String> {
+    let git_deadline = Deadline::hook();
     let rel_refs: Vec<&str> = prod_changed.iter().map(String::as_str).collect();
-    let base_texts = crate::git::texts_at(root, "HEAD", &rel_refs, deadline).unwrap_or_default();
-    let loc_map = git_output(root, &["diff", "--numstat", "HEAD"], deadline, None)
+    let Ok(base_texts) = crate::git::texts_at(root, "HEAD", &rel_refs, git_deadline) else {
+        return Vec::new();
+    };
+    let loc_map = git_output(root, &["diff", "--numstat", "HEAD"], git_deadline, None)
         .map(|raw| crate::pre_pr::changed_loc_by_file(&String::from_utf8_lossy(&raw)))
         .unwrap_or_default();
     let test_refs = crate::pre_pr::collect_test_refs(root);
@@ -586,7 +587,7 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
         }
     }
 
-    for finding in check_wave3_structural(root, &prod_changed, deadline) {
+    for finding in check_wave3_structural(root, &prod_changed) {
         if !blocking.iter().any(|b| b.starts_with(&finding)) {
             blocking.push(finding);
         }

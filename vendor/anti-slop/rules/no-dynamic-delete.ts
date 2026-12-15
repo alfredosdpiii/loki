@@ -1,5 +1,5 @@
-import { defineRule } from "@oxlint/plugins";
-import type { ESTree } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
+import type { ESTree } from "../../oxlint-shim.ts";
 
 /** Disallow dynamic `delete obj[key]` mutations on objects. */
 export const noDynamicDeleteRule = defineRule({

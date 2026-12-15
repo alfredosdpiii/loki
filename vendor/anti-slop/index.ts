@@ -1,4 +1,4 @@
-import { eslintCompatPlugin } from "@oxlint/plugins";
+import { eslintCompatPlugin } from "../oxlint-shim.ts";
 
 import { noArrayFilterMapRule } from "./rules/no-array-filter-map.ts";
 import { noBarrelReexportStarRule } from "./rules/no-barrel-reexport-star.ts";

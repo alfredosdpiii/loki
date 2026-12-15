@@ -1,4 +1,4 @@
-import { definePlugin } from "@oxlint/plugins";
+import { definePlugin } from "../../oxlint-shim.ts";
 
 import { noExplicitReturnTypes } from "../rules/no-explicit-return-types.ts";
 

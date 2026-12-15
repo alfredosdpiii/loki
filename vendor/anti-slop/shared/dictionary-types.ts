@@ -1,4 +1,4 @@
-import type { ESTree } from "@oxlint/plugins";
+import type { ESTree } from "../../oxlint-shim.ts";
 
 const BUILT_INS = new Set([
 	"Record",

@@ -1,5 +1,5 @@
-import { defineRule } from "@oxlint/plugins";
-import type { ESTree, Variable } from "@oxlint/plugins";
+import { defineRule } from "../../oxlint-shim.ts";
+import type { ESTree, Variable } from "../../oxlint-shim.ts";
 
 type BroadTypeKind = "top" | "object" | "record";
 

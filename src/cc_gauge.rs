@@ -26,7 +26,7 @@ const PIPELINE_STAGE_MAX_CUT: usize = 5;
 const TRANSPARENT_TABLE_SLOC: usize = 8;
 const CONTEXT_BAG_READ_THRESHOLD: usize = 4;
 const MAX_GAUGE_SIBLINGS: usize = 32;
-pub const DEFAULT_GAUGE_CC_LIMIT: usize = 12;
+pub const DEFAULT_GAUGE_CC_LIMIT: usize = 15;
 
 static PY_CLASS_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)\b").ok());

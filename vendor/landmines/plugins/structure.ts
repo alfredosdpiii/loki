@@ -1,4 +1,4 @@
-import { definePlugin } from "@oxlint/plugins";
+import { definePlugin } from "../../oxlint-shim.ts";
 
 import { colocatedTests } from "../rules/colocated-tests.ts";
 import { packageExports } from "../rules/package-exports.ts";
