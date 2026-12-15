@@ -513,8 +513,9 @@ fn scan_typescript_and_online(
 ) -> Result<(), CheckError> {
     if has_typescript {
         let mut notices = Vec::new();
+        let deadline = crate::typescript::typescript_deadline(config, Deadline::none(), None);
         let found =
-            crate::typescript::typescript_findings(root, config, Deadline::none(), &mut notices)?;
+            crate::typescript::typescript_findings(root, config, deadline, None, &mut notices)?;
         for notice in notices {
             eprintln!("{notice}");
         }

@@ -6,7 +6,7 @@ use std::path::Path;
 
 pub type Config = Map<String, Value>;
 
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 15] = [
     "approved_dependencies",
     "architecture",
     "commands",
@@ -16,6 +16,7 @@ const KEYS: [&str; 14] = [
     "private_packages",
     "protected_extra",
     "typescript_check",
+    "typescript_timeout_secs",
     "rule_packs",
     "rules",
     "elixir_security",
@@ -467,6 +468,23 @@ fn validate_optional_fields(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// `typescript_timeout_secs`: seconds the TypeScript check may run, from 1 to 600.
+pub fn typescript_timeout_secs(config: &Config) -> Option<f64> {
+    config
+        .get("typescript_timeout_secs")
+        .and_then(Value::as_f64)
+        .filter(|s| (1.0..=600.0).contains(s))
+}
+
+fn validate_typescript_timeout(config: &Config) -> Result<(), String> {
+    match config.get("typescript_timeout_secs") {
+        Some(_) if typescript_timeout_secs(config).is_none() => {
+            Err("loki: typescript_timeout_secs must be a number of seconds from 1 to 600".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn latency_budget_ms(config: &Config) -> u64 {
     config
         .get("latency_budget_ms")
@@ -511,6 +529,7 @@ fn validate_policies(config: &Config) -> Result<(), String> {
     security_policy(config)?;
     shell_permissions(config)?;
     slop_block(config)?;
+    validate_typescript_timeout(config)?;
     Ok(())
 }
 

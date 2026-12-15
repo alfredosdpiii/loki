@@ -576,7 +576,7 @@ fn run_parallel_hook_checks(
 ) -> Result<(), CheckError> {
     let recording = crate::evidence::active();
     let run_ts = has_typescript_target(targets);
-    let ts_deadline = deadline.capped(12.0);
+    let ts_deadline = crate::typescript::typescript_deadline(config, deadline, Some(12.0));
     let stages = std::thread::scope(|s| {
         let ts = run_ts.then(|| {
             s.spawn(move || {
@@ -585,6 +585,7 @@ fn run_parallel_hook_checks(
                         root,
                         config,
                         ts_deadline,
+                        Some(targets),
                         &mut out.warnings,
                     )?;
                     Ok(())

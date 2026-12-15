@@ -470,7 +470,8 @@ fn check_candidate(
         findings.extend(typescript::typescript_findings(
             &workspace,
             config,
-            deadline,
+            typescript::typescript_deadline(config, deadline, None),
+            Some(&targets),
             &mut warnings,
         )?);
         flush(&mut warnings);

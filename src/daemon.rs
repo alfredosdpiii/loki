@@ -21,6 +21,44 @@ pub const COMMANDS: [&str; 3] = ["protect", "hook", "shell"];
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const REQUEST: Duration = Duration::from_secs(60);
 const RECHECK: Duration = Duration::from_secs(30);
+const MAX_REQUEST: Duration = Duration::from_secs(610);
+
+/// A forwarded run's limit: 60 seconds, widened to the longest configured check plus 10 seconds.
+pub fn request_timeout(root: &Path, env: &[(String, String)]) -> Duration {
+    let hook = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == crate::proc::HOOK_TIMEOUT_VAR)
+        .and_then(|(_, value)| crate::proc::parse_hook_timeout(value));
+    let typescript = crate::config::load_config(root)
+        .ok()
+        .and_then(|config| crate::config::typescript_timeout_secs(&config));
+    let longest = hook.into_iter().chain(typescript).fold(0.0, f64::max);
+    REQUEST.max(Duration::from_secs_f64(longest + 10.0).min(MAX_REQUEST))
+}
+
+/// The request's environment, repository root and run limit.
+fn request_context(request: &Value) -> (Vec<(String, String)>, PathBuf, Duration) {
+    let env: Vec<(String, String)> = request["env"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect();
+    let argv: Vec<&str> = request["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let cwd = Path::new(request["cwd"].as_str().unwrap_or("/"));
+    let root = match argv.iter().position(|a| *a == "--root") {
+        Some(index) if index + 1 < argv.len() => cwd.join(argv[index + 1]),
+        _ => cwd.to_path_buf(),
+    };
+    let timeout = request_timeout(&root, &env);
+    (env, root, timeout)
+}
 
 /// Waits up to `timeout` for a connection to accept on `listener`.
 fn readable(listener: &UnixListener, timeout: Duration) -> std::io::Result<bool> {
@@ -165,7 +203,8 @@ fn build_request(argv: &[String], raw: &str) -> std::io::Result<Value> {
 
 fn exchange_request(socket: &Path, request: &Value) -> std::io::Result<Value> {
     let mut connection = UnixStream::connect(socket)?;
-    connection.set_read_timeout(Some(REQUEST))?;
+    let (_, _, limit) = request_context(request);
+    connection.set_read_timeout(Some(limit + Duration::from_secs(5)))?;
     connection.set_write_timeout(Some(REQUEST))?;
     connection.write_all(format!("{request}\n").as_bytes())?;
     connection.shutdown(std::net::Shutdown::Write)?;
@@ -381,7 +420,7 @@ fn answer(mut connection: UnixStream, engine: &str) -> bool {
 }
 
 /// `daemon_request`: the forwarded command, run as a fresh engine with the request's argv, environment,
-/// directory and stdin (stopped after 60 seconds).
+/// directory and stdin (stopped after `request_timeout`).
 fn run(request: &Value) -> Value {
     let failed = |message: String| json!({ "exit": 2, "stdout": "", "stderr": message });
     let Ok(engine) = std::env::current_exe() else {
@@ -393,6 +432,7 @@ fn run(request: &Value) -> Value {
         .flatten()
         .filter_map(|a| a.as_str().map(String::from))
         .collect();
+    let (env, _, timeout) = request_context(request);
     let mut command = Command::new(engine);
     command
         .args(&argv)
@@ -400,15 +440,13 @@ fn run(request: &Value) -> Value {
         .env_clear()
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in request["env"].as_object().into_iter().flatten() {
-        if let Some(value) = value.as_str() {
-            command.env(key, value);
-        }
+    for (key, value) in &env {
+        command.env(key, value);
     }
     // The run is the daemon's: it never forwards again.
     command.env("LOKI_DAEMON", "0");
     let bound = crate::child::Bound {
-        timeout: Some(REQUEST),
+        timeout: Some(timeout),
         ..Default::default()
     };
     let input = request["stdin"].as_str().unwrap_or_default().as_bytes();
@@ -428,8 +466,9 @@ fn run(request: &Value) -> Value {
             "stdout": text(&out.stdout),
             "stderr": text(&out.stderr),
         }),
-        crate::child::End::TimedOut | crate::child::End::Cancelled => {
-            failed("loki: daemon error: TimeoutExpired: the run took over 60 seconds\n".into())
-        }
+        crate::child::End::TimedOut | crate::child::End::Cancelled => failed(format!(
+            "loki: daemon error: TimeoutExpired: the run took over {} seconds\n",
+            timeout.as_secs()
+        )),
     }
 }

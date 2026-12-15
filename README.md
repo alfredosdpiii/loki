@@ -615,7 +615,9 @@ Policy lives in `.loki/loki.json` and is read from the committed base:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `typescript_check` | on when `tsconfig.json` exists | `false` disables it; `true` blocks on setup errors |
+| `typescript_check` | on when `tsconfig.json` exists | `false` disables it; `true` blocks on setup errors. Solution configs (`"files": []` with `references`) check every referenced project |
+| `typescript_timeout_secs` | 12 in hooks | Seconds the TypeScript check may run (1 to 600); overrides `LOKI_HOOK_TIMEOUT` |
+| `LOKI_HOOK_TIMEOUT` | 20 | Seconds a hook may run (1 to 600); when set, the TypeScript check uses it instead of its 12-second cap |
 | `slop.block` | `true` from `loki init` | Blocks writes that introduce new CC hotspots, `cc-gauge` violations, clones, or import cycles |
 | `pre_write` | `"security"` from `loki init` (`"strict"` if omitted) | `"security"` enforces only Tier-0 security, secrets, protected paths, and shell-writes in `PreToolUse`, running quality/complexity in `PostToolUse` + `Stop`; `"strict"` blocks all rules before write (`LOKI_PRE_WRITE` overrides) |
 | `slop.exclude` | `[]` | Extra globs excluded from slop checks (tests and `fixtures/`/`testdata/` are excluded automatically) |

@@ -7,6 +7,18 @@ use std::time::{Duration, Instant};
 
 pub const COMMAND_TIMEOUT: f64 = 120.0;
 pub const DEFAULT_HOOK_TIMEOUT: f64 = 20.0;
+pub const MAX_HOOK_TIMEOUT: f64 = 600.0;
+pub const HOOK_TIMEOUT_VAR: &str = "LOKI_HOOK_TIMEOUT";
+
+/// A `LOKI_HOOK_TIMEOUT` value in seconds, clamped to `1..=600`; `None` unless a positive number.
+pub fn parse_hook_timeout(value: &str) -> Option<f64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(1.0, MAX_HOOK_TIMEOUT))
+}
 
 /// A hook's overall deadline: `time.monotonic() + 20` (or `LOKI_HOOK_TIMEOUT`), or none.
 #[derive(Clone, Copy, Debug)]
@@ -21,14 +33,14 @@ impl Deadline {
         Deadline(Some(Instant::now() + Duration::from_secs_f64(seconds)))
     }
 
-    /// Hook deadline: `LOKI_HOOK_TIMEOUT` seconds (clamped to `5..=120`), else `20s`.
+    /// `LOKI_HOOK_TIMEOUT` seconds, clamped to `1..=600`, when set to a positive number.
+    pub fn hook_timeout_from_env() -> Option<f64> {
+        parse_hook_timeout(&std::env::var(HOOK_TIMEOUT_VAR).ok()?)
+    }
+
+    /// Hook deadline: `LOKI_HOOK_TIMEOUT` seconds, else `20s`.
     pub fn hook() -> Deadline {
-        let seconds = std::env::var("LOKI_HOOK_TIMEOUT")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .map_or(DEFAULT_HOOK_TIMEOUT, |v| v.clamp(5.0, COMMAND_TIMEOUT));
-        Deadline::after(seconds)
+        Deadline::after(Self::hook_timeout_from_env().unwrap_or(DEFAULT_HOOK_TIMEOUT))
     }
 
     /// Cap this deadline to at most `seconds` from now so one slow check cannot starve faster peers.
@@ -40,13 +52,11 @@ impl Deadline {
         }
     }
 
-    /// `command_timeout`: seconds left, at most 120.
+    /// `command_timeout`: seconds left, or 120 without a deadline.
     pub fn timeout(&self) -> Result<f64, CheckError> {
         let remaining = match self.0 {
             None => COMMAND_TIMEOUT,
-            Some(at) => {
-                COMMAND_TIMEOUT.min(at.saturating_duration_since(Instant::now()).as_secs_f64())
-            }
+            Some(at) => at.saturating_duration_since(Instant::now()).as_secs_f64(),
         };
         if remaining <= 0.0 {
             return Err(CheckError::Value("loki: hook deadline exceeded".into()));

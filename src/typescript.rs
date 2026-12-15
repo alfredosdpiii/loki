@@ -17,8 +17,9 @@ pub const TYPESCRIPT_SUFFIXES: [&str; 8] =
 const CHECKER: &str = r#"
 const path = require('node:path');
 const fs = require('node:fs');
-const compilers = new Map();
+const crypto = require('node:crypto');
 const parsedFiles = new Map();
+const sha = text => crypto.createHash('sha256').update(text).digest('hex');
 
 function isThenable(checker, type) {
   return (type.isUnion() ? type.types : [type]).some(part => {
@@ -28,13 +29,14 @@ function isThenable(checker, type) {
 }
 
 // Type-aware findings that plain linters without type information cannot see.
-function semanticFindings(ts, program, root) {
+function semanticFindings(ts, program, root, focusSet) {
   const checker = program.getTypeChecker();
   const found = [];
   for (const file of program.getSourceFiles()) {
     const relative = path.relative(root, file.fileName);
     if (file.isDeclarationFile || relative.startsWith('..') ||
         relative.split(path.sep).includes('node_modules')) continue;
+    if (focusSet.size > 0 && !focusSet.has(path.resolve(file.fileName))) continue;
     const visit = node => {
       if (ts.isExpressionStatement(node)) {
         const expression = node.expression;
@@ -74,103 +76,225 @@ function semanticFindings(ts, program, root) {
   });
 }
 
-function check(compilerPath, root, trusted, overridesPath, shadow) {
-  if (!compilers.has(compilerPath)) compilers.set(compilerPath, require(compilerPath));
-  const ts = compilers.get(compilerPath);
-  const configPath = path.join(root, 'tsconfig.json');
-  const read = ts.readConfigFile(configPath, file => file === configPath && trusted
-    ? fs.readFileSync(trusted, 'utf8') : ts.sys.readFile(file));
-  if (read.error) throw new Error(
-    ts.flattenDiagnosticMessageText(read.error.messageText, '\n'));
-  const confined = file => {
-    const relative = path.relative(root, path.resolve(file));
-    if (relative === '..' || relative.startsWith('../') || path.isAbsolute(relative))
-      throw new Error('TypeScript configuration escapes isolated workspace');
-  };
-  const configHost = {...ts.sys,
-    readFile(file) { confined(file); return ts.sys.readFile(file); },
-    fileExists(file) { confined(file); return ts.sys.fileExists(file); }
-  };
-  const parsed = ts.parseJsonConfigFileContent(read.config, configHost, root,
-    {noEmit:true, incremental:false}, configPath);
-  if (parsed.errors.length) throw new Error(parsed.errors.map(d =>
+function referencePath(ts, ref, dir) {
+  const target = path.resolve(dir, ref.path);
+  if (typeof ts.resolveProjectReferencePath === 'function')
+    return path.resolve(ts.resolveProjectReferencePath({path: target}));
+  return /\.json$/.test(target) ? target : path.join(target, 'tsconfig.json');
+}
+
+// New proposed files: match them against include/exclude from an empty shadow tree.
+function shadowFiles(ts, env, config, configPath) {
+  const {root, shadow, proposed} = env;
+  if (!shadow) return [];
+  try {
+    const shadowDir = path.join(shadow, path.relative(root, path.dirname(configPath)));
+    const extra = ts.parseJsonConfigFileContent(config, ts.sys, shadowDir,
+      {noEmit:true}, path.join(shadowDir, path.basename(configPath)));
+    return extra.fileNames.map(file => path.join(root, path.relative(shadow, file)))
+      .filter(proposed);
+  } catch {
+    // Unmatched new files are reported as uncovered and checked after the write.
+    return [];
+  }
+}
+
+function configErrors(ts, diagnostics) {
+  if (diagnostics.length) throw new Error(diagnostics.map(d =>
     ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n'));
+}
+
+function parseConfig(ts, env, configPath) {
+  env.confined(configPath);
+  const loaded = ts.readConfigFile(configPath, env.readConfig);
+  configErrors(ts, loaded.error ? [loaded.error] : []);
+  const parsed = ts.parseJsonConfigFileContent(loaded.config, env.configHost,
+    path.dirname(configPath), {noEmit:true}, configPath);
+  return {config: loaded.config, parsed};
+}
+
+function parseNode(ts, env, configPath) {
+  const {config, parsed} = parseConfig(ts, env, configPath);
+  const references = (parsed.projectReferences || config.references || [])
+    .map(ref => referencePath(ts, ref, path.dirname(configPath)));
+  references.forEach(env.confined);
+  // A solution config or a referenced project may have no inputs of its own.
+  const optional = references.length > 0 || configPath !== env.top;
+  configErrors(ts, parsed.errors.filter(d => !(optional && (d.code === 18002 || d.code === 18003))));
   // Default type roots walk up past the repository; keep them inside it.
   if (parsed.options.typeRoots === undefined)
-    parsed.options.typeRoots = [path.join(root, 'node_modules', '@types')];
-  const host = ts.createCompilerHost(parsed.options);
+    parsed.options.typeRoots = [path.join(env.root, 'node_modules', '@types')];
+  const fileNames = parsed.fileNames.map(f => path.resolve(f));
+  for (const file of shadowFiles(ts, env, config, configPath))
+    if (!fileNames.includes(file)) fileNames.push(file);
+  return {configPath, configDir: path.dirname(configPath), parsed, fileNames, references,
+    reverseRefs: []};
+}
+
+// Every config reachable from tsconfig.json through `references`; cycles end at `visited`.
+function loadGraph(ts, env) {
+  const nodes = new Map();
+  const queue = [env.top];
+  while (queue.length) {
+    const configPath = queue.shift();
+    if (nodes.has(configPath)) continue;
+    const node = parseNode(ts, env, configPath);
+    nodes.set(configPath, node);
+    queue.push(...node.references);
+  }
+  for (const node of nodes.values())
+    for (const ref of node.references) nodes.get(ref).reverseRefs.push(node.configPath);
+  return nodes;
+}
+
+function selectProjects(nodes, focusSet) {
+  const candidates = [...nodes.values()].filter(node => node.fileNames.length > 0);
+  if (focusSet.size === 0) return candidates;
+  const selected = new Set();
+  const queue = candidates.filter(node => node.fileNames.some(f => focusSet.has(f)))
+    .map(node => node.configPath);
+  while (queue.length) {
+    const next = queue.shift();
+    if (selected.has(next)) continue;
+    selected.add(next);
+    queue.push(...nodes.get(next).reverseRefs);
+  }
+  const chosen = candidates.filter(node => selected.has(node.configPath));
+  return chosen.length ? chosen : candidates;
+}
+
+function inside(root, file) {
+  const relative = path.relative(root, path.resolve(file));
+  return !(relative === '..' || relative.startsWith('../') || path.isAbsolute(relative));
+}
+
+function check(compilerPath, root, trustedPath, overridesPath, shadow, focusJson,
+               buildInfoDir, writeBuildInfo) {
+  const ts = require(compilerPath);
+  const confined = file => {
+    if (!inside(root, file))
+      throw new Error('TypeScript configuration escapes isolated workspace');
+  };
+  // Committed config bytes, keyed by absolute path; uncommitted configs never steer the check.
+  const trusted = trustedPath ? new Map(Object.entries(
+    JSON.parse(fs.readFileSync(trustedPath, 'utf8'))).map(([k, v]) => [path.join(root, k), v]))
+    : null;
+  const dependency = file => path.relative(root, path.resolve(file)).split(path.sep)
+    .includes('node_modules');
+  const readConfig = file => {
+    confined(file);
+    const full = path.resolve(file);
+    if (!trusted || dependency(full)) return ts.sys.readFile(full);
+    return trusted.get(full);
+  };
+  const configHost = {...ts.sys,
+    readFile: readConfig,
+    fileExists(file) {
+      confined(file);
+      const full = path.resolve(file);
+      if (trusted && trusted.has(full)) return true;
+      if (trusted && !dependency(full) && /\.json$/.test(full)) return false;
+      return ts.sys.fileExists(full);
+    }
+  };
+  // Proposed contents for pre-write checks, keyed by absolute path; never written.
+  const overrides = overridesPath ? JSON.parse(fs.readFileSync(overridesPath, 'utf8')) : {};
+  const hasOverrides = Object.keys(overrides).length > 0;
+  const proposed = file => Object.hasOwn(overrides, path.resolve(file));
+  const focusSet = new Set(JSON.parse(focusJson || '[]').map(f => path.resolve(root, f)));
+  const top = path.join(root, 'tsconfig.json');
+  const nodes = loadGraph(ts, {root, top, shadow, proposed, confined, readConfig, configHost});
   const compilerRoot = path.dirname(path.dirname(path.resolve(compilerPath)));
   const readable = file => {
     const full = path.resolve(file);
     if (full.startsWith(compilerRoot + path.sep)) return;
     confined(full);
   };
-  // Proposed contents for pre-write checks, keyed by absolute path; never written.
-  const overrides = overridesPath ? JSON.parse(fs.readFileSync(overridesPath, 'utf8')) : {};
-  const proposed = file => Object.hasOwn(overrides, path.resolve(file));
-  const originalRead = host.readFile;
-  const originalExists = host.fileExists;
-  host.fileExists = file => {
-    if (proposed(file)) return true;
-    try { readable(file); } catch { return false; }
-    return originalExists(file);
-  };
-  host.readFile = file => {
-    if (proposed(file)) return overrides[path.resolve(file)];
-    readable(file);
-    return originalRead(file);
-  };
-  // A long-lived checker reuses parsed files, including the standard library.
-  host.getSourceFile = (file, version) => {
-    const text = host.readFile(file);
-    if (text === undefined) return undefined;
-    const key = `${version}\0${file}`;
-    const cached = parsedFiles.get(key);
-    if (cached !== undefined && cached.text === text) return cached;
-    if (parsedFiles.size > 20000) parsedFiles.clear();
-    const parsedFile = ts.createSourceFile(file, text, version);
-    parsedFiles.set(key, parsedFile);
-    return parsedFile;
-  };
-  // New proposed files: match them against include/exclude from an empty shadow tree.
-  if (shadow) {
-    try {
-      const extra = ts.parseJsonConfigFileContent(read.config, ts.sys, shadow,
-        {noEmit:true}, path.join(shadow, 'tsconfig.json'));
-      for (const file of extra.fileNames) {
-        const real = path.join(root, path.relative(shadow, file));
-        if (proposed(real) && !parsed.fileNames.includes(real)) parsed.fileNames.push(real);
-      }
-    } catch {
-      // Unmatched new files are reported as uncovered and checked after the write.
+  const incremental = typeof ts.createIncrementalProgram === 'function' &&
+    typeof ts.createIncrementalCompilerHost === 'function' && !!buildInfoDir &&
+    !inside(root, buildInfoDir);
+  const counts = new Map();
+  const programs = [];
+  for (const node of selectProjects(nodes, focusSet)) {
+    const buildInfoPath = incremental ? path.join(path.resolve(buildInfoDir),
+      sha(path.relative(root, node.configPath)).slice(0, 32) + '.tsbuildinfo') : '';
+    const options = incremental
+      ? {...node.parsed.options, noEmit: true, incremental: true, composite: false,
+         tsBuildInfoFile: buildInfoPath}
+      : {...node.parsed.options, noEmit: true, incremental: false, composite: false};
+    const host = incremental ? ts.createIncrementalCompilerHost(options)
+      : ts.createCompilerHost(options);
+    const originalRead = host.readFile;
+    const originalExists = host.fileExists;
+    host.fileExists = file => {
+      if (proposed(file)) return true;
+      if (buildInfoPath && path.resolve(file) === buildInfoPath) return fs.existsSync(buildInfoPath);
+      try { readable(file); } catch { return false; }
+      return originalExists(file);
+    };
+    host.readFile = file => {
+      if (proposed(file)) return overrides[path.resolve(file)];
+      if (buildInfoPath && path.resolve(file) === buildInfoPath)
+        return fs.existsSync(buildInfoPath) ? fs.readFileSync(buildInfoPath, 'utf8') : undefined;
+      readable(file);
+      return originalRead(file);
+    };
+    // Only the cache's own .tsbuildinfo is ever written, and never for a proposed tree.
+    host.writeFile = (file, data) => {
+      if (hasOverrides || writeBuildInfo !== '1' || !buildInfoPath ||
+          path.resolve(file) !== buildInfoPath) return;
+      fs.mkdirSync(path.dirname(buildInfoPath), {recursive: true});
+      fs.writeFileSync(buildInfoPath, data);
+    };
+    host.getSourceFile = (file, version) => {
+      const text = host.readFile(file);
+      if (text === undefined) return undefined;
+      const key = `${JSON.stringify(version)}\0${file}`;
+      const cached = parsedFiles.get(key);
+      if (cached !== undefined && cached.text === text) return cached;
+      if (parsedFiles.size > 20000) parsedFiles.clear();
+      const parsedFile = ts.createSourceFile(file, text, version);
+      parsedFile.version = sha(text);
+      parsedFiles.set(key, parsedFile);
+      return parsedFile;
+    };
+    let program;
+    let found;
+    if (incremental) {
+      const builder = ts.createIncrementalProgram({rootNames: node.fileNames, options, host});
+      program = builder.getProgram();
+      found = ts.getPreEmitDiagnostics(builder);
+      if (!hasOverrides && writeBuildInfo === '1') builder.emit();
+    } else {
+      program = ts.createProgram(node.fileNames, options, host);
+      found = ts.getPreEmitDiagnostics(program);
     }
+    programs.push(program);
+    const local = new Map();
+    const diagnostics = found.map(d => {
+      const file = d.file ? path.relative(root, d.file.fileName) : '';
+      const line = d.file && d.start !== undefined
+        ? d.file.getLineAndCharacterOfPosition(d.start).line : -1;
+      const text = line >= 0 ? d.file.text.split(/\r?\n/)[line].trim() : '';
+      return [file, d.code, ts.flattenDiagnosticMessageText(d.messageText, '\n'), text,
+        line];
+    });
+    for (const item of [...diagnostics, ...semanticFindings(ts, program, root, focusSet)]) {
+      const key = JSON.stringify(item);
+      local.set(key, (local.get(key) || 0) + 1);
+    }
+    // A file shared by several projects reports its diagnostics once.
+    for (const [key, count] of local) counts.set(key, Math.max(counts.get(key) || 0, count));
   }
-  const program = ts.createProgram(parsed.fileNames, parsed.options, host);
   const uncovered = Object.keys(overrides).filter(file =>
-    /\.[cm]?tsx?$/.test(file) && !program.getSourceFile(file));
-  const diagnostics = ts.getPreEmitDiagnostics(program).map(d => {
-    const file = d.file ? path.relative(root, d.file.fileName) : '';
-    const line = d.file && d.start !== undefined
-      ? d.file.getLineAndCharacterOfPosition(d.start).line : -1;
-    const text = line >= 0 ? d.file.text.split(/\r?\n/)[line].trim() : '';
-    return [file, d.code, ts.flattenDiagnosticMessageText(d.messageText, '\n'), text,
-      line];
-  });
-  return {diagnostics: [...diagnostics, ...semanticFindings(ts, program, root)], uncovered};
+    /\.[cm]?tsx?$/.test(file) && !programs.some(program => program.getSourceFile(file)));
+  const diagnostics = [];
+  for (const [key, count] of counts)
+    for (let i = 0; i < count; i++) diagnostics.push(JSON.parse(key));
+  return {diagnostics, uncovered};
 }
 
-if (process.argv[1] === '--serve') {
-  const lines = require('node:readline').createInterface({input: process.stdin});
-  lines.on('line', line => {
-    const {id, args} = JSON.parse(line);
-    let reply;
-    try { reply = {id, result: check(...args)}; }
-    catch (error) { reply = {id, error: String(error && error.message || error)}; }
-    process.stdout.write(JSON.stringify(reply) + '\n');
-  });
-} else {
-  console.log(JSON.stringify(check(...process.argv.slice(1, 6))));
-}
+console.log(JSON.stringify(check(...process.argv.slice(1, 9))));
 "#;
 
 use crate::invalid;
@@ -205,14 +329,18 @@ fn code_text(code: &Value) -> String {
     }
 }
 
-fn diagnostics(
-    compiler: &Path,
-    workspace: &Path,
-    trusted: Option<&Path>,
-    deadline: Deadline,
-    overrides: Option<&Path>,
-    shadow: Option<&Path>,
-) -> Result<Report, CheckError> {
+/// One checker run: the workspace it checks and what steers it.
+struct Invocation<'a> {
+    compiler: &'a Path,
+    workspace: &'a Path,
+    trusted: Option<&'a Path>,
+    overrides: Option<&'a Path>,
+    shadow: Option<&'a Path>,
+    focus: &'a [String],
+    build_info: Option<&'a Path>,
+}
+
+fn diagnostics(run: &Invocation<'_>, deadline: Deadline) -> Result<Report, CheckError> {
     let text = |p: Option<&Path>| {
         p.map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
@@ -221,13 +349,16 @@ fn diagnostics(
         "node".to_string(),
         "-e".into(),
         CHECKER.into(),
-        resolve(compiler).to_string_lossy().into_owned(),
-        workspace.to_string_lossy().into_owned(),
-        text(trusted),
-        text(overrides),
-        text(shadow),
+        resolve(run.compiler).to_string_lossy().into_owned(),
+        run.workspace.to_string_lossy().into_owned(),
+        text(run.trusted),
+        text(run.overrides),
+        text(run.shadow),
+        serde_json::to_string(run.focus).unwrap_or_else(|_| "[]".into()),
+        text(run.build_info),
+        if run.overrides.is_none() { "1" } else { "0" }.into(),
     ];
-    let result = proc::run(&command, workspace, None, &[], deadline.timeout()?)?;
+    let result = proc::run(&command, run.workspace, None, &[], deadline.timeout()?)?;
     if result.code != 0 {
         return Err(invalid(format!(
             "typescript: checker unavailable: {}",
@@ -259,11 +390,19 @@ fn diagnostics(
     })
 }
 
-/// The marker naming one exact candidate tree: base, config and changes.
+/// `~/.cache/loki/typescript/<repo_id>`: per-repository cache, never inside the repository.
+fn cache_dir(root: &Path) -> PathBuf {
+    let identity = crate::compat::sha256_hex(resolve(root).as_os_str().as_encoded_bytes());
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()));
+    home.join(".cache/loki/typescript").join(&identity[..16])
+}
+
+/// The marker naming one exact candidate tree: base, configs, focus and changes.
 fn typescript_state(
     root: &Path,
     base: &str,
-    config: &[u8],
+    trusted: &TrustedConfigs,
+    focus: &[String],
     changes: &[FileChange],
     overrides: Option<&BTreeMap<String, String>>,
 ) -> PathBuf {
@@ -276,8 +415,7 @@ fn typescript_state(
         files.insert(name.clone(), Some(text.clone().into_bytes()));
     }
     let mut digest = Sha256::new();
-    digest.update(format!("{base}\0").as_bytes());
-    digest.update(crate::compat::sha256(config));
+    digest.update(format!("{base}\0{}\0{}\0", trusted.digest, focus.join("\0")).as_bytes());
     for (name, content) in &files {
         digest.update(crate::compat::sha256(name.as_bytes()));
         match content {
@@ -285,11 +423,7 @@ fn typescript_state(
             Some(bytes) => digest.update(crate::compat::sha256(bytes)),
         }
     }
-    let identity = crate::compat::sha256_hex(resolve(root).as_os_str().as_encoded_bytes());
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()));
-    home.join(".cache/loki/typescript")
-        .join(&identity[..16])
-        .join(crate::compat::hex(&digest.finalize()))
+    cache_dir(root).join(crate::compat::hex(&digest.finalize()))
 }
 
 static JSONC_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -307,35 +441,112 @@ pub fn strip_jsonc(text: &str) -> String {
         .into_owned()
 }
 
-/// `typescript_extends`: repository paths the committed tsconfig.json extends; None when unreadable.
+/// Committed configs reachable from `tsconfig.json` through relative `extends` and `references`.
+struct TrustedConfigs {
+    files: BTreeMap<String, Vec<u8>>,
+    /// Every config path a change could use to steer the check; `None` when the root config is unreadable,
+    /// which makes every JSON file one.
+    protected: Option<HashSet<String>>,
+    digest: String,
+}
+
+/// A config's relative `extends` and `references` targets, as candidate repository paths.
 /// Package names resolve into node_modules, which is refused separately.
-fn typescript_extends(raw: Option<&[u8]>) -> Option<HashSet<String>> {
-    let config: Value = serde_json::from_str(&strip_jsonc(&String::from_utf8_lossy(raw?))).ok()?;
-    let targets = match config.get("extends") {
+fn config_links(dir: &str, raw: &[u8]) -> Option<Result<Vec<Vec<String>>, String>> {
+    let config: Value = serde_json::from_str(&strip_jsonc(&String::from_utf8_lossy(raw))).ok()?;
+    let extends = match config.get("extends") {
         Some(Value::Array(items)) => items.clone(),
         Some(other) => vec![other.clone()],
         None => vec![],
     };
-    let mut names = HashSet::new();
-    for target in targets
+    let references = config.get("references").and_then(Value::as_array);
+    let extends = extends
         .iter()
         .filter_map(Value::as_str)
-        .filter(|t| t.starts_with('.'))
-    {
-        let path = crate::slop::normpath(target);
-        names.insert(format!("{path}.json"));
-        names.insert(path);
+        .filter(|t| t.starts_with('.') || t.starts_with('/'))
+        .map(|t| (t, false));
+    let references = references
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["path"].as_str())
+        .map(|t| (t, true));
+    let mut links = Vec::new();
+    for (target, reference) in extends.chain(references) {
+        let path = crate::slop::normpath(&format!("{dir}/{target}"));
+        if path == ".." || path.starts_with("../") || path.starts_with('/') {
+            return Some(Err(format!(
+                "typescript: {target}: TypeScript configuration escapes the repository"
+            )));
+        }
+        links.push(match (reference, path.ends_with(".json")) {
+            (true, false) => vec![format!("{path}/tsconfig.json")],
+            (_, true) => vec![path],
+            (false, false) => vec![path.clone(), format!("{path}.json")],
+        });
     }
-    Some(names)
+    Some(Ok(links))
+}
+
+fn trusted_configs(
+    root: &Path,
+    base: &str,
+    deadline: Deadline,
+) -> Result<Result<TrustedConfigs, String>, CheckError> {
+    let mut files = BTreeMap::new();
+    let mut protected = HashSet::from(["tsconfig.json".to_string()]);
+    let mut queue = vec![vec!["tsconfig.json".to_string()]];
+    let mut readable = true;
+    while let Some(candidates) = queue.pop() {
+        for name in &candidates {
+            protected.insert(name.clone());
+        }
+        let mut found = None;
+        for name in &candidates {
+            if files.contains_key(name) {
+                break;
+            }
+            if let Some(raw) = read_base_file(root, base, name, deadline)? {
+                found = Some((name, raw));
+                break;
+            }
+        }
+        let Some((name, raw)) = found else {
+            continue;
+        };
+        let dir = name.rsplit_once('/').map_or(".", |(d, _)| d);
+        match config_links(dir, &raw) {
+            Some(Ok(links)) => queue.extend(links),
+            Some(Err(message)) => return Ok(Err(message)),
+            None => readable &= name != "tsconfig.json",
+        }
+        files.insert(name.clone(), raw);
+    }
+    if !files.contains_key("tsconfig.json") {
+        return Ok(Err("typescript: committed tsconfig.json required".into()));
+    }
+    Ok(Ok(TrustedConfigs {
+        digest: files_digest(&files),
+        files,
+        protected: readable.then_some(protected),
+    }))
+}
+
+fn files_digest(files: &BTreeMap<String, Vec<u8>>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for (name, bytes) in files {
+        digest.update(crate::compat::sha256(name.as_bytes()));
+        digest.update(crate::compat::sha256(bytes));
+    }
+    crate::compat::hex(&digest.finalize())
 }
 
 /// `typescript_config_json`: whether a JSON file can change compiler options or module resolution.
-/// An unreadable committed tsconfig.json (comments, say) keeps every JSON file.
-fn typescript_config_json(name: &str, extends: Option<&HashSet<String>>) -> bool {
+fn typescript_config_json(name: &str, protected: Option<&HashSet<String>>) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
     name.ends_with(".json")
-        && extends.is_none_or(|extends| {
-            extends.contains(name)
+        && protected.is_none_or(|protected| {
+            protected.contains(name)
                 || base == "package.json"
                 || base.starts_with("tsconfig")
                 || base.starts_with("jsconfig")
@@ -358,7 +569,12 @@ fn read_base_file(
     path: &str,
     deadline: Deadline,
 ) -> Result<Option<Vec<u8>>, CheckError> {
-    match git_output(root, &["show", &format!("{base}:{path}")], deadline, None) {
+    match git_output(
+        root,
+        &["cat-file", "blob", &format!("{base}:{path}")],
+        deadline,
+        None,
+    ) {
         Ok(raw) => Ok(Some(raw)),
         Err(CheckError::Value(_)) => Ok(None),
         Err(other) => Err(other),
@@ -368,14 +584,14 @@ fn read_base_file(
 fn check_config_and_deps(
     changes: &[FileChange],
     overrides: Option<&BTreeMap<String, String>>,
-    extends: Option<&HashSet<String>>,
+    protected: Option<&HashSet<String>>,
 ) -> Option<String> {
     let names = changes
         .iter()
         .map(|c| c.path.as_str())
         .chain(overrides.into_iter().flatten().map(|(k, _)| k.as_str()));
     for name in names {
-        if typescript_config_json(name, extends) {
+        if typescript_config_json(name, protected) {
             return Some(format!(
                 "{name}: JSON/config change requires separate review"
             ));
@@ -391,29 +607,11 @@ enum Prepared {
     Ready {
         compiler: PathBuf,
         base: String,
-        raw: Vec<u8>,
+        trusted: TrustedConfigs,
         changes: Vec<FileChange>,
     },
     Setup(String),
     Findings(Vec<String>),
-}
-
-fn load_base_tsconfig(
-    root: &Path,
-    base: &str,
-    changes: &[FileChange],
-    overrides: Option<&BTreeMap<String, String>>,
-    deadline: Deadline,
-) -> Result<Result<Vec<u8>, String>, CheckError> {
-    let raw = read_base_file(root, base, "tsconfig.json", deadline)?;
-    let extends = typescript_extends(raw.as_deref());
-    if let Some(message) = check_config_and_deps(changes, overrides, extends.as_ref()) {
-        return Ok(Err(message));
-    }
-    match raw {
-        Some(raw) => Ok(Ok(raw)),
-        None => Ok(Err("typescript: committed tsconfig.json required".into())),
-    }
 }
 
 fn prepare_typescript_check(
@@ -437,15 +635,19 @@ fn prepare_typescript_check(
     if !findings.is_empty() {
         return Ok(Prepared::Findings(findings));
     }
-    match load_base_tsconfig(root, &base, &changes, overrides, deadline)? {
-        Ok(raw) => Ok(Prepared::Ready {
-            compiler,
-            base,
-            raw,
-            changes,
-        }),
-        Err(message) => Ok(Prepared::Setup(message)),
+    let trusted = match trusted_configs(root, &base, deadline)? {
+        Ok(trusted) => trusted,
+        Err(message) => return Ok(Prepared::Setup(message)),
+    };
+    if let Some(message) = check_config_and_deps(&changes, overrides, trusted.protected.as_ref()) {
+        return Ok(Prepared::Setup(message));
     }
+    Ok(Prepared::Ready {
+        compiler,
+        base,
+        trusted,
+        changes,
+    })
 }
 
 fn write_overrides(
@@ -505,23 +707,89 @@ fn load_base_texts(
     Ok(texts)
 }
 
+/// What a baseline cache entry is valid for: any change in these is a different baseline.
+struct BaselineKey<'a> {
+    base: &'a str,
+    compiler: &'a Path,
+    trusted_digest: &'a str,
+    focus: &'a [String],
+}
+
+fn baseline_cache_path(root: &Path, key: &BaselineKey<'_>) -> PathBuf {
+    let compiler = resolve(key.compiler);
+    let meta = std::fs::metadata(&compiler).ok();
+    let modified = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let identity = serde_json::json!([
+        key.base,
+        compiler.to_string_lossy(),
+        modified.to_string(),
+        meta.map_or(0, |m| m.len()),
+        key.trusted_digest,
+        key.focus,
+        crate::compat::sha256_hex(CHECKER),
+    ]);
+    cache_dir(root).join("baseline").join(format!(
+        "{}.json",
+        crate::compat::sha256_hex(identity.to_string())
+    ))
+}
+
+fn read_baseline(path: &Path) -> Option<Counter<Key>> {
+    let entries: Vec<(String, String, String, String, i64)> =
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let mut found = Counter::new();
+    for (file, code, message, text, count) in entries {
+        found.add_n((file, code, message, text), count);
+    }
+    Some(found)
+}
+
+fn write_baseline(path: &Path, found: &Counter<Key>) -> std::io::Result<()> {
+    use std::io::Write;
+    let entries: Vec<(&str, &str, &str, &str, i64)> = found
+        .keys()
+        .map(|k| {
+            (
+                k.0.as_str(),
+                k.1.as_str(),
+                k.2.as_str(),
+                k.3.as_str(),
+                found.get(k),
+            )
+        })
+        .collect();
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(serde_json::json!(entries).to_string().as_bytes())?;
+    temporary.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn baseline_diagnostics(
     root: &Path,
-    base: &str,
-    compiler: &Path,
+    key: &BaselineKey<'_>,
     dir: &Path,
     after: &Report,
     deadline: Deadline,
 ) -> Result<Counter<Key>, CheckError> {
-    let texts = load_base_texts(root, base, &after.found, deadline)?;
+    let texts = load_base_texts(root, key.base, &after.found, deadline)?;
     if !possibly_existing(
         after.found.keys().map(|k| (k.0.as_str(), k.3.as_str())),
         &texts,
     ) {
         return Ok(Counter::new());
     }
+    let cached = baseline_cache_path(root, key);
+    if let Some(found) = read_baseline(&cached) {
+        return Ok(found);
+    }
     let before = dir.join("before");
-    git::materialize_base(root, base, &before, deadline)?;
+    git::materialize_base(root, key.base, &before, deadline)?;
     if root.join("node_modules").is_dir() {
         std::os::unix::fs::symlink(
             resolve(&root.join("node_modules")),
@@ -529,7 +797,19 @@ fn baseline_diagnostics(
         )
         .map_err(|e| CheckError::os(&e, None))?;
     }
-    Ok(diagnostics(compiler, &before, None, deadline, None, None)?.found)
+    let run = Invocation {
+        compiler: key.compiler,
+        workspace: &before,
+        trusted: None,
+        overrides: None,
+        shadow: None,
+        focus: key.focus,
+        build_info: None,
+    };
+    let found = diagnostics(&run, deadline)?.found;
+    // A baseline that cannot be cached is recomputed by the next check.
+    write_baseline(&cached, &found).ok();
+    Ok(found)
 }
 
 fn format_findings(after: &Report, previous: &Counter<Key>) -> Vec<String> {
@@ -551,18 +831,35 @@ fn format_findings(after: &Report, previous: &Counter<Key>) -> Vec<String> {
     findings
 }
 
+struct CheckDir {
+    directory: tempfile::TempDir,
+    trusted: PathBuf,
+    proposed: Option<PathBuf>,
+    shadow: Option<PathBuf>,
+}
+
 fn prepare_check_dir(
     root: &Path,
-    raw: &[u8],
+    trusted: &TrustedConfigs,
     overrides: Option<&BTreeMap<String, String>>,
-) -> Result<(tempfile::TempDir, PathBuf, Option<PathBuf>, Option<PathBuf>), CheckError> {
+) -> Result<CheckDir, CheckError> {
     let os = |e: std::io::Error| CheckError::os(&e, None);
     let directory = tempfile::Builder::new()
         .prefix("loki-typescript-")
         .tempdir()
         .map_err(os)?;
-    let trusted = directory.path().join("tsconfig.json");
-    std::fs::write(&trusted, raw).map_err(os)?;
+    let map: Map<String, Value> = trusted
+        .files
+        .iter()
+        .map(|(name, bytes)| {
+            (
+                name.clone(),
+                Value::String(String::from_utf8_lossy(bytes).into_owned()),
+            )
+        })
+        .collect();
+    let trusted_path = directory.path().join("trusted.json");
+    std::fs::write(&trusted_path, Value::Object(map).to_string()).map_err(os)?;
     let (proposed, shadow) = match overrides {
         Some(overrides) => {
             let (p, s) = write_overrides(root, directory.path(), overrides)?;
@@ -570,61 +867,134 @@ fn prepare_check_dir(
         }
         None => (None, None),
     };
-    Ok((directory, trusted, proposed, shadow))
+    Ok(CheckDir {
+        directory,
+        trusted: trusted_path,
+        proposed,
+        shadow,
+    })
+}
+
+struct Candidate<'a> {
+    compiler: &'a Path,
+    base: &'a str,
+    trusted: &'a TrustedConfigs,
+    focus: &'a [String],
+    marker: &'a Path,
 }
 
 fn run_typescript_check(
     root: &Path,
-    compiler: &Path,
-    base: &str,
-    raw: &[u8],
-    marker: &Path,
+    candidate: &Candidate<'_>,
     overrides: Option<&BTreeMap<String, String>>,
     deadline: Deadline,
 ) -> Result<Vec<String>, CheckError> {
-    let (directory, trusted, proposed, shadow) = prepare_check_dir(root, raw, overrides)?;
-    let after = diagnostics(
-        compiler,
-        root,
-        Some(&trusted),
-        deadline,
-        proposed.as_deref(),
-        shadow.as_deref(),
-    )?;
+    let dir = prepare_check_dir(root, candidate.trusted, overrides)?;
+    let build_info = cache_dir(root).join("buildinfo");
+    let run = Invocation {
+        compiler: candidate.compiler,
+        workspace: root,
+        trusted: Some(&dir.trusted),
+        overrides: dir.proposed.as_deref(),
+        shadow: dir.shadow.as_deref(),
+        focus: candidate.focus,
+        build_info: Some(&build_info),
+    };
+    let after = diagnostics(&run, deadline)?;
     if after.found.is_empty() {
         if overrides.is_some() && after.uncovered.is_empty() {
-            touch_marker(marker)?;
+            touch_marker(candidate.marker)?;
         }
         return Ok(vec![]);
     }
-    let previous = baseline_diagnostics(root, base, compiler, directory.path(), &after, deadline)?;
+    let key = BaselineKey {
+        base: candidate.base,
+        compiler: candidate.compiler,
+        trusted_digest: &candidate.trusted.digest,
+        focus: candidate.focus,
+    };
+    let previous = baseline_diagnostics(root, &key, dir.directory.path(), &after, deadline)?;
     Ok(format_findings(&after, &previous))
 }
 
-/// Net-new project type errors, using the committed tsconfig.json.
+/// Repository paths of the TypeScript files a check focuses on, sorted; empty checks every project.
+fn focus_scope(root: &Path, targets: Option<&[PathBuf]>) -> Vec<String> {
+    let root = resolve(root);
+    let mut focus: Vec<String> = targets
+        .into_iter()
+        .flatten()
+        .filter_map(|target| {
+            let full = if target.is_absolute() {
+                target.clone()
+            } else {
+                root.join(target)
+            };
+            let relative = full
+                .strip_prefix(&root)
+                .ok()?
+                .to_string_lossy()
+                .into_owned();
+            let suffix = crate::rules::suffix(&relative)?;
+            TYPESCRIPT_SUFFIXES
+                .contains(&suffix.as_str())
+                .then_some(relative)
+        })
+        .collect();
+    focus.sort();
+    focus.dedup();
+    focus
+}
+
+/// Net-new project type errors, using the committed tsconfig.json and the configs it reaches.
 pub fn typescript_violations(
     root: &Path,
     deadline: Deadline,
     notices: Option<&mut Vec<String>>,
     overrides: Option<&BTreeMap<String, String>>,
+    targets: Option<&[PathBuf]>,
 ) -> Result<Vec<String>, CheckError> {
-    let (compiler, base, raw, changes) = match prepare_typescript_check(root, overrides, deadline)?
-    {
-        Prepared::Ready {
-            compiler,
-            base,
-            raw,
-            changes,
-        } => (compiler, base, raw, changes),
-        Prepared::Setup(message) => return Ok(report_setup(notices, message)),
-        Prepared::Findings(findings) => return Ok(findings),
-    };
-    crate::evidence::policy("base", "tsconfig.json", Some(&raw), Some(&base));
-    let marker = typescript_state(root, &base, &raw, &changes, overrides);
+    let (compiler, base, trusted, changes) =
+        match prepare_typescript_check(root, overrides, deadline)? {
+            Prepared::Ready {
+                compiler,
+                base,
+                trusted,
+                changes,
+            } => (compiler, base, trusted, changes),
+            Prepared::Setup(message) => return Ok(report_setup(notices, message)),
+            Prepared::Findings(findings) => return Ok(findings),
+        };
+    for (name, bytes) in &trusted.files {
+        crate::evidence::policy("base", name, Some(bytes), Some(&base));
+    }
+    let focus = focus_scope(root, targets);
+    let marker = typescript_state(root, &base, &trusted, &focus, &changes, overrides);
     if overrides.is_none() && marker.is_file() {
         return Ok(vec![]);
     }
-    run_typescript_check(root, &compiler, &base, &raw, &marker, overrides, deadline)
+    let candidate = Candidate {
+        compiler: &compiler,
+        base: &base,
+        trusted: &trusted,
+        focus: &focus,
+        marker: &marker,
+    };
+    run_typescript_check(root, &candidate, overrides, deadline)
+}
+
+/// The TypeScript check's deadline: `typescript_timeout_secs`, else an explicit `LOKI_HOOK_TIMEOUT` hook
+/// deadline, else `base` capped to `default_cap` seconds.
+pub fn typescript_deadline(config: &Config, base: Deadline, default_cap: Option<f64>) -> Deadline {
+    if let Some(seconds) = crate::config::typescript_timeout_secs(config) {
+        return Deadline::after(seconds);
+    }
+    if Deadline::hook_timeout_from_env().is_some() && base.0.is_some() {
+        return base;
+    }
+    match default_cap {
+        Some(cap) => base.capped(cap),
+        None => base,
+    }
 }
 
 /// Type-check proposed TypeScript before it lands.
@@ -649,23 +1019,33 @@ pub fn preview_typescript(
     if overrides.is_empty() {
         return Ok(vec![]);
     }
+    let targets: Vec<PathBuf> = overrides.keys().map(PathBuf::from).collect();
+    let deadline = typescript_deadline(config, deadline, None);
     let mut notices = Vec::new();
-    match typescript_violations(root, deadline, Some(&mut notices), Some(&overrides)) {
+    match typescript_violations(
+        root,
+        deadline,
+        Some(&mut notices),
+        Some(&overrides),
+        Some(&targets),
+    ) {
         Err(e) if matches!(e, CheckError::Value(_)) || e.is_os() || e.is_timeout() => Ok(vec![]),
         other => other,
     }
 }
 
-/// `typescript_findings`: explicit true/false wins; by default, committed projects.
+/// `typescript_findings`: explicit true/false wins; by default, committed projects. `targets` narrows the
+/// check to the projects holding those files and the projects that reference them.
 pub fn typescript_findings(
     root: &Path,
     config: &Config,
     deadline: Deadline,
+    targets: Option<&[PathBuf]>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, CheckError> {
     if let Some(setting) = config.get("typescript_check") {
         return if setting == &Value::Bool(true) {
-            typescript_violations(root, deadline, None, None)
+            typescript_violations(root, deadline, None, None, targets)
         } else {
             Ok(vec![])
         };
@@ -674,7 +1054,7 @@ pub fn typescript_findings(
         return Ok(vec![]);
     }
     let mut notices = Vec::new();
-    let findings = match typescript_violations(root, deadline, Some(&mut notices), None) {
+    let findings = match typescript_violations(root, deadline, Some(&mut notices), None, targets) {
         Ok(findings) => findings,
         Err(e) if matches!(e, CheckError::Value(_)) || e.is_os() || e.is_timeout() => {
             notices.push(py::strip(e.message()).chars().take(300).collect());
@@ -696,9 +1076,24 @@ pub fn typescript_findings(
 #[cfg(test)]
 mod jsonc_tests {
     #[test]
-    fn commented_tsconfig_still_names_its_extends() {
-        let raw = b"{\n  // base\n  \"extends\": \"./base\", /* \"./x\" */\n  \"a\": \"//no\",\n}";
-        let names = super::typescript_extends(Some(raw)).expect("parses");
-        assert_eq!(names, ["base".to_string(), "base.json".to_string()].into());
+    fn commented_tsconfig_still_names_its_extends_and_references() {
+        let raw = b"{\n  // base\n  \"extends\": \"./base\", /* \"./x\" */\n  \"a\": \"//no\",\n  \"references\": [{\"path\": \"./packages/web\"}, {\"path\": \"./tsconfig.app.json\"},],\n}";
+        let links = super::config_links("configs", raw)
+            .expect("parses")
+            .expect("confined");
+        assert_eq!(
+            links,
+            [
+                vec!["configs/base".to_string(), "configs/base.json".to_string()],
+                vec!["configs/packages/web/tsconfig.json".to_string()],
+                vec!["configs/tsconfig.app.json".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn escaping_reference_is_refused() {
+        let raw = br#"{"references": [{"path": "../outside/tsconfig.json"}]}"#;
+        assert!(super::config_links(".", raw).expect("parses").is_err());
     }
 }
