@@ -1184,22 +1184,32 @@ fn helper_candidate_rank(file: &str, target_dir: &str) -> u8 {
     }
 }
 
-fn format_reuse_summary(mut items: Vec<String>, hint: Option<CallSiteHint>) -> String {
-    let Some(hint) = hint else {
-        return format!("loki[read] reuse: {}", items.join(", "));
+fn format_reuse_summary(items: Vec<String>, hint: Option<(usize, CallSiteHint)>) -> String {
+    const PREFIX: &str = "loki[read] reuse: ";
+    const EX_SEP: &str = " | ex: ";
+    let clean = || truncate_chars(&format!("{PREFIX}{}", items.join(", ")), MAX_LINE_CHARS);
+    let Some((owner_idx, hint)) = hint else {
+        return clean();
     };
     let suffix = format!(
-        " | ex: {}:{}: {}",
+        "{EX_SEP}{}:{}: {}",
         hint.call_file, hint.call_line, hint.snippet
     );
-    let fixed_len = "loki[read] reuse: ".chars().count() + suffix.chars().count();
-    while items.len() > 1 && fixed_len + items.join(", ").chars().count() > MAX_LINE_CHARS {
-        items.pop();
+    let prefix_len = PREFIX.chars().count();
+    let fixed_len = prefix_len + suffix.chars().count();
+    let mut kept_len = items.len();
+    while kept_len > 1 && fixed_len + items[..kept_len].join(", ").chars().count() > MAX_LINE_CHARS
+    {
+        kept_len -= 1;
     }
-    truncate_chars(
-        &format!("loki[read] reuse: {}{suffix}", items.join(", ")),
-        MAX_LINE_CHARS,
-    )
+    if owner_idx >= kept_len {
+        return clean();
+    }
+    let kept_joined = items[..kept_len].join(", ");
+    if prefix_len + kept_joined.chars().count() + EX_SEP.chars().count() >= MAX_LINE_CHARS {
+        return clean();
+    }
+    truncate_chars(&format!("{PREFIX}{kept_joined}{suffix}"), MAX_LINE_CHARS)
 }
 
 fn reuse_summary(root: &Path, relative: &str, lang: &str) -> Option<String> {
@@ -1228,9 +1238,13 @@ fn reuse_summary(root: &Path, relative: &str, lang: &str) -> Option<String> {
     candidates.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
     candidates.truncate(4);
 
-    let hint = candidates.iter().find_map(|(_, file, name)| {
-        find_real_call_site_excluding(root, name, file, lang, Some(relative))
-    });
+    let hint = candidates
+        .iter()
+        .enumerate()
+        .find_map(|(idx, (_, file, name))| {
+            find_real_call_site_excluding(root, name, file, lang, Some(relative))
+                .map(|found| (idx, found))
+        });
     let items: Vec<String> = candidates
         .into_iter()
         .map(|(_, file, name)| format!("{name} ({file})"))
@@ -1707,5 +1721,70 @@ mod tests {
         let ts_hint = find_real_call_site(root, "formatOrder", "web/helpers.ts", "js")
             .expect("should accept imported ts namespace qualifier");
         assert_eq!(ts_hint.call_file, "web/b_consumer.ts");
+    }
+
+    #[test]
+    fn format_reuse_summary_drops_orphaned_hint_when_owner_is_trimmed() {
+        let items = vec![
+            "Context (datasette/views/__init__.py)".to_string(),
+            "ContextField (datasette/views/__init__.py)".to_string(),
+            "alternate_url_json_field (datasette/views/__init__.py)".to_string(),
+            "from_extra (datasette/views/__init__.py)".to_string(),
+        ];
+        let hint = CallSiteHint {
+            symbol: "alternate_url_json_field".to_string(),
+            def_file: "datasette/views/__init__.py".to_string(),
+            call_file: "datasette/views/special.py".to_string(),
+            call_line: 68,
+            snippet: "alternate_url_json: str = alternate_url_json_field()".to_string(),
+        };
+
+        let line = format_reuse_summary(items, Some((2, hint)));
+        assert!(
+            line.chars().count() <= MAX_LINE_CHARS,
+            "line exceeded MAX_LINE_CHARS: {line}"
+        );
+        assert!(
+            !line.contains("ex:"),
+            "must not emit orphaned ex: hint when candidate 2 is trimmed: {line}"
+        );
+        assert!(
+            line.contains("Context (datasette/views/__init__.py)")
+                && line.contains("alternate_url_json_field (datasette/views/__init__.py)"),
+            "clean fallback should keep full reuse list that fits without suffix: {line}"
+        );
+    }
+
+    #[test]
+    fn format_reuse_summary_keeps_hint_for_kept_candidate_within_budget() {
+        let items = vec![
+            "toError (src/compose.ts)".to_string(),
+            "Context (src/context.ts)".to_string(),
+            "TEXT_PLAIN (src/context.ts)".to_string(),
+            "HTTPException (src/http-exception.ts)".to_string(),
+        ];
+        let hint = CallSiteHint {
+            symbol: "toError".to_string(),
+            def_file: "src/compose.ts".to_string(),
+            call_file: "src/helper/handler/compose-handlers.ts".to_string(),
+            call_line: 81,
+            snippet: "c.error = toError(err)".to_string(),
+        };
+
+        let line = format_reuse_summary(items, Some((0, hint)));
+        assert!(
+            line.chars().count() <= MAX_LINE_CHARS,
+            "line exceeded MAX_LINE_CHARS: {line}"
+        );
+        assert!(
+            line.contains("toError (src/compose.ts)"),
+            "kept candidate 0 must remain on line: {line}"
+        );
+        assert!(
+            line.contains(
+                " | ex: src/helper/handler/compose-handlers.ts:81: c.error = toError(err)"
+            ),
+            "hint for kept candidate 0 must be emitted: {line}"
+        );
     }
 }

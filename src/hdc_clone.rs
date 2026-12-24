@@ -330,7 +330,6 @@ const EXCLUDED_HELPER_DIRS: &[&str] = &[
     "node_modules",
     "dist",
     "build",
-    "static",
     "fixtures",
     "testdata",
 ];
@@ -1973,5 +1972,84 @@ def parse_byte_range(header, max_bytes):
             "oversized file must be skipped: {py_only:?}"
         );
         assert_eq!(py_only[0].file, "src/helpers.py");
+    }
+
+    #[test]
+    fn static_js_helper_is_indexed_and_flagged_while_minified_is_excluded() {
+        let create_token_js = r#"(() => {
+  function makeElement(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (text !== undefined) {
+      node.textContent = text;
+    }
+    return node;
+  }
+})();
+"#;
+        let api_explorer_js = r#"(() => {
+  function makeElement(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) {
+      el.className = className;
+    }
+    if (text !== undefined) {
+      el.textContent = text;
+    }
+    return el;
+  }
+})();
+"#;
+        let helpers = index_helper_sketches(&[
+            (
+                "datasette/static/create-token.js".into(),
+                create_token_js.into(),
+            ),
+            ("static/vendor.min.js".into(), create_token_js.into()),
+        ]);
+        assert!(
+            helpers.iter().any(|h| {
+                h.file == "datasette/static/create-token.js" && h.name == "makeElement"
+            }),
+            "static JS helper makeElement must be eligible and indexed: {helpers:?}"
+        );
+        assert!(
+            !helpers.iter().any(|h| h.file == "static/vendor.min.js"),
+            "minified static/vendor.min.js must remain excluded: {helpers:?}"
+        );
+
+        let full_hits = find_inline_reinventions(
+            "datasette/static/api-explorer.js",
+            api_explorer_js,
+            &helpers,
+        );
+        assert_eq!(
+            full_hits.len(),
+            1,
+            "duplicate makeElement must be flagged by find_inline_reinventions: {full_hits:?}"
+        );
+        assert_eq!(full_hits[0].target_fn, "makeElement");
+        assert_eq!(full_hits[0].helper_name, "makeElement");
+        assert_eq!(full_hits[0].helper_file, "datasette/static/create-token.js");
+
+        let diff_hits = find_inline_reinventions_for_diff(
+            "datasette/static/api-explorer.js",
+            Some(
+                "(() => {
+  function init() { return 1; }
+})();
+",
+            ),
+            api_explorer_js,
+            &helpers,
+        );
+        assert_eq!(
+            diff_hits.len(),
+            1,
+            "duplicate makeElement must be flagged by find_inline_reinventions_for_diff: {diff_hits:?}"
+        );
+        assert_eq!(diff_hits[0].helper_name, "makeElement");
     }
 }
