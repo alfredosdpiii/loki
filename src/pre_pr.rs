@@ -12,7 +12,7 @@ use crate::git::git_output;
 use crate::proc::Deadline;
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -370,16 +370,103 @@ fn extract_added_routes(diff_u0: &str) -> BTreeSet<String> {
     routes
 }
 
+const MAX_DOCS_CORPUS_FILES: usize = 60;
+const MAX_DOC_FILE_BYTES: u64 = 256 * 1024;
+
+fn is_priority_doc_name(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        "config",
+        "setting",
+        "option",
+        "env",
+        "deploy",
+        "reference",
+        "index",
+        "changelog",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn push_dir_doc_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ok_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "rst" | "md" | "mdx" | "txt"
+                )
+            });
+        if path.is_file()
+            && ok_ext
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.len() <= MAX_DOC_FILE_BYTES)
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_bounded_docs_paths(root: &Path) -> Vec<std::path::PathBuf> {
+    let docs_dir = root.join("docs");
+    let Ok(entries) = std::fs::read_dir(&docs_dir) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    push_dir_doc_files(&docs_dir, &mut paths);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let dir_name = name.to_string_lossy();
+        if path.is_dir()
+            && !dir_name.starts_with('.')
+            && dir_name != "_build"
+            && dir_name != "build"
+        {
+            push_dir_doc_files(&path, &mut paths);
+        }
+    }
+    paths.sort_by(|a, b| {
+        u8::from(!is_priority_doc_name(a))
+            .cmp(&u8::from(!is_priority_doc_name(b)))
+            .then_with(|| a.cmp(b))
+    });
+    paths.truncate(MAX_DOCS_CORPUS_FILES);
+    paths
+}
+
 fn read_doc_and_deploy_corpus(root: &Path) -> String {
     let mut corpus = String::new();
     for rel in [
         "README.md",
+        "README.rst",
         ".env.example",
         "docs/CHANGELOG-API.md",
         "docker-compose.yml",
         "docker-compose.yaml",
     ] {
         if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
+            corpus.push_str(&text);
+            corpus.push('\n');
+        }
+    }
+    for path in collect_bounded_docs_paths(root) {
+        if path.file_name().and_then(|n| n.to_str()) == Some("CHANGELOG-API.md") {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(path) {
             corpus.push_str(&text);
             corpus.push('\n');
         }
@@ -669,11 +756,19 @@ fn is_config_schema_path(path: &str) -> bool {
         || lower.ends_with(".yml")
         || lower.ends_with(".json")
         || lower.ends_with(".md")
+        || lower.ends_with(".rst")
+        || lower.ends_with(".mdx")
+        || lower.ends_with(".adoc")
         || lower.ends_with(".lock")
 }
 
 fn read_config_schema_corpus(root: &Path, doc_corpus: &str) -> Option<String> {
-    let mut found = false;
+    let mut found = root.join("README.rst").is_file()
+        || collect_bounded_docs_paths(root).iter().any(|p| {
+            p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                matches!(ext.to_ascii_lowercase().as_str(), "rst" | "md" | "mdx")
+            })
+        });
     let mut corpus = doc_corpus.to_string();
     for rel in CONFIG_SCHEMA_FILES {
         if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
@@ -1275,6 +1370,25 @@ where
     filter_net_new_structural(after_notes, run_before(before_text))
 }
 
+pub(crate) fn has_inline_candidate_fn(before: Option<&str>, after: &str) -> bool {
+    let unchanged: HashSet<(String, String)> = before
+        .map(|prev| {
+            let lines = crate::py::splitlines(prev, false);
+            crate::shape::extract_function_bodies(&lines)
+                .into_iter()
+                .map(|(shape, body)| (shape.name, body.join("\n")))
+                .collect()
+        })
+        .unwrap_or_default();
+    let after_lines = crate::py::splitlines(after, false);
+    crate::shape::extract_function_bodies(&after_lines)
+        .into_iter()
+        .any(|(shape, body)| {
+            body.len() >= crate::hdc_clone::INLINE_WINDOW_MIN_LINES
+                && !unchanged.contains(&(shape.name, body.join("\n")))
+        })
+}
+
 pub(crate) fn net_new_inline_reinventions(
     rel: &str,
     before: Option<&str>,
@@ -1284,19 +1398,20 @@ pub(crate) fn net_new_inline_reinventions(
     if helpers.is_empty() {
         return Vec::new();
     }
-    net_new_structural(
-        before,
-        crate::hdc_clone::format_inline_reinvention_advisories(
-            rel,
-            &crate::hdc_clone::find_inline_reinventions(rel, after, helpers),
-        ),
-        |prev| {
-            crate::hdc_clone::format_inline_reinvention_advisories(
-                rel,
-                &crate::hdc_clone::find_inline_reinventions(rel, prev, helpers),
-            )
-        },
-    )
+    let after_hits =
+        crate::hdc_clone::find_inline_reinventions_for_diff(rel, before, after, helpers);
+    if after_hits.is_empty() {
+        return Vec::new();
+    }
+    let after_notes = crate::hdc_clone::format_inline_reinvention_advisories(rel, &after_hits);
+    let Some(prev) = before else {
+        return after_notes;
+    };
+    let before_notes = crate::hdc_clone::format_inline_reinvention_advisories(
+        rel,
+        &crate::hdc_clone::find_inline_reinventions(rel, prev, helpers),
+    );
+    filter_net_new_structural(after_notes, before_notes)
 }
 
 pub(crate) fn changed_loc_by_file(numstat: &str) -> BTreeMap<String, usize> {
@@ -1542,7 +1657,11 @@ pub(crate) fn collect_sibling_deviations(
 ) -> Vec<String> {
     let allowlist = crate::config::sibling_allowlist(cfg)
         .unwrap_or_else(|_| crate::conventions::SiblingAllowlist::with_defaults());
-    let base_sources = crate::conventions::load_sources_at_rev(root, base);
+    let base_sources =
+        crate::conventions::load_sources_at_rev_for_touched(root, base, changed_files);
+    if base_sources.is_empty() {
+        return Vec::new();
+    }
     let invariants =
         crate::conventions::mine_sibling_invariants_with_allowlist(&base_sources, &allowlist);
     if invariants.is_empty() {
@@ -1611,7 +1730,25 @@ fn check_structural_and_hygiene_gates(
         let base_texts = crate::git::texts_at(root, base, &rel_refs, deadline).unwrap_or_default();
         let loc_map = changed_loc_by_file(numstat);
         let test_refs = collect_test_refs(root);
-        let head_helpers = crate::hdc_clone::load_head_helper_sketches(root, "");
+        let needed_langs: Vec<crate::event_lex::Lang> = prod_sources
+            .iter()
+            .filter_map(|rel| {
+                let lang = crate::event_lex::Lang::from_path(rel)?;
+                let after = std::fs::read_to_string(root.join(rel)).ok()?;
+                let before = base_texts
+                    .get(rel)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty());
+                has_inline_candidate_fn(before, &after).then_some(lang)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let head_helpers = if needed_langs.is_empty() {
+            Vec::new()
+        } else {
+            crate::hdc_clone::load_head_helper_sketches_for_langs(root, "", &needed_langs)
+        };
         let ctx = FileStructuralContext {
             root,
             test_refs: &test_refs,

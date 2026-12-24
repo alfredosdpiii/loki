@@ -721,6 +721,65 @@ fn is_registry_filename(path: &str) -> bool {
         || stem.ends_with("_routes")
 }
 
+fn is_rust_bin_root(path: &str) -> bool {
+    let norm = normalize_rel_path(path);
+    if norm == "main.rs" || norm == "src/main.rs" || norm.ends_with("/src/main.rs") {
+        return true;
+    }
+    if !norm.ends_with(".rs") {
+        return false;
+    }
+    let parent = parent_dir_prefix(&norm);
+    parent == "src/bin" || parent.ends_with("/src/bin")
+}
+
+fn is_alternate_module_registry(family: &SiblingGroupKey, candidate_path: &str) -> bool {
+    let norm = normalize_rel_path(candidate_path);
+    let parent = parent_dir_prefix(&norm);
+    let dir = if family.dir_prefix.is_empty() {
+        "."
+    } else {
+        family.dir_prefix.as_str()
+    };
+    let same_dir = parent == dir;
+    let name = Path::new(&norm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let in_bin_subdir = (dir == "." && parent == "bin") || parent.strip_prefix(dir) == Some("/bin");
+    match family.lang {
+        LANG_RUST => {
+            (same_dir && matches!(name.as_str(), "lib.rs" | "main.rs" | "mod.rs"))
+                || (norm.ends_with(".rs")
+                    && in_bin_subdir
+                    && (dir == "." || dir == "src" || dir.ends_with("/src")))
+        }
+        LANG_PYTHON => {
+            same_dir
+                && matches!(
+                    name.as_str(),
+                    "__init__.py" | "__main__.py" | "main.py" | "cli.py" | "app.py"
+                )
+        }
+        LANG_TYPESCRIPT | LANG_JAVASCRIPT => {
+            matches!(
+                lang_for_path(&norm),
+                Some(LANG_TYPESCRIPT | LANG_JAVASCRIPT)
+            ) && (in_bin_subdir
+                || (same_dir
+                    && matches!(
+                        file_stem_str(&norm).to_ascii_lowercase().as_str(),
+                        "index" | "main" | "cli"
+                    )))
+        }
+        LANG_GO => {
+            name == "main.go" && (same_dir || norm.starts_with("cmd/") || norm.contains("/cmd/"))
+        }
+        _ => false,
+    }
+}
+
 fn is_service_dir(dir_prefix: &str) -> bool {
     dir_prefix.split('/').any(|seg| {
         matches!(
@@ -950,8 +1009,8 @@ fn build_py_route(lines: &[&str], idx: usize, dir_prefix: &str) -> Option<RouteU
 
 fn build_js_route(lines: &[&str], idx: usize, dir_prefix: &str) -> Option<RouteUnit> {
     let mut auth_markers = BTreeSet::new();
-    collect_body_auth_calls(&collect_brace_body(lines, idx), &mut auth_markers);
     if let Some(cap) = JS_ROUTE_RE.as_ref().and_then(|re| re.captures(lines[idx])) {
+        collect_body_auth_calls(&collect_brace_body(lines, idx), &mut auth_markers);
         let route_path = cap[1].to_string();
         let after = cap.get(0).map_or("", |m| &lines[idx][m.end()..]);
         collect_arg_auth_markers(after, &mut auth_markers);
@@ -974,6 +1033,7 @@ fn build_js_route(lines: &[&str], idx: usize, dir_prefix: &str) -> Option<RouteU
         });
     }
     let raw = &NEST_ROUTE_RE.as_ref()?.captures(lines[idx])?[1];
+    collect_body_auth_calls(&collect_brace_body(lines, idx), &mut auth_markers);
     let route_path = if raw.is_empty() {
         "/".to_string()
     } else {
@@ -1080,7 +1140,46 @@ fn build_go_route(lines: &[&str], idx: usize, dir_prefix: &str) -> Option<RouteU
     })
 }
 
+fn has_route_hint(lang: &'static str, source: &str) -> bool {
+    match lang {
+        LANG_PYTHON => source.contains('@'),
+        LANG_TYPESCRIPT | LANG_JAVASCRIPT => [
+            ".get(", ".post(", ".put(", ".patch(", ".delete(", ".all(", "@Get(", "@Post(", "@Put(",
+            "@Patch(", "@Delete(",
+        ]
+        .iter()
+        .any(|tok| source.contains(tok)),
+        LANG_RUST => {
+            source.contains(".route(")
+                || (source.contains("#[")
+                    && ["get(", "post(", "put(", "patch(", "delete(", "route("]
+                        .iter()
+                        .any(|tok| source.contains(tok)))
+        }
+        LANG_GO => [
+            ".GET(",
+            ".POST(",
+            ".PUT(",
+            ".PATCH(",
+            ".DELETE(",
+            ".Get(",
+            ".Post(",
+            ".Put(",
+            ".Patch(",
+            ".Delete(",
+            ".HandleFunc(",
+            ".Handle(",
+        ]
+        .iter()
+        .any(|tok| source.contains(tok)),
+        _ => false,
+    }
+}
+
 fn extract_routes(path: &str, lang: &'static str, source: &str) -> Vec<RouteUnit> {
+    if !has_route_hint(lang, source) {
+        return Vec::new();
+    }
     let lines: Vec<&str> = source.lines().collect();
     let dir_prefix = parent_dir_prefix(path);
     let builder: fn(&[&str], usize, &str) -> Option<RouteUnit> = match lang {
@@ -1096,6 +1195,21 @@ fn extract_routes(path: &str, lang: &'static str, source: &str) -> Vec<RouteUnit
 }
 
 fn extract_config_wiring_markers(source: &str) -> BTreeSet<String> {
+    let has_hint = [
+        "_config",
+        "_settings",
+        "_telemetry",
+        "_tracing",
+        "_logging",
+        "register_metrics",
+        "AppConfig",
+        "Config::from_env",
+    ]
+    .iter()
+    .any(|tok| source.contains(tok));
+    if !has_hint {
+        return BTreeSet::new();
+    }
     let Some(re) = CONFIG_WIRING_MARKER_RE.as_ref() else {
         return BTreeSet::new();
     };
@@ -1204,35 +1318,134 @@ fn mine_majority_markers(
         .collect()
 }
 
+struct RegistryIndex<'a> {
+    norm_path: String,
+    lang: &'static str,
+    dir_prefix: String,
+    is_registry: bool,
+    content: &'a str,
+    word_counts: HashMap<&'a str, usize>,
+}
+
+impl<'a> RegistryIndex<'a> {
+    fn from_file(
+        norm_path: String,
+        lang: &'static str,
+        is_registry: bool,
+        content: &'a str,
+    ) -> Self {
+        let dir_prefix = parent_dir_prefix(&norm_path);
+        let word_counts = count_ident_words(content);
+        Self {
+            norm_path,
+            lang,
+            dir_prefix,
+            is_registry,
+            content,
+            word_counts,
+        }
+    }
+
+    fn symbol_count(&self, sym: &str) -> usize {
+        if sym.is_empty() {
+            return 0;
+        }
+        if sym.bytes().all(is_ident_byte) {
+            self.word_counts.get(sym).copied().unwrap_or(0)
+        } else {
+            word_occurrences(self.content, sym)
+        }
+    }
+}
+
+fn count_ident_words(text: &str) -> HashMap<&str, usize> {
+    let bytes = text.as_bytes();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            *counts.entry(&text[start..i]).or_insert(0) += 1;
+        } else {
+            i += 1;
+        }
+    }
+    counts
+}
+
+fn build_registry_index(files: &[(String, String)]) -> Vec<RegistryIndex<'_>> {
+    files
+        .iter()
+        .filter_map(|(raw_path, content)| {
+            let norm = normalize_rel_path(raw_path);
+            let lang = lang_for_path(&norm)?;
+            let is_registry = is_registry_filename(&norm);
+            (is_registry || is_rust_bin_root(&norm))
+                .then(|| RegistryIndex::from_file(norm, lang, is_registry, content))
+        })
+        .collect()
+}
+
+fn score_registry_candidate(
+    family: &SiblingGroupKey,
+    members: &[(String, String)],
+    entry: &RegistryIndex<'_>,
+) -> Option<(String, usize, (u8, usize))> {
+    let matched = members
+        .iter()
+        .filter(|(f, sym)| entry.symbol_count(sym) >= if f == &entry.norm_path { 2 } else { 1 })
+        .count();
+    ((matched as f64 / members.len() as f64) >= MIN_CONVENTION_SUPPORT).then(|| {
+        let rank = (
+            u8::from(entry.dir_prefix != family.dir_prefix),
+            entry.norm_path.len(),
+        );
+        (entry.norm_path.clone(), matched, rank)
+    })
+}
+
+fn score_self_registry(
+    family: &SiblingGroupKey,
+    members: &[(String, String)],
+    files: &[(String, String)],
+) -> Option<(String, usize, (u8, usize))> {
+    let first_file = &members.first()?.0;
+    if is_registry_filename(first_file) || !members.iter().all(|(f, _)| f == first_file) {
+        return None;
+    }
+    let (_, content) = files
+        .iter()
+        .find(|(raw, _)| normalize_rel_path(raw) == *first_file)?;
+    let single = RegistryIndex::from_file(first_file.clone(), family.lang, false, content);
+    score_registry_candidate(family, members, &single)
+}
+
 fn best_registry_match(
     family: &SiblingGroupKey,
     members: &[(String, String)],
     files: &[(String, String)],
+    registry_index: &[RegistryIndex<'_>],
 ) -> Option<(String, usize)> {
     let allow_same = family.family != SiblingFamilyKind::ModuleFile;
-    files
+    let indexed_best = registry_index
         .iter()
-        .filter_map(|(raw_reg, content)| {
-            let reg = normalize_rel_path(raw_reg);
-            if lang_for_path(&reg) != Some(family.lang)
-                || (!is_registry_filename(&reg)
-                    && !(allow_same && members.iter().all(|(f, _)| f == &reg)))
-                || (!allow_same && members.iter().any(|(f, _)| f == &reg))
-            {
-                return None;
-            }
-            let matched = members
-                .iter()
-                .filter(|(f, sym)| word_occurrences(content, sym) >= if f == &reg { 2 } else { 1 })
-                .count();
-            ((matched as f64 / members.len() as f64) >= MIN_CONVENTION_SUPPORT).then(|| {
-                let rank = (
-                    u8::from(parent_dir_prefix(&reg) != family.dir_prefix),
-                    reg.len(),
-                );
-                (reg, matched, rank)
-            })
+        .filter(|entry| {
+            entry.lang == family.lang
+                && entry.is_registry
+                && (allow_same || !members.iter().any(|(f, _)| f == &entry.norm_path))
         })
+        .filter_map(|entry| score_registry_candidate(family, members, entry))
+        .max_by(|(_, ma, da), (_, mb, db)| ma.cmp(mb).then_with(|| db.cmp(da)));
+    let self_best = allow_same
+        .then(|| score_self_registry(family, members, files))
+        .flatten();
+    [indexed_best, self_best]
+        .into_iter()
+        .flatten()
         .max_by(|(_, ma, da), (_, mb, db)| ma.cmp(mb).then_with(|| db.cmp(da)))
         .map(|(reg, matched, _)| (reg, matched))
 }
@@ -1281,10 +1494,28 @@ impl CollectedGroups {
         lang: &'static str,
         allowlist: &SiblingAllowlist,
     ) {
-        for (family, re) in [
-            (SiblingFamilyKind::CommandHandler, CMD_DEF_RE.as_ref()),
-            (SiblingFamilyKind::ClassDefinition, CLASS_DEF_RE.as_ref()),
+        let has_cmd_hint = entry.1.contains("cmd_")
+            || entry.1.contains("cmd")
+            || entry.1.contains("Cmd")
+            || entry.1.contains("Command")
+            || entry.1.contains("_command");
+        let has_class_hint =
+            entry.1.contains("struct") || entry.1.contains("class") || entry.1.contains("type");
+        for (family, re, should_scan) in [
+            (
+                SiblingFamilyKind::CommandHandler,
+                CMD_DEF_RE.as_ref(),
+                has_cmd_hint,
+            ),
+            (
+                SiblingFamilyKind::ClassDefinition,
+                CLASS_DEF_RE.as_ref(),
+                has_class_hint,
+            ),
         ] {
+            if !should_scan {
+                continue;
+            }
             for unit in extract_named_units(entry.0, entry.1, re, false)
                 .into_iter()
                 .filter(|u| {
@@ -1324,7 +1555,11 @@ impl CollectedGroups {
         lang: &'static str,
         allowlist: &SiblingAllowlist,
     ) {
-        if !is_service_dir(&parent_dir_prefix(entry.0)) {
+        if !is_service_dir(&parent_dir_prefix(entry.0))
+            || (!entry.1.contains("handle_")
+                && !entry.1.contains("process_")
+                && !entry.1.contains("execute_"))
+        {
             return;
         }
         let svcs = extract_named_units(entry.0, entry.1, SERVICE_DEF_RE.as_ref(), true)
@@ -1377,11 +1612,14 @@ pub fn mine_sibling_invariants_with_allowlist(
         KIND_CONFIG_WIRING,
         "wire",
     ));
+    let registry_index = build_registry_index(files);
     for (family, members) in groups.registrations {
         if members.len() < MIN_CONVENTION_SAMPLES {
             continue;
         }
-        let Some((reg_path, matched)) = best_registry_match(&family, &members, files) else {
+        let Some((reg_path, matched)) =
+            best_registry_match(&family, &members, files, &registry_index)
+        else {
             continue;
         };
         let total = members.len();
@@ -1496,7 +1734,13 @@ impl CheckCtx<'_> {
                 || normalize_rel_path(&inv.marker) == self.path
                 || self
                     .file_text(&inv.marker)
-                    .is_none_or(|c| word_occurrences(c, &stem) > 0);
+                    .is_none_or(|c| word_occurrences(c, &stem) > 0)
+                || self.all_files.iter().any(|(raw_path, content)| {
+                    let norm = normalize_rel_path(raw_path);
+                    norm != self.path
+                        && is_alternate_module_registry(&inv.family, &norm)
+                        && word_occurrences(content, &stem) > 0
+                });
             if skip {
                 return Vec::new();
             }
@@ -1680,6 +1924,155 @@ pub fn load_sources_at_rev(root: &Path, rev: &str) -> Vec<(String, String)> {
 /// Loads committed `HEAD` tracked sources so working-tree edits cannot dilute `>= 95%` support.
 pub fn load_head_tracked_sources(root: &Path) -> Vec<(String, String)> {
     load_sources_at_rev(root, "HEAD")
+}
+
+fn record_porcelain_line(
+    line: &str,
+    dirty_head: &mut BTreeSet<String>,
+    removed_from_head: &mut BTreeSet<String>,
+) {
+    let Some((status, raw_rest)) = line.as_bytes().get(..2).zip(line.get(3..)) else {
+        return;
+    };
+    let rest = raw_rest.trim().trim_matches('"');
+    if matches!(status[0], b'R' | b'C') || matches!(status[1], b'R' | b'C') {
+        if let Some((old_p, new_p)) = rest.split_once(" -> ") {
+            let old_norm = normalize_rel_path(old_p.trim_matches('"'));
+            let new_norm = normalize_rel_path(new_p.trim_matches('"'));
+            if lang_for_path(&old_norm).is_some() {
+                dirty_head.insert(old_norm);
+            }
+            if lang_for_path(&new_norm).is_some() {
+                removed_from_head.insert(new_norm);
+            }
+        }
+        return;
+    }
+    let norm = normalize_rel_path(rest);
+    if lang_for_path(&norm).is_none() {
+        return;
+    }
+    if status[0] == b'A' {
+        removed_from_head.insert(norm);
+    } else {
+        dirty_head.insert(norm);
+    }
+}
+
+/// Loads `HEAD` tracked sources while reusing already-read working-tree files for clean paths.
+pub fn load_head_sources_reusing_working(
+    root: &Path,
+    working: &[(String, String)],
+) -> Vec<(String, String)> {
+    let deadline = Deadline::after(4.0);
+    let Ok(raw) = git_output(
+        root,
+        &["status", "--porcelain", "--untracked-files=no"],
+        deadline,
+        None,
+    ) else {
+        return load_head_tracked_sources(root);
+    };
+    let mut dirty_head = BTreeSet::new();
+    let mut removed_from_head = BTreeSet::new();
+    for line in String::from_utf8_lossy(&raw).lines() {
+        record_porcelain_line(line, &mut dirty_head, &mut removed_from_head);
+    }
+    if dirty_head.is_empty() && removed_from_head.is_empty() {
+        return working.to_vec();
+    }
+    let mut by_path: BTreeMap<String, String> = working
+        .iter()
+        .map(|(p, c)| (normalize_rel_path(p), c.clone()))
+        .collect();
+    for added in &removed_from_head {
+        by_path.remove(added);
+    }
+    if !dirty_head.is_empty() {
+        let refs: Vec<&str> = dirty_head.iter().map(String::as_str).collect();
+        let Ok(mut blobs) = crate::git::texts_at(root, "HEAD", &refs, deadline) else {
+            return load_head_tracked_sources(root);
+        };
+        for path in dirty_head {
+            if let Some(content) = blobs.remove(&path) {
+                by_path.insert(path, content);
+            } else {
+                by_path.remove(&path);
+            }
+        }
+    }
+    by_path.into_iter().collect()
+}
+
+fn is_scoped_rev_path(
+    rel: &str,
+    touched_dirs: &HashSet<(String, &'static str)>,
+    touched_langs: &HashSet<&'static str>,
+) -> bool {
+    let norm = normalize_rel_path(rel);
+    let Some(lang) = lang_for_path(&norm) else {
+        return false;
+    };
+    if touched_dirs.contains(&(parent_dir_prefix(&norm), lang)) {
+        return true;
+    }
+    if !touched_langs.contains(lang) {
+        return false;
+    }
+    let name = Path::new(&norm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    is_registry_filename(&norm)
+        || is_rust_bin_root(&norm)
+        || matches!(name, "__main__.py" | "main.go")
+}
+
+/// Loads tracked source files at `rev` scoped to directories touched by `changed_files` plus registries.
+pub fn load_sources_at_rev_for_touched(
+    root: &Path,
+    rev: &str,
+    changed_files: &[String],
+) -> Vec<(String, String)> {
+    let touched_dirs: HashSet<(String, &'static str)> = changed_files
+        .iter()
+        .filter_map(|rel| {
+            let norm = normalize_rel_path(rel);
+            (!crate::testgate::is_test_path(&norm))
+                .then(|| lang_for_path(&norm).map(|lang| (parent_dir_prefix(&norm), lang)))
+                .flatten()
+        })
+        .collect();
+    if touched_dirs.is_empty() {
+        return Vec::new();
+    }
+    let touched_langs: HashSet<&'static str> = touched_dirs.iter().map(|(_, lang)| *lang).collect();
+    let deadline = Deadline::after(4.0);
+    let Ok(raw) = git_output(root, &["ls-tree", "-r", "--name-only", rev], deadline, None) else {
+        return load_tracked_sources(root)
+            .into_iter()
+            .filter(|(p, _)| is_scoped_rev_path(p, &touched_dirs, &touched_langs))
+            .collect();
+    };
+    let paths: Vec<String> = String::from_utf8_lossy(&raw)
+        .lines()
+        .filter(|rel| is_scoped_rev_path(rel, &touched_dirs, &touched_langs))
+        .take(MAX_CONVENTION_FILES)
+        .map(String::from)
+        .collect();
+    let rel_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    if rel_refs.is_empty() {
+        return Vec::new();
+    }
+    crate::git::texts_at(root, rev, &rel_refs, deadline)
+        .map(|blobs| {
+            blobs
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Overlays current working-tree file contents onto `base_sources` for changed/added files.

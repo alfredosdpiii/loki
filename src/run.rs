@@ -358,8 +358,11 @@ fn collect_file_hygiene(
         crate::hdc_clone::find_hdc_clones(rel, after),
         |prev| crate::hdc_clone::find_hdc_clones(rel, prev),
     ));
-    if !crate::testgate::is_test_path(rel) {
-        let helpers = crate::hdc_clone::load_head_helper_sketches(root, rel);
+    if !crate::testgate::is_test_path(rel)
+        && let Some(lang) = crate::event_lex::Lang::from_path(rel)
+        && crate::pre_pr::has_inline_candidate_fn(before, after)
+    {
+        let helpers = crate::hdc_clone::load_head_helper_sketches_for_langs(root, rel, &[lang]);
         warnings.extend(crate::pre_pr::net_new_inline_reinventions(
             rel, before, after, &helpers,
         ));

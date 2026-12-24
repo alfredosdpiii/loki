@@ -427,6 +427,585 @@ fn is_def_keyword(word: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone)]
+struct ModuleIdentity {
+    segments: Vec<String>,
+    stem: String,
+    def_dir: String,
+    is_package_index: bool,
+}
+
+impl ModuleIdentity {
+    fn from_path(def_file: &str) -> Self {
+        let norm = def_file.replace('\\', "/");
+        let norm = norm.trim_start_matches("./");
+        let def_dir = parent_dir(norm).to_string();
+        let file_name = norm.rsplit('/').next().unwrap_or(norm);
+        let file_stem = file_name
+            .rsplit_once('.')
+            .map_or(file_name, |(stem, _)| stem);
+        let is_package_index = matches!(file_stem, "__init__" | "mod" | "lib" | "index");
+        let mut segments: Vec<String> = def_dir
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if (!is_package_index || segments.is_empty()) && !file_stem.is_empty() {
+            segments.push(file_stem.to_string());
+        }
+        let stem = segments.last().cloned().unwrap_or_default();
+        Self {
+            segments,
+            stem,
+            def_dir,
+            is_package_index,
+        }
+    }
+
+    fn rust_module_segments(&self) -> &[String] {
+        let start = self
+            .segments
+            .iter()
+            .rposition(|s| s == "src")
+            .map_or(0, |idx| idx + 1);
+        &self.segments[start..]
+    }
+
+    fn matches_segments(&self, imp: &[String], lang: &str) -> bool {
+        if lang == "rust" {
+            let rs = self.rust_module_segments();
+            if rs.is_empty() {
+                return self.is_package_index && imp.is_empty();
+            }
+            return !imp.is_empty() && (imp == rs || (imp.len() >= 2 && rs.ends_with(imp)));
+        }
+        if imp.is_empty() {
+            return false;
+        }
+        if imp == self.segments.as_slice() {
+            return true;
+        }
+        let stripped = self
+            .segments
+            .first()
+            .is_some_and(|s| matches!(s.as_str(), "src" | "lib" | "app" | "python"))
+            .then(|| &self.segments[1..]);
+        stripped == Some(imp) || (imp.len() >= 2 && self.segments.ends_with(imp))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ImportInfo {
+    directly_imports_symbol: bool,
+    imports_symbol_from_foreign: bool,
+    module_aliases: BTreeSet<String>,
+    defines_symbol_locally: bool,
+}
+
+impl ImportInfo {
+    fn tier(&self) -> u8 {
+        if self.directly_imports_symbol {
+            0
+        } else if !self.module_aliases.is_empty() {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallQualifier<'a> {
+    Bare,
+    Qualified(&'a str),
+    UnknownQualified,
+}
+
+fn split_alias(item: &str) -> (&str, &str) {
+    if let Some((orig, alias)) = item.split_once(" as ") {
+        (orig.trim(), alias.trim())
+    } else {
+        let trimmed = item.trim();
+        (trimmed, trimmed)
+    }
+}
+
+fn split_nonempty_segments(path: &str, sep: char) -> Vec<String> {
+    path.split(sep)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn resolve_py_spec(spec: &str, call_dir: &str) -> Option<Vec<String>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dots = trimmed.bytes().take_while(|&b| b == b'.').count();
+    let tail = split_nonempty_segments(&trimmed[dots..], '.');
+    if dots == 0 {
+        return Some(tail);
+    }
+    let mut segs = split_nonempty_segments(call_dir, '/');
+    let up = dots - 1;
+    if up > segs.len() {
+        return None;
+    }
+    segs.truncate(segs.len() - up);
+    segs.extend(tail);
+    Some(segs)
+}
+
+fn record_py_from_entry(
+    entry: &str,
+    symbol: &str,
+    matches_def: bool,
+    resolved: Option<&[String]>,
+    def_mod: &ModuleIdentity,
+    info: &mut ImportInfo,
+) {
+    if entry == "*" {
+        info.directly_imports_symbol |= matches_def;
+        return;
+    }
+    let (orig, local) = split_alias(entry);
+    if matches_def {
+        info.directly_imports_symbol |= orig == symbol && local == symbol;
+        return;
+    }
+    let imports_module = resolved.is_some_and(|base| {
+        let mut full = base.to_vec();
+        full.push(orig.to_string());
+        def_mod.matches_segments(&full, "python")
+    });
+    if imports_module {
+        info.module_aliases.insert(local.to_string());
+    } else if local == symbol {
+        info.imports_symbol_from_foreign = true;
+    }
+}
+
+fn parse_py_from_import(
+    stmt: &str,
+    symbol: &str,
+    def_mod: &ModuleIdentity,
+    call_dir: &str,
+    info: &mut ImportInfo,
+) {
+    let Some((spec, items_raw)) = stmt
+        .strip_prefix("from ")
+        .and_then(|r| r.split_once(" import "))
+    else {
+        return;
+    };
+    let resolved = resolve_py_spec(spec, call_dir);
+    let matches_def = resolved
+        .as_deref()
+        .is_some_and(|segs| def_mod.matches_segments(segs, "python"));
+    let items = items_raw
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')');
+    for entry in items.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        record_py_from_entry(
+            entry,
+            symbol,
+            matches_def,
+            resolved.as_deref(),
+            def_mod,
+            info,
+        );
+    }
+}
+
+fn parse_py_plain_import(
+    stmt: &str,
+    symbol: &str,
+    def_mod: &ModuleIdentity,
+    info: &mut ImportInfo,
+) {
+    let Some(rest) = stmt.strip_prefix("import ") else {
+        return;
+    };
+    for entry in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (mod_path, alias) = split_alias(entry);
+        let segs = split_nonempty_segments(mod_path, '.');
+        if def_mod.matches_segments(&segs, "python") {
+            let qual = if entry.contains(" as ") {
+                alias
+            } else {
+                segs.last().map_or(alias, String::as_str)
+            };
+            info.module_aliases.insert(qual.to_string());
+        } else if alias == symbol {
+            info.imports_symbol_from_foreign = true;
+        }
+    }
+}
+
+fn resolve_js_relative_parts(spec: &str, call_dir: &str) -> Option<Vec<String>> {
+    let mut acc = split_nonempty_segments(call_dir, '/');
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                acc.pop()?;
+            }
+            other => acc.push(other.to_string()),
+        }
+    }
+    Some(acc)
+}
+
+fn resolve_js_spec(spec: &str, call_dir: &str) -> Option<Vec<String>> {
+    const EXTS: [&str; 6] = [".tsx", ".jsx", ".ts", ".js", ".mjs", ".cjs"];
+    let mut parts = if spec.starts_with("./") || spec.starts_with("../") {
+        resolve_js_relative_parts(spec, call_dir)?
+    } else {
+        let cleaned = spec
+            .trim()
+            .trim_start_matches("@/")
+            .trim_start_matches("~/");
+        split_nonempty_segments(cleaned, '/')
+    };
+    if let Some(last) = parts.last_mut()
+        && let Some(stem) = EXTS.iter().find_map(|ext| last.strip_suffix(ext))
+    {
+        *last = stem.to_string();
+    }
+    if parts.len() > 1 && parts.last().is_some_and(|s| s == "index") {
+        parts.pop();
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn parse_js_named_clause(clause: &str, symbol: &str, matches_def: bool, info: &mut ImportInfo) {
+    let Some(body) = clause
+        .split_once('{')
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(inner, _)| inner)
+    else {
+        return;
+    };
+    for entry in body.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (orig, local) = split_alias(entry);
+        if matches_def && orig == symbol && local == symbol {
+            info.directly_imports_symbol = true;
+        } else if !matches_def && local == symbol {
+            info.imports_symbol_from_foreign = true;
+        }
+    }
+}
+
+fn parse_js_import(
+    stmt: &str,
+    symbol: &str,
+    def_mod: &ModuleIdentity,
+    call_dir: &str,
+    info: &mut ImportInfo,
+) {
+    let Some((clause, after_from)) = stmt
+        .strip_prefix("import ")
+        .and_then(|r| r.split_once(" from "))
+    else {
+        return;
+    };
+    let spec = after_from
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"');
+    let matches_def =
+        resolve_js_spec(spec, call_dir).is_some_and(|segs| def_mod.matches_segments(&segs, "js"));
+    parse_js_named_clause(clause, symbol, matches_def, info);
+    if let Some((_, ns)) = clause.split_once("* as ") {
+        let alias = ns.split([',', ' ']).next().unwrap_or("").trim();
+        if matches_def && !alias.is_empty() {
+            info.module_aliases.insert(alias.to_string());
+        }
+        return;
+    }
+    let default_part = clause.split(['{', ',']).next().unwrap_or("").trim();
+    if default_part.is_empty() || default_part == "type" {
+        return;
+    }
+    if matches_def {
+        if default_part == symbol {
+            info.directly_imports_symbol = true;
+        } else {
+            info.module_aliases.insert(default_part.to_string());
+        }
+    } else if default_part == symbol {
+        info.imports_symbol_from_foreign = true;
+    }
+}
+
+fn resolve_rust_use_prefix(raw_prefix: &str, call_mod: &[String]) -> Option<Vec<String>> {
+    let parts: Vec<&str> = raw_prefix
+        .split("::")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if parts[0] == "crate" {
+        return Some(parts[1..].iter().map(|s| (*s).to_string()).collect());
+    }
+    if parts[0] == "self" {
+        let mut out = call_mod.to_vec();
+        out.extend(parts[1..].iter().map(|s| (*s).to_string()));
+        return Some(out);
+    }
+    let supers = parts.iter().take_while(|&&p| p == "super").count();
+    if supers > 0 {
+        if supers > call_mod.len() {
+            return None;
+        }
+        let mut out = call_mod[..call_mod.len() - supers].to_vec();
+        out.extend(parts[supers..].iter().map(|s| (*s).to_string()));
+        return Some(out);
+    }
+    Some(parts.into_iter().map(String::from).collect())
+}
+
+fn record_rust_use_leaf(
+    prefix_segs: &[String],
+    leaf: &str,
+    symbol: &str,
+    def_mod: &ModuleIdentity,
+    info: &mut ImportInfo,
+) {
+    let (orig, local) = split_alias(leaf);
+    if orig == "self" {
+        if def_mod.matches_segments(prefix_segs, "rust")
+            && let Some(alias) = (local != "self")
+                .then_some(local)
+                .or_else(|| prefix_segs.last().map(String::as_str))
+        {
+            info.module_aliases.insert(alias.to_string());
+        }
+        return;
+    }
+    if def_mod.matches_segments(prefix_segs, "rust")
+        && (orig == "*" || (orig == symbol && local == symbol))
+    {
+        info.directly_imports_symbol = true;
+        return;
+    }
+    let mut full = prefix_segs.to_vec();
+    full.push(orig.to_string());
+    if def_mod.matches_segments(&full, "rust") {
+        info.module_aliases.insert(local.to_string());
+    } else if local == symbol {
+        info.imports_symbol_from_foreign = true;
+    }
+}
+
+fn parse_rust_use(
+    stmt: &str,
+    symbol: &str,
+    def_mod: &ModuleIdentity,
+    call_mod: &[String],
+    info: &mut ImportInfo,
+) {
+    let Some(body) = stmt
+        .trim()
+        .trim_start_matches("pub(crate) ")
+        .trim_start_matches("pub(super) ")
+        .trim_start_matches("pub ")
+        .strip_prefix("use ")
+        .map(|s| s.trim().trim_end_matches(';').trim())
+    else {
+        return;
+    };
+    let Some((before, items)) = body
+        .split_once("::{")
+        .and_then(|(b, r)| r.strip_suffix('}').map(|i| (b, i)))
+        .or_else(|| body.rsplit_once("::"))
+    else {
+        return;
+    };
+    let Some(prefix_segs) = resolve_rust_use_prefix(before, call_mod) else {
+        return;
+    };
+    for leaf in items.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        record_rust_use_leaf(&prefix_segs, leaf, symbol, def_mod, info);
+    }
+}
+
+fn parse_go_import_line(line: &str, def_mod: &ModuleIdentity, info: &mut ImportInfo) {
+    let trimmed = line.trim().trim_start_matches("import ").trim();
+    let Some((alias_raw, after_q)) = trimmed.split_once('"') else {
+        return;
+    };
+    let Some((path, _)) = after_q.split_once('"') else {
+        return;
+    };
+    let segs = split_nonempty_segments(path, '/');
+    let dir_segs = split_nonempty_segments(&def_mod.def_dir, '/');
+    if dir_segs.is_empty() || !segs.ends_with(&dir_segs) {
+        return;
+    }
+    let alias = alias_raw.trim();
+    let qual = if !alias.is_empty() && alias != "." && alias != "_" {
+        alias
+    } else {
+        dir_segs.last().map_or("", String::as_str)
+    };
+    if !qual.is_empty() {
+        info.module_aliases.insert(qual.to_string());
+    }
+}
+
+fn starts_import_stmt(code: &str, lang: &str) -> bool {
+    match lang {
+        "python" => code.starts_with("from ") || code.starts_with("import "),
+        "js" | "go" => code.starts_with("import "),
+        "rust" => {
+            code.starts_with("use ")
+                || code.starts_with("pub use ")
+                || code.starts_with("pub(crate) use ")
+                || code.starts_with("pub(super) use ")
+        }
+        _ => false,
+    }
+}
+
+fn is_complete_import_stmt(stmt: &str, lang: &str) -> bool {
+    match lang {
+        "python" => stmt.matches('(').count() <= stmt.matches(')').count(),
+        "js" => stmt.contains(" from ") && (stmt.contains('\'') || stmt.contains('"')),
+        "rust" => stmt.ends_with(';'),
+        _ => true,
+    }
+}
+
+fn collapse_go_imports(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for raw in source.lines() {
+        let code = strip_line_comment(raw, "go").trim();
+        if code.starts_with("import (") {
+            in_block = true;
+        } else if in_block && code == ")" {
+            in_block = false;
+        } else if (in_block && code.contains('"')) || code.starts_with("import ") {
+            out.push(code.to_string());
+        }
+    }
+    out
+}
+
+fn collapse_import_statements(source: &str, lang: &str) -> Vec<String> {
+    if lang == "go" {
+        return collapse_go_imports(source);
+    }
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    for raw in source.lines() {
+        let code = strip_line_comment(raw, lang).trim();
+        if lang == "rust" && code == "#[cfg(test)]" {
+            break;
+        }
+        if buf.is_empty() {
+            if !starts_import_stmt(code, lang) {
+                continue;
+            }
+            buf.push_str(code);
+        } else {
+            buf.push(' ');
+            buf.push_str(code);
+        }
+        if is_complete_import_stmt(&buf, lang) {
+            out.push(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
+fn line_defines_symbol(code: &str, symbol: &str) -> bool {
+    if symbol.is_empty() || code.len() <= symbol.len() {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    code_positions(bytes).into_iter().any(|pos| {
+        let Some(rest) = code.get(pos..).and_then(|s| s.strip_prefix(symbol)) else {
+            return false;
+        };
+        let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let after_ok = rest.as_bytes().first().is_none_or(|&b| !is_ident_byte(b));
+        before_ok && after_ok && preceding_word(code, pos).is_some_and(is_def_keyword)
+    })
+}
+
+fn parse_import_info(
+    source: &str,
+    symbol: &str,
+    def_mod: &ModuleIdentity,
+    call_file: &str,
+    lang: &str,
+) -> ImportInfo {
+    let mut info = ImportInfo::default();
+    let call_dir = parent_dir(call_file);
+    let call_rust_mod = (lang == "rust")
+        .then(|| ModuleIdentity::from_path(call_file))
+        .map(|m| m.rust_module_segments().to_vec())
+        .unwrap_or_default();
+    for stmt in collapse_import_statements(source, lang) {
+        match lang {
+            "python" => {
+                parse_py_from_import(&stmt, symbol, def_mod, call_dir, &mut info);
+                parse_py_plain_import(&stmt, symbol, def_mod, &mut info);
+            }
+            "js" => parse_js_import(&stmt, symbol, def_mod, call_dir, &mut info),
+            "rust" => parse_rust_use(&stmt, symbol, def_mod, &call_rust_mod, &mut info),
+            "go" => parse_go_import_line(&stmt, def_mod, &mut info),
+            _ => {}
+        }
+    }
+    info.defines_symbol_locally = source
+        .lines()
+        .take_while(|raw| !(lang == "rust" && raw.trim() == "#[cfg(test)]"))
+        .any(|raw| {
+            let code = strip_line_comment(raw, lang).trim();
+            !is_skippable_call_line(code) && line_defines_symbol(code, symbol)
+        });
+    info
+}
+
+fn call_qualifier(code: &str, idx: usize) -> CallQualifier<'_> {
+    let bytes = code.as_bytes();
+    let mut before = idx;
+    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+        before -= 1;
+    }
+    let op_start = if code[..before].ends_with("::") || code[..before].ends_with("->") {
+        before - 2
+    } else if code[..before].ends_with('.') {
+        before - 1
+    } else {
+        return CallQualifier::Bare;
+    };
+    let mut q_end = op_start;
+    while q_end > 0 && bytes[q_end - 1].is_ascii_whitespace() {
+        q_end -= 1;
+    }
+    let mut q_start = q_end;
+    while q_start > 0 && is_ident_byte(bytes[q_start - 1]) {
+        q_start -= 1;
+    }
+    if q_start < q_end {
+        CallQualifier::Qualified(&code[q_start..q_end])
+    } else {
+        CallQualifier::UnknownQualified
+    }
+}
+
 fn is_call_at(code: &str, idx: usize, symbol: &str, lang: &str) -> bool {
     let Some(rest) = code.get(idx..).and_then(|s| s.strip_prefix(symbol)) else {
         return false;
@@ -439,25 +1018,117 @@ fn is_call_at(code: &str, idx: usize, symbol: &str, lang: &str) -> bool {
     has_paren && !preceding_word(code, idx).is_some_and(is_def_keyword)
 }
 
-fn line_has_symbol_call(code: &str, symbol: &str, lang: &str) -> bool {
-    if symbol.is_empty() || code.len() <= symbol.len() {
+fn is_allowed_qualifier(
+    qual: &str,
+    lang: &str,
+    def_mod: &ModuleIdentity,
+    info: &ImportInfo,
+) -> bool {
+    if info.module_aliases.contains(qual) {
+        return true;
+    }
+    if !matches!(lang, "rust" | "go") {
         return false;
     }
-    code_positions(code.as_bytes())
-        .into_iter()
-        .any(|pos| is_call_at(code, pos, symbol, lang))
+    qual == def_mod.stem
+        || (lang == "rust" && qual == "crate" && def_mod.is_package_index && def_mod.stem == "lib")
 }
 
-fn find_call_in_source(source: &str, symbol: &str, lang: &str) -> Option<(usize, String)> {
+fn is_valid_call_at(
+    code: &str,
+    idx: usize,
+    symbol: &str,
+    lang: &str,
+    def_mod: &ModuleIdentity,
+    info: &ImportInfo,
+    same_dir: bool,
+) -> bool {
+    if !is_call_at(code, idx, symbol, lang) {
+        return false;
+    }
+    match call_qualifier(code, idx) {
+        CallQualifier::Qualified(qual) => is_allowed_qualifier(qual, lang, def_mod, info),
+        CallQualifier::UnknownQualified => false,
+        CallQualifier::Bare => {
+            !info.imports_symbol_from_foreign
+                && !info.defines_symbol_locally
+                && (info.directly_imports_symbol || (!matches!(lang, "python" | "js") && same_dir))
+        }
+    }
+}
+
+fn find_call_in_source(
+    source: &str,
+    symbol: &str,
+    lang: &str,
+    def_mod: &ModuleIdentity,
+    info: &ImportInfo,
+    call_file: &str,
+) -> Option<(usize, String)> {
+    let same_dir = parent_dir(call_file) == def_mod.def_dir;
     source
         .lines()
         .enumerate()
         .take_while(|(_, raw)| !(lang == "rust" && raw.trim() == "#[cfg(test)]"))
         .find_map(|(idx, raw)| {
             let code = strip_line_comment(raw, lang).trim();
-            (!is_skippable_call_line(code) && line_has_symbol_call(code, symbol, lang))
-                .then(|| (idx + 1, truncate_chars(code, MAX_CALL_SITE_SNIPPET_CHARS)))
+            if is_skippable_call_line(code) || code.len() <= symbol.len() {
+                return None;
+            }
+            let matched = code_positions(code.as_bytes())
+                .into_iter()
+                .any(|pos| is_valid_call_at(code, pos, symbol, lang, def_mod, info, same_dir));
+            matched.then(|| (idx + 1, truncate_chars(code, MAX_CALL_SITE_SNIPPET_CHARS)))
         })
+}
+
+fn ranked_call_site_files(
+    root: &Path,
+    def_file: &str,
+    def_dir: &str,
+    lang: &str,
+    exclude_file: Option<&str>,
+) -> Vec<(u8, String)> {
+    let anchor_dir = parent_dir(exclude_file.unwrap_or(def_file));
+    let mut files: Vec<(u8, String)> = list_lang_prod_files(root, lang)
+        .into_iter()
+        .filter(|path| path != def_file && exclude_file != Some(path.as_str()))
+        .map(|path| {
+            let dir_rank = if parent_dir(&path) == anchor_dir {
+                0u8
+            } else if parent_dir(&path) == def_dir {
+                1u8
+            } else {
+                2u8
+            };
+            (dir_rank, path)
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    files
+}
+
+fn candidate_call_site(
+    root: &Path,
+    symbol: &str,
+    def_file: &str,
+    def_mod: &ModuleIdentity,
+    call_file: &str,
+    lang: &str,
+) -> Option<(u8, CallSiteHint)> {
+    let text = read_small_text(&root.join(call_file)).filter(|t| t.contains(symbol))?;
+    let info = parse_import_info(&text, symbol, def_mod, call_file, lang);
+    let (call_line, snippet) = find_call_in_source(&text, symbol, lang, def_mod, &info, call_file)?;
+    Some((
+        info.tier(),
+        CallSiteHint {
+            symbol: symbol.to_string(),
+            def_file: def_file.to_string(),
+            call_file: call_file.to_string(),
+            call_line,
+            snippet,
+        },
+    ))
 }
 
 fn find_real_call_site_excluding(
@@ -470,33 +1141,27 @@ fn find_real_call_site_excluding(
     if symbol.is_empty() {
         return None;
     }
-    let anchor_dir = parent_dir(exclude_file.unwrap_or(def_file));
-    let def_dir = parent_dir(def_file);
-    let mut files: Vec<String> = list_lang_prod_files(root, lang)
-        .into_iter()
-        .filter(|path| path != def_file && exclude_file != Some(path.as_str()))
-        .collect();
-    files.sort_by_key(|path| {
-        let rank = if parent_dir(path) == anchor_dir {
-            0u8
-        } else if parent_dir(path) == def_dir {
-            1u8
-        } else {
-            2u8
+    let def_mod = ModuleIdentity::from_path(def_file);
+    let mut best: Option<(u8, u8, CallSiteHint)> = None;
+    for (dir_rank, call_file) in
+        ranked_call_site_files(root, def_file, &def_mod.def_dir, lang, exclude_file)
+    {
+        let Some((tier, hint)) =
+            candidate_call_site(root, symbol, def_file, &def_mod, &call_file, lang)
+        else {
+            continue;
         };
-        (rank, path.clone())
-    });
-    files.into_iter().find_map(|call_file| {
-        let text = read_small_text(&root.join(&call_file))?;
-        let (call_line, snippet) = find_call_in_source(&text, symbol, lang)?;
-        Some(CallSiteHint {
-            symbol: symbol.to_string(),
-            def_file: def_file.to_string(),
-            call_file,
-            call_line,
-            snippet,
-        })
-    })
+        if tier == 0 {
+            return Some(hint);
+        }
+        let beats_best = best.as_ref().is_none_or(|(b_tier, b_dir, b_hint)| {
+            (tier, dir_rank, &hint.call_file) < (*b_tier, *b_dir, &b_hint.call_file)
+        });
+        if beats_best {
+            best = Some((tier, dir_rank, hint));
+        }
+    }
+    best.map(|(_, _, hint)| hint)
 }
 
 /// Locates one real production call site for `symbol` outside `def_file` in the same language.
@@ -895,5 +1560,152 @@ mod tests {
             !ctx.contains("ex:"),
             "must not fabricate call-site snippet: {ctx}"
         );
+    }
+
+    #[test]
+    fn find_real_call_site_rejects_foreign_qualified_context_and_prefers_imported_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+
+        fs::create_dir_all(root.join("datasette/views")).unwrap();
+        fs::write(
+            root.join("datasette/views/__init__.py"),
+            "class Context:\n    def __init__(self, name):\n        self.name = name\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("datasette/telemetry.py"),
+            concat!(
+                "from opentelemetry import context as otel_context_api\n",
+                "def start_span():\n",
+                "    return otel_context_api.Context()\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("datasette/foreign_bare.py"),
+            concat!(
+                "from opentelemetry.context import Context\n",
+                "def start_foreign():\n",
+                "    return Context()\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("datasette/local_shadow.py"),
+            concat!(
+                "class Context:\n",
+                "    pass\n",
+                "def make_local():\n",
+                "    return Context()\n",
+            ),
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "init"]);
+
+        assert!(
+            find_real_call_site(root, "Context", "datasette/views/__init__.py", "python").is_none(),
+            "must reject foreign qualified, foreign imported, and locally shadowed Context()"
+        );
+
+        fs::write(
+            root.join("datasette/views/table.py"),
+            concat!(
+                "from . import Context\n",
+                "def render_table():\n",
+                "    return Context('table')\n",
+            ),
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "add real caller"]);
+
+        let hint = find_real_call_site(root, "Context", "datasette/views/__init__.py", "python")
+            .expect("should match real relative-imported caller");
+        assert_eq!(hint.call_file, "datasette/views/table.py");
+        assert_eq!(hint.call_line, 3);
+        assert_eq!(hint.snippet, "return Context('table')");
+    }
+
+    #[test]
+    fn find_real_call_site_ranks_direct_import_above_module_alias_and_handles_rust_and_js() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+
+        fs::create_dir_all(root.join("datasette/views")).unwrap();
+        fs::write(
+            root.join("datasette/views/__init__.py"),
+            "class Context:\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("datasette/a_alias.py"),
+            concat!(
+                "from datasette import views\n",
+                "def build_alias():\n",
+                "    return views.Context()\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("datasette/z_direct.py"),
+            concat!(
+                "from datasette.views import Context\n",
+                "def build_direct():\n",
+                "    return Context()\n",
+            ),
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/helpers.rs"),
+            "pub fn normalize_id(raw: &str) -> String { raw.trim().to_string() }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/a_foreign.rs"),
+            "pub fn run() { let _ = other_mod::normalize_id(\"x\"); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/b_stem.rs"),
+            "pub fn run() { let _ = helpers::normalize_id(\"x\"); }\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("web")).unwrap();
+        fs::write(
+            root.join("web/helpers.ts"),
+            "export function formatOrder(id: string) { return id.trim(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("web/a_foreign.ts"),
+            "import * as ext from 'ext';\nexport const x = ext.formatOrder('1');\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("web/b_consumer.ts"),
+            "import * as helpers from './helpers';\nexport const y = helpers.formatOrder('2');\n",
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "init"]);
+
+        let py_hint = find_real_call_site(root, "Context", "datasette/views/__init__.py", "python")
+            .expect("should match direct import over module alias");
+        assert_eq!(py_hint.call_file, "datasette/z_direct.py");
+
+        let rs_hint = find_real_call_site(root, "normalize_id", "src/helpers.rs", "rust")
+            .expect("should accept rust module stem qualifier");
+        assert_eq!(rs_hint.call_file, "src/b_stem.rs");
+
+        let ts_hint = find_real_call_site(root, "formatOrder", "web/helpers.ts", "js")
+            .expect("should accept imported ts namespace qualifier");
+        assert_eq!(ts_hint.call_file, "web/b_consumer.ts");
     }
 }

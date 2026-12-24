@@ -595,3 +595,210 @@ fn loki_conventions_cli_includes_mined_sibling_invariants() {
         "expected auth-guard sibling invariant in CLI output, got {stdout}"
     );
 }
+
+#[test]
+fn rust_bin_root_registration_allows_main_and_bin_and_still_blocks_orphan() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    init_git_repo(root);
+    std::fs::create_dir_all(root.join("src/bin")).expect("mkdir src/bin");
+    std::fs::create_dir_all(root.join("tests")).expect("mkdir tests");
+
+    let mut lib_rs = String::new();
+    for i in 0..9 {
+        let name = format!("mod_{i}");
+        std::fs::write(
+            root.join(format!("src/{name}.rs")),
+            format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
+        )
+        .expect("write mod");
+        lib_rs.push_str(&format!("pub mod {name};\n"));
+    }
+    std::fs::write(root.join("src/lib.rs"), &lib_rs).expect("write lib.rs");
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+    std::fs::write(root.join("src/bin/tool.rs"), "fn main() {}\n").expect("write bin/tool.rs");
+    std::fs::write(root.join("tests/smoke.rs"), "#[test]\nfn ok() {}\n").expect("write test");
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["commit", "-qm", "seed rust crate with 9 lib modules"],
+    );
+
+    std::fs::write(
+        root.join("src/witness_cli.rs"),
+        "pub fn run_witness() -> usize { 1 }\n",
+    )
+    .expect("write witness_cli.rs");
+    std::fs::write(
+        root.join("src/main.rs"),
+        "mod witness_cli;\nfn main() { let _ = witness_cli::run_witness(); }\n",
+    )
+    .expect("update main.rs");
+    std::fs::write(
+        root.join("src/tool_helper.rs"),
+        "pub fn help_tool() -> usize { 2 }\n",
+    )
+    .expect("write tool_helper.rs");
+    std::fs::write(
+        root.join("src/bin/tool.rs"),
+        "mod tool_helper;\nfn main() { let _ = tool_helper::help_tool(); }\n",
+    )
+    .expect("update bin/tool.rs");
+
+    let report_registered = run_pre_pr(root, &default_pre_pr_opts());
+    assert!(
+        !report_registered
+            .blocking
+            .iter()
+            .any(|b| b.contains("loki/sibling-deviation")),
+        "modules registered in src/main.rs or src/bin/tool.rs must not block: {:?}",
+        report_registered.blocking
+    );
+
+    std::fs::write(
+        root.join("src/orphan.rs"),
+        "pub fn lonely() -> usize { 3 }\n",
+    )
+    .expect("write orphan.rs");
+    let report_orphan = run_pre_pr(root, &default_pre_pr_opts());
+    assert!(
+        report_orphan
+            .blocking
+            .iter()
+            .any(|b| b.contains("loki/sibling-deviation") && b.contains("orphan")),
+        "unregistered orphan module must still block: {:?}",
+        report_orphan.blocking
+    );
+}
+
+#[test]
+fn rst_docs_corpus_covers_documented_config_key_and_warns_undocumented() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("docs")).expect("mkdir docs");
+    std::fs::write(
+        root.join("docs/configuration.rst"),
+        "Configuration\n=============\n\n.. setting:: cors\n\nEnables CORS headers.\n",
+    )
+    .expect("write configuration.rst");
+
+    let diff_documented = r#"+++ b/datasette/app.py
++def configure(config):
++    return config.get("cors")
+"#;
+    let (_, warn_doc) =
+        check_wiring_and_manifests(root, &["datasette/app.py".to_string()], diff_documented);
+    assert!(
+        !warn_doc
+            .iter()
+            .any(|w| w.contains("loki/sibling-deviation") && w.contains("cors")),
+        "documented .rst config key must not warn: {warn_doc:?}"
+    );
+
+    let diff_undocumented = r#"+++ b/datasette/app.py
++def configure(config):
++    return config.get("undocumented_flag")
+"#;
+    let (_, warn_undoc) =
+        check_wiring_and_manifests(root, &["datasette/app.py".to_string()], diff_undocumented);
+    assert!(
+        warn_undoc
+            .iter()
+            .any(|w| w.contains("loki/sibling-deviation") && w.contains("undocumented_flag")),
+        "undocumented config key must still warn when docs/*.rst exists: {warn_undoc:?}"
+    );
+}
+
+#[test]
+fn scoped_rev_loader_and_head_reuse_skip_unrelated_dirs_and_respect_head() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    init_git_repo(root);
+    std::fs::create_dir_all(root.join("src/touched")).expect("mkdir touched");
+    std::fs::create_dir_all(root.join("src/unrelated")).expect("mkdir unrelated");
+    std::fs::create_dir_all(root.join("src/bin")).expect("mkdir bin");
+
+    std::fs::write(root.join("src/lib.rs"), "pub mod touched;\n").expect("write lib.rs");
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+    std::fs::write(root.join("src/bin/cli.rs"), "fn main() {}\n").expect("write bin/cli.rs");
+    std::fs::write(
+        root.join("src/touched/a.rs"),
+        "pub fn committed_a() -> usize { 1 }\n",
+    )
+    .expect("write a.rs");
+    std::fs::write(
+        root.join("src/touched/b.rs"),
+        "pub fn committed_b() -> usize { 2 }\n",
+    )
+    .expect("write b.rs");
+    for i in 0..5 {
+        std::fs::write(
+            root.join(format!("src/unrelated/u{i}.rs")),
+            format!("pub fn u_{i}() -> usize {{ {i} }}\n"),
+        )
+        .expect("write unrelated");
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "seed scoped loader repo"]);
+
+    let scoped = loki::conventions::load_sources_at_rev_for_touched(
+        root,
+        "HEAD",
+        &["src/touched/a.rs".to_string()],
+    );
+    let scoped_paths: Vec<&str> = scoped.iter().map(|(p, _)| p.as_str()).collect();
+    assert!(
+        scoped_paths.contains(&"src/touched/a.rs")
+            && scoped_paths.contains(&"src/touched/b.rs")
+            && scoped_paths.contains(&"src/lib.rs")
+            && scoped_paths.contains(&"src/main.rs")
+            && scoped_paths.contains(&"src/bin/cli.rs"),
+        "expected touched dir + registries/bin roots, got {scoped_paths:?}"
+    );
+    assert!(
+        !scoped_paths.iter().any(|p| p.starts_with("src/unrelated/")),
+        "unrelated directory must be excluded from scoped loader: {scoped_paths:?}"
+    );
+    assert!(
+        loki::conventions::load_sources_at_rev_for_touched(
+            root,
+            "HEAD",
+            &["tests/only_test.rs".to_string()],
+        )
+        .is_empty(),
+        "test-only change should return empty without scanning repo"
+    );
+
+    let clean_working = loki::conventions::load_tracked_sources(root);
+    let clean_reused = loki::conventions::load_head_sources_reusing_working(root, &clean_working);
+    assert_eq!(clean_reused, clean_working);
+
+    std::fs::write(
+        root.join("src/touched/a.rs"),
+        "pub fn dirty_working_a() -> usize { 99 }\n",
+    )
+    .expect("dirty a.rs");
+    std::fs::write(
+        root.join("src/touched/staged_new.rs"),
+        "pub fn newly_staged() -> usize { 7 }\n",
+    )
+    .expect("staged_new.rs");
+    git(root, &["add", "src/touched/staged_new.rs"]);
+
+    let dirty_working = loki::conventions::load_tracked_sources(root);
+    let head_reused = loki::conventions::load_head_sources_reusing_working(root, &dirty_working);
+    let head_a = head_reused
+        .iter()
+        .find(|(p, _)| p == "src/touched/a.rs")
+        .map(|(_, c)| c.as_str());
+    assert!(
+        head_a.is_some_and(|c| c.contains("committed_a") && !c.contains("dirty_working_a")),
+        "load_head_sources_reusing_working must return HEAD content for dirty files: {head_a:?}"
+    );
+    assert!(
+        !head_reused
+            .iter()
+            .any(|(p, _)| p == "src/touched/staged_new.rs"),
+        "newly staged files absent at HEAD must be excluded"
+    );
+}
