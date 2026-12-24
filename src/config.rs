@@ -6,10 +6,11 @@ use std::path::Path;
 
 pub type Config = Map<String, Value>;
 
-const KEYS: [&str; 15] = [
+const KEYS: [&str; 16] = [
     "approved_dependencies",
     "architecture",
     "commands",
+    "conventions",
     "languages",
     "latency_budget_ms",
     "pre_write",
@@ -522,12 +523,61 @@ pub fn rules_warn(config: &Config) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+const CONVENTIONS_KEYS: [&str; 1] = ["sibling_allowlist"];
+const ALLOWLIST_KEYS: [&str; 3] = ["routes", "paths", "symbols"];
+
+fn parse_allowlist_list(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(Vec::new());
+    };
+    if !string_list(val) {
+        return Err(format!(
+            "loki: conventions.sibling_allowlist.{key} must be a list of nonempty strings"
+        ));
+    }
+    Ok(val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect())
+}
+
+/// Parses `.loki/loki.json`'s `conventions.sibling_allowlist` merged with default probe routes.
+pub fn sibling_allowlist(config: &Config) -> Result<crate::conventions::SiblingAllowlist, String> {
+    let Some(raw) = config.get("conventions") else {
+        return Ok(crate::conventions::SiblingAllowlist::with_defaults());
+    };
+    let conv = raw
+        .as_object()
+        .ok_or_else(|| "loki: conventions must be an object".to_string())?;
+    if conv.keys().any(|k| !CONVENTIONS_KEYS.contains(&k.as_str())) {
+        return Err("loki: unknown conventions option".into());
+    }
+    let Some(allow_raw) = conv.get(CONVENTIONS_KEYS[0]) else {
+        return Ok(crate::conventions::SiblingAllowlist::with_defaults());
+    };
+    let allow = allow_raw
+        .as_object()
+        .ok_or_else(|| "loki: conventions.sibling_allowlist must be an object".to_string())?;
+    if allow.keys().any(|k| !ALLOWLIST_KEYS.contains(&k.as_str())) {
+        return Err("loki: unknown conventions.sibling_allowlist option".into());
+    }
+    let user = crate::conventions::SiblingAllowlist {
+        route_patterns: parse_allowlist_list(allow, ALLOWLIST_KEYS[0])?,
+        path_patterns: parse_allowlist_list(allow, ALLOWLIST_KEYS[1])?,
+        symbol_patterns: parse_allowlist_list(allow, ALLOWLIST_KEYS[2])?,
+    };
+    Ok(user.merged_with_defaults())
+}
+
 fn validate_policies(config: &Config) -> Result<(), String> {
     protected_patterns(config)?;
     rule_packs(config)?;
     rules_warn(config)?;
     security_policy(config)?;
     shell_permissions(config)?;
+    sibling_allowlist(config)?;
     slop_block(config)?;
     validate_typescript_timeout(config)?;
     Ok(())
@@ -589,5 +639,30 @@ mod tests {
         let cfg = load_config(&worktree).unwrap();
         assert_eq!(latency_budget_ms(&cfg), 2500);
         assert!(slop_block(&cfg).unwrap());
+    }
+
+    #[test]
+    fn parses_and_validates_conventions_sibling_allowlist() {
+        let valid = serde_json::json!({
+            "conventions": {
+                "sibling_allowlist": {
+                    "routes": ["/public/ping"],
+                    "paths": ["src/api/legacy/**"],
+                    "symbols": ["legacy_handler"]
+                }
+            }
+        });
+        let cfg = validate_config(&valid).expect("valid config");
+        let allow = sibling_allowlist(&cfg).expect("allowlist");
+        assert!(allow.is_route_allowed("/health"));
+        assert!(allow.is_route_allowed("/public/ping"));
+        assert!(allow.is_path_allowed("src/api/legacy/old.py"));
+        assert!(allow.is_symbol_allowed("legacy_handler"));
+
+        let bad_key = serde_json::json!({ "conventions": { "unknown": true } });
+        assert!(validate_config(&bad_key).is_err());
+        let bad_sub =
+            serde_json::json!({ "conventions": { "sibling_allowlist": { "extra": [] } } });
+        assert!(validate_config(&bad_sub).is_err());
     }
 }

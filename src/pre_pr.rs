@@ -475,6 +475,131 @@ fn check_changelog_breaking_mismatch(
     )
 }
 
+const SIBLING_DEVIATION_RULE: &str = "loki/sibling-deviation";
+
+const CONFIG_SCHEMA_FILES: [&str; 16] = [
+    "config.toml",
+    "config.yaml",
+    "config.yml",
+    "config.json",
+    "settings.py",
+    "config.py",
+    "src/config.py",
+    "app/config.py",
+    "app/settings.py",
+    "config/default.json",
+    "config/default.yaml",
+    "config/default.yml",
+    "config/default.toml",
+    "config/settings.py",
+    ".env.example",
+    "README.md",
+];
+
+fn is_config_schema_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    matches!(
+        name,
+        "config.rs"
+            | "config.py"
+            | "settings.py"
+            | "config.ts"
+            | "config.js"
+            | "settings.ts"
+            | "settings.js"
+    ) || lower.ends_with(".toml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".md")
+        || lower.ends_with(".lock")
+}
+
+fn read_config_schema_corpus(root: &Path, doc_corpus: &str) -> Option<String> {
+    let mut found = false;
+    let mut corpus = doc_corpus.to_string();
+    for rel in CONFIG_SCHEMA_FILES {
+        if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
+            found = true;
+            corpus.push('\n');
+            corpus.push_str(&text);
+        }
+    }
+    for dir in [root.to_path_buf(), root.join("config")] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(40) {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let is_example =
+                name.starts_with("config.example.") || name.starts_with("settings.example.");
+            if is_example && let Ok(text) = std::fs::read_to_string(entry.path()) {
+                found = true;
+                corpus.push('\n');
+                corpus.push_str(&text);
+            }
+        }
+    }
+    found.then_some(corpus)
+}
+
+fn extract_net_new_config_keys(
+    diff_u0: &str,
+    allowlist: &crate::conventions::SiblingAllowlist,
+) -> BTreeSet<String> {
+    let mut current_file = String::new();
+    let mut added = BTreeSet::new();
+    let mut removed = BTreeSet::new();
+    for line in diff_u0.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            current_file = path.to_string();
+            continue;
+        }
+        if is_config_schema_path(&current_file)
+            || crate::testgate::is_test_path(&current_file)
+            || allowlist.is_path_allowed(&current_file)
+        {
+            continue;
+        }
+        if let Some(body) = line.strip_prefix('+')
+            && !line.starts_with("+++")
+        {
+            added.extend(crate::conventions::extract_config_keys(body));
+        } else if let Some(body) = line.strip_prefix('-')
+            && !line.starts_with("---")
+        {
+            removed.extend(crate::conventions::extract_config_keys(body));
+        }
+    }
+    added
+        .into_iter()
+        .filter(|k| !removed.contains(k) && !allowlist.is_symbol_allowed(k))
+        .collect()
+}
+
+fn check_unwired_config_keys(root: &Path, diff_u0: &str, doc_corpus: &str) -> Option<String> {
+    let schema_corpus = read_config_schema_corpus(root, doc_corpus)?;
+    let cfg = crate::config::load_config(root).unwrap_or_default();
+    let allowlist = crate::config::sibling_allowlist(&cfg)
+        .unwrap_or_else(|_| crate::conventions::SiblingAllowlist::with_defaults());
+    let missing: Vec<String> = extract_net_new_config_keys(diff_u0, &allowlist)
+        .into_iter()
+        .filter(|key| !schema_corpus.contains(key.as_str()))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{SIBLING_DEVIATION_RULE}: new config key(s) not declared in config schema/defaults/docs: {} \
+         | Fix: declare each new config key in config schema/defaults (e.g., config.example.*, settings.py, config.toml, README.md) or allowlist it in `.loki/loki.json`.",
+        missing.join(", ")
+    ))
+}
+
 /// Checks env-var documentation/deploy wiring, API changelog updates, hashed requirements parity,
 /// changed-constant stale docs, breaking-change tags, and Cloud Run deploy-spec application.
 pub fn check_wiring_and_manifests(
@@ -496,6 +621,9 @@ pub fn check_wiring_and_manifests(
              | Fix: document and wire each new env var in README and deploy config.",
             missing_envs.join(", ")
         ));
+    }
+    if let Some(cfg_warn) = check_unwired_config_keys(root, diff_u0, &doc_corpus) {
+        warnings.push(cfg_warn);
     }
 
     let added_routes = extract_added_routes(diff_u0);
@@ -1192,6 +1320,65 @@ fn check_slop_gate(
     }
 }
 
+pub(crate) fn sibling_deviation_demoted(cfg: &crate::config::Config) -> bool {
+    crate::config::rules_warn(cfg)
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r == SIBLING_DEVIATION_RULE)
+}
+
+pub(crate) fn collect_sibling_deviations(
+    root: &Path,
+    base: &str,
+    cfg: &crate::config::Config,
+    changed_files: &[String],
+) -> Vec<String> {
+    let allowlist = crate::config::sibling_allowlist(cfg)
+        .unwrap_or_else(|_| crate::conventions::SiblingAllowlist::with_defaults());
+    let base_sources = crate::conventions::load_sources_at_rev(root, base);
+    let invariants =
+        crate::conventions::mine_sibling_invariants_with_allowlist(&base_sources, &allowlist);
+    if invariants.is_empty() {
+        return Vec::new();
+    }
+    let current =
+        crate::conventions::overlay_working_tree_sources(root, &base_sources, changed_files);
+    let mut out = Vec::new();
+    for rel in changed_files {
+        if !is_non_test_source_path(rel) {
+            continue;
+        }
+        let Ok(after) = std::fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        let before = base_sources
+            .iter()
+            .find(|(p, _)| p == rel)
+            .map(|(_, c)| c.as_str())
+            .filter(|s| !s.is_empty());
+        out.extend(net_new_structural(
+            before,
+            crate::conventions::check_sibling_deviations(
+                rel,
+                &after,
+                &current,
+                &invariants,
+                &allowlist,
+            ),
+            |prev| {
+                crate::conventions::check_sibling_deviations(
+                    rel,
+                    prev,
+                    &base_sources,
+                    &invariants,
+                    &allowlist,
+                )
+            },
+        ));
+    }
+    out
+}
+
 fn check_structural_and_hygiene_gates(
     root: &Path,
     base: &str,
@@ -1230,6 +1417,12 @@ fn check_structural_and_hygiene_gates(
                 &test_refs,
                 report,
             );
+        }
+        let sib_hits = collect_sibling_deviations(root, base, &cfg, changed_files);
+        if sibling_deviation_demoted(&cfg) {
+            report.warnings.extend(sib_hits);
+        } else {
+            report.blocking.extend(sib_hits);
         }
     }
 

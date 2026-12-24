@@ -426,6 +426,7 @@ fn run_detected_tests(
 
 const WAVE3_RANK_TABLE: &[(&str, u8)] = &[
     (": loki/lossy-error-swallow:", 0),
+    (": loki/sibling-deviation:", 1),
     (": loki/temporal-state:", 1),
     (": loki/dict-control-flow:", 1),
     (": loki/bumpy-road:", 2),
@@ -589,6 +590,15 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
 
     for finding in check_wave3_structural(root, &prod_changed) {
         if !blocking.iter().any(|b| b.starts_with(&finding)) {
+            blocking.push(finding);
+        }
+    }
+
+    let sib_warn = crate::pre_pr::sibling_deviation_demoted(config);
+    for finding in crate::pre_pr::collect_sibling_deviations(root, "HEAD", config, &changed) {
+        if sib_warn {
+            warnings.push(finding);
+        } else if !blocking.iter().any(|b| b.starts_with(&finding)) {
             blocking.push(finding);
         }
     }

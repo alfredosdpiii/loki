@@ -404,9 +404,15 @@ fn cmd_conventions(root: &Path, args: &[String]) -> ExitCode {
     let rules = loki::conventions::tarmaq_query(&commits, &query_files, 8);
     let sources = loki::conventions::load_tracked_sources(root);
     let conventions = loki::conventions::mine_error_conventions(&sources);
+    let cfg = loki::config::load_config(root).unwrap_or_default();
+    let allowlist = loki::config::sibling_allowlist(&cfg)
+        .unwrap_or_else(|_| loki::conventions::SiblingAllowlist::with_defaults());
+    let head_sources = loki::conventions::load_head_tracked_sources(root);
+    let siblings =
+        loki::conventions::mine_sibling_invariants_with_allowlist(&head_sources, &allowlist);
     println!(
         "{}",
-        loki::conventions::format_report(&rules, &conventions, as_json)
+        loki::conventions::format_report_with_siblings(&rules, &conventions, &siblings, as_json)
     );
     ExitCode::SUCCESS
 }
