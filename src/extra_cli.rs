@@ -443,6 +443,19 @@ fn cmd_pre_pr(root: &Path, args: &[String]) -> ExitCode {
             "passed": report.passed(),
             "changed_files": report.changed_files,
             "total_loc": report.total_loc,
+            "prod_loc": report.churn.prod_loc,
+            "test_loc": report.churn.test_loc,
+            "doc_loc": report.churn.doc_loc,
+            "churn": {
+                "prod_files": report.churn.prod_files,
+                "prod_loc": report.churn.prod_loc,
+                "test_files": report.churn.test_files,
+                "test_loc": report.churn.test_loc,
+                "doc_files": report.churn.doc_files,
+                "doc_loc": report.churn.doc_loc,
+                "other_files": report.churn.other_files,
+                "other_loc": report.churn.other_loc,
+            },
             "tree_sha256": report.tree_sha256,
             "blocking": report.blocking,
             "warnings": report.warnings,
@@ -462,11 +475,15 @@ fn cmd_pre_pr(root: &Path, args: &[String]) -> ExitCode {
         for item in &report.not_checked {
             eprintln!("{item}");
         }
+        if report.churn.total_loc() > 0 {
+            eprintln!("CHURN: {}", report.churn.format_summary());
+        }
         if report.passed() {
             println!(
-                "loki pre-pr PASSED ({} files, {} LOC, tree={})",
+                "loki pre-pr PASSED ({} files, {} LOC | {}, tree={})",
                 report.changed_files,
                 report.total_loc,
+                report.churn.format_summary(),
                 &report.tree_sha256[..report.tree_sha256.len().min(12)]
             );
         }

@@ -120,32 +120,106 @@ pub struct PrePrOptions {
     pub stress_tests: bool,
 }
 
-/// Complete report produced by `loki pre-pr`.
-#[derive(Debug, Clone, Default)]
-pub struct PrePrReport {
-    pub blocking: Vec<String>,
-    pub warnings: Vec<String>,
-    pub not_checked: Vec<String>,
-    pub changed_files: usize,
-    pub total_loc: usize,
-    pub tree_sha256: String,
+const DOC_FILE_EXTS: &[&str] = &[".md", ".mdx", ".rst", ".txt", ".adoc", ".org"];
+const DOC_BASENAME_PREFIXES: &[&str] = &["readme", "changelog", "license", "contributing"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChurnCategory {
+    Prod,
+    Test,
+    Doc,
+    Other,
 }
 
-impl PrePrReport {
-    pub fn passed(&self) -> bool {
-        self.blocking.is_empty()
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChurnBreakdown {
+    pub prod_files: usize,
+    pub prod_loc: usize,
+    pub test_files: usize,
+    pub test_loc: usize,
+    pub doc_files: usize,
+    pub doc_loc: usize,
+    pub other_files: usize,
+    pub other_loc: usize,
+}
+
+impl ChurnBreakdown {
+    pub fn total_files(&self) -> usize {
+        self.prod_files + self.test_files + self.doc_files + self.other_files
+    }
+
+    pub fn total_loc(&self) -> usize {
+        self.prod_loc + self.test_loc + self.doc_loc + self.other_loc
+    }
+
+    pub fn format_summary(&self) -> String {
+        let mut summary = format!(
+            "prod {} LOC ({} files), test {} LOC ({} files), doc {} LOC ({} files)",
+            self.prod_loc,
+            self.prod_files,
+            self.test_loc,
+            self.test_files,
+            self.doc_loc,
+            self.doc_files,
+        );
+        if self.other_files > 0 {
+            summary.push_str(&format!(
+                ", other {} LOC ({} files)",
+                self.other_loc, self.other_files
+            ));
+        }
+        summary
+    }
+
+    fn record(&mut self, category: ChurnCategory, loc: usize) {
+        match category {
+            ChurnCategory::Prod => {
+                self.prod_files += 1;
+                self.prod_loc += loc;
+            }
+            ChurnCategory::Test => {
+                self.test_files += 1;
+                self.test_loc += loc;
+            }
+            ChurnCategory::Doc => {
+                self.doc_files += 1;
+                self.doc_loc += loc;
+            }
+            ChurnCategory::Other => {
+                self.other_files += 1;
+                self.other_loc += loc;
+            }
+        }
     }
 }
 
-/// Parses `git diff --numstat` and evaluates PR size & file-count budgets.
-pub fn check_pr_size_budget(
+pub fn classify_churn_path(path: &str) -> ChurnCategory {
+    let clean = path.trim_start_matches("./");
+    if crate::testgate::is_test_path(clean) {
+        return ChurnCategory::Test;
+    }
+    let lower = clean.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if DOC_FILE_EXTS.iter().any(|ext| lower.ends_with(ext))
+        || lower.starts_with("docs/")
+        || lower.starts_with("doc/")
+        || DOC_BASENAME_PREFIXES
+            .iter()
+            .any(|prefix| basename.starts_with(prefix))
+    {
+        return ChurnCategory::Doc;
+    }
+    if crate::testgate::is_source_path(clean) {
+        return ChurnCategory::Prod;
+    }
+    ChurnCategory::Other
+}
+
+fn record_numstat_into(
     numstat: &str,
-    warn_loc: usize,
-    block_loc: usize,
-    block_files: usize,
-) -> (usize, usize, Vec<String>, Vec<String>) {
-    let mut files = 0usize;
-    let mut total_loc = 0usize;
+    breakdown: &mut ChurnBreakdown,
+    mut seen: Option<&mut BTreeSet<String>>,
+) {
     for line in numstat.lines() {
         let mut parts = line.split('\t');
         let Some(add_s) = parts.next() else { continue };
@@ -155,23 +229,101 @@ pub fn check_pr_size_budget(
         if is_budget_excluded_path(&normalized) {
             continue;
         }
-        files += 1;
-        total_loc += add_s.parse::<usize>().unwrap_or(0) + del_s.parse::<usize>().unwrap_or(0);
+        let loc = add_s.parse::<usize>().unwrap_or(0) + del_s.parse::<usize>().unwrap_or(0);
+        breakdown.record(classify_churn_path(&normalized), loc);
+        if let Some(set) = seen.as_deref_mut() {
+            set.insert(normalized);
+        }
     }
+}
+
+pub fn compute_churn_breakdown(numstat: &str) -> ChurnBreakdown {
+    let mut breakdown = ChurnBreakdown::default();
+    record_numstat_into(numstat, &mut breakdown, None);
+    breakdown
+}
+
+pub fn compute_churn_breakdown_with_untracked(
+    root: &Path,
+    numstat: &str,
+    changed_files: &BTreeSet<String>,
+) -> ChurnBreakdown {
+    let mut breakdown = ChurnBreakdown::default();
+    let mut seen = BTreeSet::new();
+    record_numstat_into(numstat, &mut breakdown, Some(&mut seen));
+    for rel in changed_files {
+        let normalized = rel.trim_start_matches("./");
+        if seen.contains(normalized) || is_budget_excluded_path(normalized) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(normalized)) else {
+            continue;
+        };
+        breakdown.record(classify_churn_path(normalized), text.lines().count());
+    }
+    breakdown
+}
+
+pub(crate) fn evaluate_pr_size_budget(
+    breakdown: &ChurnBreakdown,
+    warn_loc: usize,
+    block_loc: usize,
+    block_files: usize,
+) -> (Vec<String>, Vec<String>) {
     let mut blocking = Vec::new();
     let mut warnings = Vec::new();
-    if total_loc > block_loc || files > block_files {
+    let summary = breakdown.format_summary();
+    if breakdown.prod_loc > block_loc || breakdown.prod_files > block_files {
         blocking.push(format!(
-            "loki/pr-too-large: diff is {total_loc} LOC across {files} files \
-             (budget: <={block_loc} LOC, <={block_files} files) \
-             | Fix: split into smaller focused PRs before requesting review."
+            "loki/pr-too-large: prod diff is {} LOC across {} files ({summary}; \
+             budget: <={block_loc} prod LOC, <={block_files} prod files) \
+             | Fix: split into smaller focused PRs before requesting review.",
+            breakdown.prod_loc, breakdown.prod_files,
         ));
-    } else if total_loc > warn_loc {
+    } else if breakdown.prod_loc > warn_loc {
         warnings.push(format!(
-            "loki/pr-size-warn: diff is {total_loc} LOC across {files} files (warn threshold: {warn_loc} LOC)"
+            "loki/pr-size-warn: prod diff is {} LOC across {} files ({summary}; \
+             warn threshold: {warn_loc} prod LOC)",
+            breakdown.prod_loc, breakdown.prod_files,
         ));
     }
-    (files, total_loc, blocking, warnings)
+    (blocking, warnings)
+}
+
+/// Complete report produced by `loki pre-pr`.
+#[derive(Debug, Clone, Default)]
+pub struct PrePrReport {
+    pub blocking: Vec<String>,
+    pub warnings: Vec<String>,
+    pub not_checked: Vec<String>,
+    pub changed_files: usize,
+    pub total_loc: usize,
+    pub churn: ChurnBreakdown,
+    pub tree_sha256: String,
+}
+
+impl PrePrReport {
+    pub fn passed(&self) -> bool {
+        self.blocking.is_empty()
+    }
+}
+
+/// Parses `git diff --numstat` and evaluates PR size & file-count budgets against production churn.
+pub fn check_pr_size_budget(
+    numstat: &str,
+    warn_loc: usize,
+    block_loc: usize,
+    block_files: usize,
+) -> (usize, usize, Vec<String>, Vec<String>) {
+    let breakdown = compute_churn_breakdown(numstat);
+    let (blocking, warnings) =
+        evaluate_pr_size_budget(&breakdown, warn_loc, block_loc, block_files);
+    (
+        breakdown.total_files(),
+        breakdown.total_loc(),
+        blocking,
+        warnings,
+    )
 }
 
 fn extract_added_env_vars(diff_u0: &str) -> BTreeSet<String> {
@@ -476,6 +628,7 @@ fn check_changelog_breaking_mismatch(
 }
 
 const SIBLING_DEVIATION_RULE: &str = "loki/sibling-deviation";
+const UNEXERCISED_SURFACE_RULE: &str = "loki/unexercised-surface";
 
 const CONFIG_SCHEMA_FILES: [&str; 16] = [
     "config.toml",
@@ -1221,33 +1374,48 @@ pub(crate) fn check_wave3_file_levers(
     ));
 }
 
+struct FileStructuralContext<'a> {
+    root: &'a Path,
+    test_refs: &'a BTreeSet<String>,
+    unexercised_warn: bool,
+}
+
 fn check_single_file_structural(
-    root: &Path,
+    ctx: &FileStructuralContext<'_>,
     rel: &str,
     before: Option<&str>,
     changed_loc: Option<usize>,
-    test_refs: &BTreeSet<String>,
     report: &mut PrePrReport,
 ) {
-    let Ok(after) = std::fs::read_to_string(root.join(rel)) else {
+    let Ok(after) = std::fs::read_to_string(ctx.root.join(rel)) else {
         return;
     };
     report.blocking.extend(net_new_structural(
         before,
         crate::cc_gauge::check_cc_gauge_in_package(
-            root,
+            ctx.root,
             rel,
             &after,
             crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
         ),
         |prev| {
             crate::cc_gauge::check_cc_gauge_in_package(
-                root,
+                ctx.root,
                 rel,
                 prev,
                 crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
             )
         },
+    ));
+    let unexercised_dest = if ctx.unexercised_warn {
+        &mut report.warnings
+    } else {
+        &mut report.blocking
+    };
+    unexercised_dest.extend(net_new_structural(
+        before,
+        crate::cc_gauge::check_unexercised_surface_in_package(ctx.root, rel, &after),
+        |prev| crate::cc_gauge::check_unexercised_surface_in_package(ctx.root, rel, prev),
     ));
 
     let file_changed_loc =
@@ -1257,7 +1425,7 @@ fn check_single_file_structural(
         before,
         &after,
         file_changed_loc,
-        test_refs,
+        ctx.test_refs,
         &mut report.blocking,
     );
     let cog_notes = net_new_structural(
@@ -1320,11 +1488,19 @@ fn check_slop_gate(
     }
 }
 
-pub(crate) fn sibling_deviation_demoted(cfg: &crate::config::Config) -> bool {
+fn is_rule_demoted(cfg: &crate::config::Config, rule: &str) -> bool {
     crate::config::rules_warn(cfg)
         .unwrap_or_default()
         .iter()
-        .any(|r| r == SIBLING_DEVIATION_RULE)
+        .any(|r| r == rule)
+}
+
+pub(crate) fn sibling_deviation_demoted(cfg: &crate::config::Config) -> bool {
+    is_rule_demoted(cfg, SIBLING_DEVIATION_RULE)
+}
+
+pub(crate) fn unexercised_surface_demoted(cfg: &crate::config::Config) -> bool {
+    is_rule_demoted(cfg, UNEXERCISED_SURFACE_RULE)
 }
 
 pub(crate) fn collect_sibling_deviations(
@@ -1404,19 +1580,17 @@ fn check_structural_and_hygiene_gates(
         let base_texts = crate::git::texts_at(root, base, &rel_refs, deadline).unwrap_or_default();
         let loc_map = changed_loc_by_file(numstat);
         let test_refs = collect_test_refs(root);
+        let ctx = FileStructuralContext {
+            root,
+            test_refs: &test_refs,
+            unexercised_warn: unexercised_surface_demoted(&cfg),
+        };
         for rel in &prod_sources {
             let before = base_texts
                 .get(rel)
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
-            check_single_file_structural(
-                root,
-                rel,
-                before,
-                loc_map.get(rel).copied(),
-                &test_refs,
-                report,
-            );
+            check_single_file_structural(&ctx, rel, before, loc_map.get(rel).copied(), report);
         }
         let sib_hits = collect_sibling_deviations(root, base, &cfg, changed_files);
         if sibling_deviation_demoted(&cfg) {
@@ -1433,8 +1607,12 @@ fn check_structural_and_hygiene_gates(
 pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
     let deadline = Deadline::after(90.0);
     let (numstat, diff_u0, changed_files) = collect_git_diff_inputs(root, &opts.base, deadline);
-    let (file_count, total_loc, mut blocking, mut warnings) =
-        check_pr_size_budget(&numstat, opts.warn_loc, opts.block_loc, opts.block_files);
+    let churn = {
+        let changed_set: BTreeSet<String> = changed_files.iter().cloned().collect();
+        compute_churn_breakdown_with_untracked(root, &numstat, &changed_set)
+    };
+    let (mut blocking, mut warnings) =
+        evaluate_pr_size_budget(&churn, opts.warn_loc, opts.block_loc, opts.block_files);
     let mut not_checked = Vec::new();
 
     blocking.extend(diffcov::check_diff_to_test_pairing(
@@ -1490,8 +1668,9 @@ pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
         blocking,
         warnings,
         not_checked,
-        changed_files: file_count,
-        total_loc,
+        changed_files: churn.total_files(),
+        total_loc: churn.total_loc(),
+        churn,
         tree_sha256: String::new(),
     };
 

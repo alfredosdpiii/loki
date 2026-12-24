@@ -435,6 +435,11 @@ fn collect_file_hygiene(
             )
         },
     ));
+    notes.extend(crate::pre_pr::net_new_structural(
+        before,
+        crate::cc_gauge::check_unexercised_surface_in_package(root, rel, after),
+        |prev| crate::cc_gauge::check_unexercised_surface_in_package(root, rel, prev),
+    ));
 }
 
 fn collect_written_hygiene(

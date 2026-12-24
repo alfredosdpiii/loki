@@ -59,7 +59,7 @@ pub struct AdmitVerdict {
 }
 
 /// Tier-2 structural rules deferred from write time to the Stop / pre-PR boundary.
-pub const DEFERRED_STRUCTURAL_RULES: [&str; 15] = [
+pub const DEFERRED_STRUCTURAL_RULES: [&str; 16] = [
     "loki/cc-gauge",
     "loki/slop-complexity",
     "loki/cognitive-load",
@@ -75,6 +75,7 @@ pub const DEFERRED_STRUCTURAL_RULES: [&str; 15] = [
     "loki/file-grab-bag",
     "loki/temporal-state",
     "loki/sibling-deviation",
+    "loki/unexercised-surface",
 ];
 
 /// True only for mid-refactor rules safe to defer until commit/Stop.

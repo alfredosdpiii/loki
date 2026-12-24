@@ -443,34 +443,46 @@ fn wave3_finding_rank(note: &str) -> u8 {
 
 // Runs on its own git deadline: the test run may already have spent the caller's, and a
 // failed HEAD read would make every legacy finding look net-new.
-fn check_wave3_structural(root: &Path, prod_changed: &BTreeSet<String>) -> Vec<String> {
+fn load_prod_diff_pairs(
+    root: &Path,
+    prod_changed: &BTreeSet<String>,
+) -> Vec<(String, Option<String>, String)> {
     let git_deadline = Deadline::hook();
     let rel_refs: Vec<&str> = prod_changed.iter().map(String::as_str).collect();
     let Ok(base_texts) = crate::git::texts_at(root, "HEAD", &rel_refs, git_deadline) else {
         return Vec::new();
     };
-    let loc_map = git_output(root, &["diff", "--numstat", "HEAD"], git_deadline, None)
+    let mut pairs = Vec::new();
+    for rel in prod_changed {
+        let Ok(after) = std::fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        let before = base_texts.get(rel).filter(|s| !s.is_empty()).cloned();
+        pairs.push((rel.clone(), before, after));
+    }
+    pairs
+}
+
+fn check_wave3_structural(root: &Path, prod_changed: &BTreeSet<String>) -> Vec<String> {
+    let pairs = load_prod_diff_pairs(root, prod_changed);
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let loc_map = git_output(root, &["diff", "--numstat", "HEAD"], Deadline::hook(), None)
         .map(|raw| crate::pre_pr::changed_loc_by_file(&String::from_utf8_lossy(&raw)))
         .unwrap_or_default();
     let test_refs = crate::pre_pr::collect_test_refs(root);
 
     let mut findings = Vec::new();
-    for rel in prod_changed {
-        let Ok(after) = std::fs::read_to_string(root.join(rel)) else {
-            continue;
-        };
-        let before = base_texts
-            .get(rel)
-            .map(String::as_str)
-            .filter(|s| !s.is_empty());
+    for (rel, before, after) in &pairs {
         let file_changed_loc = loc_map
             .get(rel)
             .copied()
             .unwrap_or_else(|| after.lines().filter(|line| !line.trim().is_empty()).count());
         crate::pre_pr::check_wave3_file_levers(
             rel,
-            before,
-            &after,
+            before.as_deref(),
+            after,
             file_changed_loc,
             &test_refs,
             &mut findings,
@@ -483,6 +495,58 @@ fn check_wave3_structural(root: &Path, prod_changed: &BTreeSet<String>) -> Vec<S
     });
     findings.truncate(MAX_STOP_STRUCTURAL_FINDINGS);
     findings
+}
+
+fn check_unexercised_surface_stop(root: &Path, prod_changed: &BTreeSet<String>) -> Vec<String> {
+    let mut findings = Vec::new();
+    for (rel, before, after) in load_prod_diff_pairs(root, prod_changed) {
+        findings.extend(crate::pre_pr::net_new_structural(
+            before.as_deref(),
+            crate::cc_gauge::check_unexercised_surface_in_package(root, &rel, &after),
+            |prev| crate::cc_gauge::check_unexercised_surface_in_package(root, &rel, prev),
+        ));
+    }
+    findings
+}
+
+fn route_stop_findings(
+    findings: Vec<String>,
+    demoted: bool,
+    blocking: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    for finding in findings {
+        if demoted {
+            warnings.push(finding);
+        } else if !blocking.iter().any(|b| b.starts_with(&finding)) {
+            blocking.push(finding);
+        }
+    }
+}
+
+fn append_stop_churn_warnings(
+    root: &Path,
+    changed: &[String],
+    include_breakdown: bool,
+    warnings: &mut Vec<String>,
+) {
+    let numstat = git_output(root, &["diff", "--numstat", "HEAD"], Deadline::hook(), None)
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+        .unwrap_or_default();
+    let changed_set: BTreeSet<String> = changed.iter().cloned().collect();
+    let churn = crate::pre_pr::compute_churn_breakdown_with_untracked(root, &numstat, &changed_set);
+    if include_breakdown && churn.total_loc() > 0 {
+        warnings.push(format!("loki/churn-breakdown: {}", churn.format_summary()));
+    }
+    if churn.prod_loc > crate::pre_pr::DEFAULT_WARN_LOC {
+        let (_, size_warnings) = crate::pre_pr::evaluate_pr_size_budget(
+            &churn,
+            crate::pre_pr::DEFAULT_WARN_LOC,
+            usize::MAX,
+            usize::MAX,
+        );
+        warnings.extend(size_warnings);
+    }
 }
 
 /// Runs the deterministic test & coverage stop-gate for `root`.
@@ -594,14 +658,21 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
         }
     }
 
-    let sib_warn = crate::pre_pr::sibling_deviation_demoted(config);
-    for finding in crate::pre_pr::collect_sibling_deviations(root, "HEAD", config, &changed) {
-        if sib_warn {
-            warnings.push(finding);
-        } else if !blocking.iter().any(|b| b.starts_with(&finding)) {
-            blocking.push(finding);
-        }
-    }
+    route_stop_findings(
+        crate::pre_pr::collect_sibling_deviations(root, "HEAD", config, &changed),
+        crate::pre_pr::sibling_deviation_demoted(config),
+        &mut blocking,
+        &mut warnings,
+    );
+    route_stop_findings(
+        check_unexercised_surface_stop(root, &prod_changed),
+        crate::pre_pr::unexercised_surface_demoted(config),
+        &mut blocking,
+        &mut warnings,
+    );
+
+    let include_breakdown = blocking.is_empty() || retries < MAX_STOP_RETRIES;
+    append_stop_churn_warnings(root, &changed, include_breakdown, &mut warnings);
 
     if blocking.is_empty() {
         if let Some(ref path) = retry_file {
