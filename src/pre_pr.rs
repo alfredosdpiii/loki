@@ -1275,6 +1275,30 @@ where
     filter_net_new_structural(after_notes, run_before(before_text))
 }
 
+pub(crate) fn net_new_inline_reinventions(
+    rel: &str,
+    before: Option<&str>,
+    after: &str,
+    helpers: &[crate::hdc_clone::HelperSketch],
+) -> Vec<String> {
+    if helpers.is_empty() {
+        return Vec::new();
+    }
+    net_new_structural(
+        before,
+        crate::hdc_clone::format_inline_reinvention_advisories(
+            rel,
+            &crate::hdc_clone::find_inline_reinventions(rel, after, helpers),
+        ),
+        |prev| {
+            crate::hdc_clone::format_inline_reinvention_advisories(
+                rel,
+                &crate::hdc_clone::find_inline_reinventions(rel, prev, helpers),
+            )
+        },
+    )
+}
+
 pub(crate) fn changed_loc_by_file(numstat: &str) -> BTreeMap<String, usize> {
     let mut by_file = BTreeMap::new();
     for line in numstat.lines() {
@@ -1378,6 +1402,7 @@ struct FileStructuralContext<'a> {
     root: &'a Path,
     test_refs: &'a BTreeSet<String>,
     unexercised_warn: bool,
+    head_helpers: &'a [crate::hdc_clone::HelperSketch],
 }
 
 fn check_single_file_structural(
@@ -1416,6 +1441,12 @@ fn check_single_file_structural(
         before,
         crate::cc_gauge::check_unexercised_surface_in_package(ctx.root, rel, &after),
         |prev| crate::cc_gauge::check_unexercised_surface_in_package(ctx.root, rel, prev),
+    ));
+    report.warnings.extend(net_new_inline_reinventions(
+        rel,
+        before,
+        &after,
+        ctx.head_helpers,
     ));
 
     let file_changed_loc =
@@ -1580,10 +1611,12 @@ fn check_structural_and_hygiene_gates(
         let base_texts = crate::git::texts_at(root, base, &rel_refs, deadline).unwrap_or_default();
         let loc_map = changed_loc_by_file(numstat);
         let test_refs = collect_test_refs(root);
+        let head_helpers = crate::hdc_clone::load_head_helper_sketches(root, "");
         let ctx = FileStructuralContext {
             root,
             test_refs: &test_refs,
             unexercised_warn: unexercised_surface_demoted(&cfg),
+            head_helpers: &head_helpers,
         };
         for rel in &prod_sources {
             let before = base_texts

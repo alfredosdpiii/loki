@@ -358,6 +358,12 @@ fn collect_file_hygiene(
         crate::hdc_clone::find_hdc_clones(rel, after),
         |prev| crate::hdc_clone::find_hdc_clones(rel, prev),
     ));
+    if !crate::testgate::is_test_path(rel) {
+        let helpers = crate::hdc_clone::load_head_helper_sketches(root, rel);
+        warnings.extend(crate::pre_pr::net_new_inline_reinventions(
+            rel, before, after, &helpers,
+        ));
+    }
     warnings.extend(crate::pre_pr::net_new_structural(
         before,
         crate::verifier_lock::check_mdl_boilerplate(rel, after),
