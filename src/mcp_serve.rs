@@ -1,10 +1,11 @@
 //! Proactive pre-edit MCP server (`loki mcp-serve`, `<200 KB`, `<1 ms` dispatch).
 //!
-//! Exposes 3 read-only/dry-run tools over JSON-RPC 2.0 stdio so agents check constraints and
-//! validate edits *before* touching disk and wasting turns on hook rejections:
+//! Exposes 4 read-only/dry-run tools over JSON-RPC 2.0 stdio so agents check constraints,
+//! discover reusable helpers, and validate edits *before* touching disk:
 //! - `get_file_constraints(path, session_id?)`
-//! - `validate_patch_dry_run(path, content)`
+//! - `validate_patch_dry_run(path, content, tier?)`
 //! - `check_invariants(paths[])`
+//! - `get_reusable_helpers(path, query?, limit?)`
 
 use crate::config;
 use crate::infra_rules;
@@ -34,12 +35,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "validate_patch_dry_run",
-            "description": "Run Loki deterministic static checks on proposed file content in memory without modifying disk.",
+            "description": "Run Loki's real write-time deterministic pipeline (security, anti-gaming, complexity/cc-gauge, cognitive load, typing, linters) on proposed file content in memory without modifying disk.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "content": { "type": "string" }
+                    "content": { "type": "string" },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["fast", "full"],
+                        "description": "fast = pure in-process static/structural checks (<20ms); full = full write-time protect pipeline including external linters (default)."
+                    }
                 },
                 "required": ["path", "content"]
             }
@@ -54,6 +60,19 @@ fn tool_definitions() -> Value {
                     "session_id": { "type": "string" }
                 },
                 "required": ["paths"]
+            }
+        },
+        {
+            "name": "get_reusable_helpers",
+            "description": "List nearby reusable helpers and real call-site examples in the repository before implementing new utilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+                },
+                "required": ["path"]
             }
         }
     ])
@@ -84,36 +103,145 @@ fn eval_get_file_constraints(root: &Path, state_dir: &Path, args: &Value) -> Val
     })
 }
 
-fn eval_validate_patch_dry_run(root: &Path, args: &Value) -> Value {
-    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-    let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-    let before = std::fs::read_to_string(root.join(path)).ok();
-    let before_ref = before.as_deref();
-
-    let mut findings = trojan::check_invisible_unicode(path, content);
-    findings.extend(trojan::check_cuckoo_config(
-        path,
-        before_ref.unwrap_or(""),
-        content,
-    ));
-    findings.extend(reward_hack::check_reward_hacking(
+fn eval_fast_structural_dry_run(
+    root: &Path,
+    path: &str,
+    before_ref: Option<&str>,
+    content: &str,
+) -> (Vec<String>, Vec<String>) {
+    let before = before_ref.unwrap_or("");
+    let mut blocking = trojan::check_invisible_unicode(path, content);
+    blocking.extend(trojan::check_cuckoo_config(path, before, content));
+    blocking.extend(reward_hack::check_reward_hacking(
         root, path, before_ref, content,
     ));
-    findings.extend(pr_rules::check_pr_rules(path, before_ref, content));
-    findings.extend(infra_rules::check_infra_write_rules(
+    blocking.extend(pr_rules::check_pr_rules(path, before_ref, content));
+    blocking.extend(infra_rules::check_infra_write_rules(
         path, before_ref, content,
     ));
     let graph = SchemaGraph::load_from_repo(root);
-    findings.extend(schema_guard::check_schema_rules(
+    blocking.extend(schema_guard::check_schema_rules(
         &graph, path, before_ref, content,
     ));
-    findings.extend(schema_guard::check_vacuous_authz(path, before_ref, content));
+    blocking.extend(schema_guard::check_vacuous_authz(path, before_ref, content));
+    if let Ok(content_hits) = crate::rules::content_rule_violations(
+        &[(path.to_string(), before.to_string(), content.to_string())],
+        true,
+    ) {
+        blocking.extend(content_hits);
+    }
+    blocking.extend(crate::pre_pr::net_new_structural(
+        before_ref,
+        crate::cc_gauge::check_cc_gauge_in_package(
+            root,
+            path,
+            content,
+            crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+        ),
+        |prev| {
+            crate::cc_gauge::check_cc_gauge_in_package(
+                root,
+                path,
+                prev,
+                crate::cc_gauge::DEFAULT_GAUGE_CC_LIMIT,
+            )
+        },
+    ));
+    blocking.extend(crate::pre_pr::net_new_structural(
+        before_ref,
+        crate::cognitive::check_cognitive_load(path, content),
+        |prev| crate::cognitive::check_cognitive_load(path, prev),
+    ));
+    for f in crate::datamodel::check_loose_python_types(path, before, content) {
+        blocking.push(format!("{path}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::datamodel::check_loose_ts_types(path, before, content)
+        .into_iter()
+        .chain(crate::datamodel::check_loose_go_types(path, before, content))
+    {
+        blocking.push(format!("{path}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    let mut warnings = crate::pre_pr::net_new_structural(
+        before_ref,
+        crate::crash_prefix::check_unprotected_persistence(path, content),
+        |prev| crate::crash_prefix::check_unprotected_persistence(path, prev),
+    );
+    let (df_block, df_warn) = crate::dataflow::check_dataflow(path, before_ref, content);
+    blocking.extend(df_block);
+    warnings.extend(df_warn);
+    let (ds_block, ds_warn) = crate::design_slop::check_design_slop(root, path, before_ref, content);
+    blocking.extend(ds_block);
+    warnings.extend(ds_warn);
+    blocking.sort();
+    blocking.dedup();
+    (blocking, warnings)
+}
+
+fn eval_validate_patch_dry_run(root: &Path, args: &Value) -> Value {
+    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+    let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+    let tier = args.get("tier").and_then(Value::as_str).unwrap_or("full");
+    let before = std::fs::read_to_string(root.join(path)).ok();
+    let before_ref = before.as_deref();
+
+    let (blocking, warnings) = if tier == "fast" {
+        eval_fast_structural_dry_run(root, path, before_ref, content)
+    } else {
+        let mut cfg = config::load_config(root).unwrap_or_default();
+        // Force strict pre-write evaluation in dry-run so every check surfaces before disk write.
+        cfg.insert("pre_write".to_string(), json!("strict"));
+        let envelope = json!({"tool_name": "write", "tool_input": {"content": content}});
+        let resolved = crate::resolve(root);
+        match crate::run::protect_with(
+            &resolved,
+            &cfg,
+            &[path.to_string()],
+            Some(("ultron", &envelope)),
+        ) {
+            Ok(report) => (report.blocking, report.warnings),
+            Err(_) => eval_fast_structural_dry_run(root, path, before_ref, content),
+        }
+    };
 
     json!({
         "path": path,
-        "ok": findings.is_empty(),
-        "finding_count": findings.len(),
-        "findings": findings,
+        "tier": tier,
+        "ok": blocking.is_empty(),
+        "finding_count": blocking.len(),
+        "findings": blocking,
+        "warnings": warnings,
+    })
+}
+
+fn eval_get_reusable_helpers(root: &Path, args: &Value) -> Value {
+    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+    let query = args.get("query").and_then(Value::as_str);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(8);
+    let helpers = crate::preread::list_reusable_helpers(root, path, query, limit);
+    let items: Vec<Value> = helpers
+        .into_iter()
+        .map(|h| {
+            json!({
+                "name": h.name,
+                "file": h.file,
+                "line": h.line,
+                "lang": h.lang,
+                "example": h.example.map(|ex| json!({
+                    "file": ex.call_file,
+                    "line": ex.call_line,
+                    "snippet": ex.snippet,
+                })),
+            })
+        })
+        .collect();
+    json!({
+        "path": path,
+        "count": items.len(),
+        "helpers": items,
     })
 }
 
@@ -191,6 +319,7 @@ pub fn handle_jsonrpc_request(root: &Path, state_dir: &Path, msg: &Value) -> Opt
                 "get_file_constraints" => eval_get_file_constraints(root, state_dir, args),
                 "validate_patch_dry_run" => eval_validate_patch_dry_run(root, args),
                 "check_invariants" => eval_check_invariants(root, args),
+                "get_reusable_helpers" => eval_get_reusable_helpers(root, args),
                 _ => {
                     return Some(json!({
                         "jsonrpc": "2.0",
@@ -243,7 +372,7 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
 
         let dry_req = json!({
             "jsonrpc": "2.0",

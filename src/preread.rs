@@ -1212,6 +1212,80 @@ fn format_reuse_summary(items: Vec<String>, hint: Option<(usize, CallSiteHint)>)
     truncate_chars(&format!("{PREFIX}{kept_joined}{suffix}"), MAX_LINE_CHARS)
 }
 
+/// Structured reusable-helper recommendation returned to `loki mcp-serve` and `read-context`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReusableHelper {
+    pub name: String,
+    pub file: String,
+    pub line: usize,
+    pub lang: String,
+    pub example: Option<CallSiteHint>,
+}
+
+/// Lists nearby reusable helpers in `root` for `relative`, optionally filtered by `query`.
+pub fn list_reusable_helpers(
+    root: &Path,
+    relative: &str,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<ReusableHelper> {
+    let lang = language_family(relative);
+    let index = load_symbol_index(root);
+    let target_dir = parent_dir(relative);
+    let query_lower = query
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty());
+
+    let mut ranked: Vec<(u8, String, String, usize, String)> = index
+        .into_iter()
+        .flat_map(|(name, entries)| {
+            let q = query_lower.as_deref();
+            entries.into_iter().filter_map(move |entry| {
+                if entry.file == relative {
+                    return None;
+                }
+                if let Some(expected_lang) = lang
+                    && entry.lang != expected_lang
+                {
+                    return None;
+                }
+                if let Some(needle) = q {
+                    let in_name = name.to_ascii_lowercase().contains(needle);
+                    let in_file = entry.file.to_ascii_lowercase().contains(needle);
+                    if !in_name && !in_file {
+                        return None;
+                    }
+                }
+                let rank = helper_candidate_rank(&entry.file, target_dir);
+                Some((rank, entry.file, name.clone(), entry.line, entry.lang))
+            })
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
+    ranked.truncate(limit.clamp(1, 20));
+
+    ranked
+        .into_iter()
+        .map(|(_, file, name, line, entry_lang)| {
+            let example =
+                find_real_call_site_excluding(root, &name, &file, &entry_lang, Some(relative));
+            ReusableHelper {
+                name,
+                file,
+                line,
+                lang: entry_lang,
+                example,
+            }
+        })
+        .collect()
+}
+
 fn reuse_summary(root: &Path, relative: &str, lang: &str) -> Option<String> {
     let index = load_symbol_index(root);
     let target_dir = parent_dir(relative);

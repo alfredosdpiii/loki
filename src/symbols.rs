@@ -45,13 +45,7 @@ const GENERIC_NAMES: [&str; 35] = [
 fn is_test_or_ignored(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     SKIP_DIRS.iter().any(|dir| lower.contains(dir))
-        || lower.contains("/test")
-        || lower.starts_with("test/")
-        || lower.starts_with("tests/")
-        || lower.starts_with("test_")
-        || lower.contains("_test.")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
+        || crate::testgate::is_test_path(path)
         || lower.contains("fixtures/")
 }
 

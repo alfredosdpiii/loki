@@ -24,6 +24,8 @@ const CODEX_HOOKS: &[u8] = include_bytes!("../templates/codex-hooks.json");
 const CURSOR_HOOKS: &[u8] = include_bytes!("../templates/cursor-hooks.json");
 const WINDSURF_HOOKS: &[u8] = include_bytes!("../templates/windsurf-hooks.json");
 const OPENCODE_HOOKS: &[u8] = include_bytes!("../templates/opencode-hooks.json");
+const COPILOT_HOOKS: &[u8] = include_bytes!("../templates/copilot-hooks.json");
+const GEMINI_HOOKS: &[u8] = include_bytes!("../templates/gemini-hooks.json");
 const FACTORY_HOOKS: &[u8] = include_bytes!("../templates/factory-hooks.json");
 const OXLINTRC: &[u8] = include_bytes!("../templates/.oxlintrc.json");
 const CREDO: &[u8] = include_bytes!("../templates/.credo.exs");
@@ -453,6 +455,8 @@ fn install_agent_hooks(target: &Path) -> Result<(), InitError> {
         (".cursor/hooks.json", CURSOR_HOOKS),
         (".windsurf/hooks.json", WINDSURF_HOOKS),
         (".opencode/hooks.json", OPENCODE_HOOKS),
+        (".github/hooks/loki.json", COPILOT_HOOKS),
+        (".gemini/settings.json", GEMINI_HOOKS),
     ] {
         let destination = target.join(destination);
         let existing = read_json_object(&destination)?;
@@ -740,6 +744,19 @@ fn install_single_host_hook(target: &Path, host: &str) -> Result<(), InitError> 
                 merge_hook_config(existing, &template(OPENCODE_HOOKS))?,
             )
         }
+        "copilot" => {
+            let dest = target.join(".github/hooks/loki.json");
+            let existing = read_json_object(&dest)?;
+            write_json(
+                &dest,
+                merge_hook_config(existing, &template(COPILOT_HOOKS))?,
+            )
+        }
+        "gemini" => {
+            let dest = target.join(".gemini/settings.json");
+            let existing = read_json_object(&dest)?;
+            write_json(&dest, merge_hook_config(existing, &template(GEMINI_HOOKS))?)
+        }
         "agy" => install_agy_hooks(target),
         "factory" => {
             let factory = target.join(".factory/hooks.json");
@@ -749,7 +766,7 @@ fn install_single_host_hook(target: &Path, host: &str) -> Result<(), InitError> 
         }
         "pi" | "omp" => install_shims(target),
         other => Err(format!(
-            "unknown --host `{other}` (expected claude, codex, cursor, windsurf, opencode, agy, factory, pi, or omp)"
+            "unknown --host `{other}` (expected claude, codex, cursor, windsurf, opencode, copilot, gemini, agy, factory, pi, or omp)"
         )),
     }
 }

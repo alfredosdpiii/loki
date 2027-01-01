@@ -174,8 +174,16 @@ const THRASH_BACKOFF_WINDOW_SECS: u64 = 600;
 const THRASH_BACKOFF_MIN_EDITS: usize = 5;
 pub const MAX_CONSECUTIVE_RULE_STRIKES: usize = 2;
 
-const SLOP_BLOCK_HYGIENE_RULES: [&str; 23] = [
+const SLOP_BLOCK_HYGIENE_RULES: [&str; 31] = [
     ": loki/positional-record:",
+    ": loki/ambiguous-none-on-error:",
+    ": loki/dual-fallback-parser:",
+    ": loki/ts-any-dodge:",
+    ": loki/ts-suppression-no-reason:",
+    ": loki/go-any-sprawl:",
+    ": loki/go-unchecked-type-assert:",
+    ": loki/local-taint-sql:",
+    ": loki/local-taint-cmd:",
     ": loki/rebuilt-dispatch-table:",
     ": loki/data-clump:",
     ": loki/stringly-typed-record:",
@@ -409,6 +417,9 @@ fn collect_file_hygiene(
     warnings.extend(crate::cognitive::check_monolithic_test_file(
         root, rel, after,
     ));
+    let (ds_block, ds_warn) = crate::design_slop::check_design_slop(root, rel, before, after);
+    notes.extend(ds_block);
+    warnings.extend(ds_warn);
     let fmt = |f: crate::datamodel::DataModelFinding| {
         format!("{rel}:{}: {}: {}", f.line, f.rule, f.message)
     };
@@ -417,6 +428,19 @@ fn collect_file_hygiene(
             .into_iter()
             .map(fmt),
     );
+    notes.extend(
+        crate::datamodel::check_loose_ts_types(rel, before.unwrap_or(""), after)
+            .into_iter()
+            .map(fmt),
+    );
+    notes.extend(
+        crate::datamodel::check_loose_go_types(rel, before.unwrap_or(""), after)
+            .into_iter()
+            .map(fmt),
+    );
+    let (df_block, df_warn) = crate::dataflow::check_dataflow(rel, before, after);
+    notes.extend(df_block);
+    warnings.extend(df_warn);
     notes.extend(
         crate::datamodel::check_anonymous_dispatch_handlers(rel, before.unwrap_or(""), after)
             .into_iter()
@@ -830,6 +854,9 @@ fn defer_hook_obligations(
             .collect();
         ledger.defer_structural(rel, &owned);
     }
+    for rel in rels {
+        warnings.extend(ledger.breakpoint_advisories(rel));
+    }
     if !structural.is_empty() {
         warnings.push(format!(
             "loki: {} structural obligation(s) deferred to Stop",
@@ -963,6 +990,11 @@ pub fn hook_violations(
             gd,
             &target_refs,
         ));
+        for rel in &rel_targets {
+            let (sc_block, sc_warn) = crate::scope_guard::check_scope_creep(root, gd, rel);
+            messages.extend(sc_block);
+            warnings.extend(sc_warn);
+        }
         for rel in &rel_targets {
             let scored: Vec<String> = messages.iter().chain(&structural).cloned().collect();
             let (score, flagged_lines) =

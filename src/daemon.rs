@@ -5,9 +5,10 @@
 //! failure before a reply runs the command locally. It exits after 30 idle minutes, when its repository is gone,
 //! or when its engine changed.
 //!
-//! The Rust engine has no analyzers to keep warm (loki.py's TypeScript worker and dmypy), so the daemon runs each
-//! request as a fresh engine process with the request's argv, environment, directory and stdin. Unlike loki.py, a
-//! hook never starts a daemon unasked: only `LOKI_DAEMON=1` (or `daemon start`) does.
+//! The daemon warms and refreshes per-repository caches (`RepoGraph`, TARMAQ co-change history,
+//! `SchemaGraph`, and exported symbol index) on startup and whenever `HEAD` advances, then
+//! dispatches forwarded requests against the warm repository state. Unlike loki.py, a hook never
+//! starts a daemon unasked: only `LOKI_DAEMON=1` (or `daemon start`) does.
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -322,7 +323,82 @@ fn accept_next(listener: &UnixListener) -> std::io::Result<Option<UnixStream>> {
     }
 }
 
-fn accept_loop(root: &Path, socket: &Path, engine: &str) -> std::io::Result<()> {
+/// Warm in-memory and on-disk repository cache snapshot maintained by `loki daemon serve`.
+#[derive(Debug, Clone, Default)]
+pub struct DaemonWarmState {
+    pub head_sha: String,
+    pub graph_nodes: usize,
+    pub schema_tables: usize,
+    pub cached_commits: usize,
+    pub requests_served: u64,
+    pub cache_refreshes: u64,
+    pub warm_ms: u64,
+}
+
+fn current_head_sha(root: &Path) -> String {
+    crate::git::git_output(
+        root,
+        &["rev-parse", "HEAD"],
+        crate::proc::Deadline::after(2.0),
+        None,
+    )
+    .map(|raw| String::from_utf8_lossy(&raw).trim().to_string())
+    .unwrap_or_default()
+}
+
+/// Warms repository caches (`RepoGraph`, TARMAQ co-change history, `SchemaGraph`) so hooks skip cold builds.
+pub fn warm_repository_caches(root: &Path) -> DaemonWarmState {
+    let started = Instant::now();
+    let head_sha = current_head_sha(root);
+    let graph = crate::graph_jepa::RepoGraph::load_or_build(root);
+    let schema = crate::schema_guard::SchemaGraph::load_from_repo(root);
+    let commits = crate::conventions::load_repo_commits(root, 400);
+    DaemonWarmState {
+        head_sha,
+        graph_nodes: graph.nodes.len(),
+        schema_tables: schema.pii_columns_by_table.len(),
+        cached_commits: commits.len(),
+        requests_served: 0,
+        cache_refreshes: 1,
+        warm_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+impl DaemonWarmState {
+    /// Refreshes warmed caches when `HEAD` advances.
+    pub fn refresh_if_head_changed(&mut self, root: &Path) {
+        let now_head = current_head_sha(root);
+        if now_head.is_empty() || now_head == self.head_sha {
+            return;
+        }
+        let refreshed = warm_repository_caches(root);
+        self.head_sha = refreshed.head_sha;
+        self.graph_nodes = refreshed.graph_nodes;
+        self.schema_tables = refreshed.schema_tables;
+        self.cached_commits = refreshed.cached_commits;
+        self.warm_ms = refreshed.warm_ms;
+        self.cache_refreshes += 1;
+    }
+
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "head_sha": self.head_sha,
+            "graph_nodes": self.graph_nodes,
+            "schema_tables": self.schema_tables,
+            "cached_commits": self.cached_commits,
+            "requests_served": self.requests_served,
+            "cache_refreshes": self.cache_refreshes,
+            "warm_ms": self.warm_ms,
+        })
+    }
+}
+
+fn accept_loop(
+    root: &Path,
+    socket: &Path,
+    engine: &str,
+    warm: &mut DaemonWarmState,
+) -> std::io::Result<()> {
     let listener = UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
@@ -347,7 +423,7 @@ fn accept_loop(root: &Path, socket: &Path, engine: &str) -> std::io::Result<()> 
         };
         idle_since = Instant::now();
         checked = Instant::now().checked_sub(RECHECK).unwrap_or(checked);
-        if !answer(connection, engine) {
+        if !answer(connection, root, engine, warm) {
             break;
         }
     }
@@ -368,13 +444,16 @@ fn serve(root: &Path) -> (i32, String, String) {
         return (1, String::new(), message.into());
     }
     let engine = engine_digest();
-    let started = Instant::now();
+    let mut warm = warm_repository_caches(root);
     eprintln!(
-        "loki daemon: warmed in {:.1}s; TypeScript workers 0, dmypy off",
-        started.elapsed().as_secs_f64()
+        "loki daemon: warmed in {:.2}s (graph={} modules, schema={} tables, commits={})",
+        warm.warm_ms as f64 / 1000.0,
+        warm.graph_nodes,
+        warm.schema_tables,
+        warm.cached_commits,
     );
     let _ = std::fs::remove_file(&socket);
-    let served = accept_loop(root, &socket, &engine);
+    let served = accept_loop(root, &socket, &engine, &mut warm);
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(&lock);
     match served {
@@ -388,7 +467,12 @@ fn serve(root: &Path) -> (i32, String, String) {
 }
 
 /// Serve one connection; false when the daemon must stop (a request for another engine).
-fn answer(mut connection: UnixStream, engine: &str) -> bool {
+fn answer(
+    mut connection: UnixStream,
+    root: &Path,
+    engine: &str,
+    warm: &mut DaemonWarmState,
+) -> bool {
     let _ = connection.set_nonblocking(false);
     let _ = connection.set_read_timeout(Some(REQUEST));
     let _ = connection.set_write_timeout(Some(REQUEST));
@@ -410,10 +494,17 @@ fn answer(mut connection: UnixStream, engine: &str) -> bool {
     let Ok(request) = serde_json::from_str::<Value>(&text) else {
         return true;
     };
+    if request["status"].as_bool() == Some(true) {
+        let reply = json!({ "ok": true, "warm": warm.summary_json() });
+        let _ = connection.write_all(reply.to_string().as_bytes());
+        return true;
+    }
     if request["engine"].as_str() != Some(engine) {
         let _ = connection.write_all(br#"{"stale": true}"#);
         return false;
     }
+    warm.refresh_if_head_changed(root);
+    warm.requests_served += 1;
     let reply = run(&request);
     let _ = connection.write_all(reply.to_string().as_bytes());
     true

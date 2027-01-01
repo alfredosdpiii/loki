@@ -242,6 +242,43 @@ impl ObligationLedger {
         self.open.len() < before
     }
 
+    /// Deterministic subtask-breakpoint check: when an edit moves into a different top-level
+    /// directory than files that still hold open structural obligations, surfaces a concise
+    /// advisory reminder so the agent cleans up the settled subtask before moving on.
+    pub fn breakpoint_advisories(&self, current_file: &str) -> Vec<String> {
+        let cur_dir = current_file
+            .trim_start_matches("./")
+            .split_once('/')
+            .map_or(".", |(d, _)| d);
+        let mut by_other_file: BTreeMap<&str, usize> = BTreeMap::new();
+        for ob in &self.open {
+            if !ob.structural || ob.file == current_file {
+                continue;
+            }
+            let ob_dir = ob
+                .file
+                .trim_start_matches("./")
+                .split_once('/')
+                .map_or(".", |(d, _)| d);
+            if ob_dir != cur_dir {
+                *by_other_file.entry(ob.file.as_str()).or_insert(0) += 1;
+            }
+        }
+        if by_other_file.is_empty() {
+            return Vec::new();
+        }
+        let summary: Vec<String> = by_other_file
+            .into_iter()
+            .take(4)
+            .map(|(f, n)| format!("{f} ({n})"))
+            .collect();
+        vec![format!(
+            "loki[breakpoint]: open structural obligations remain in previous module(s): {} \
+             | consider settling them before expanding into `{cur_dir}/`.",
+            summary.join(", ")
+        )]
+    }
+
     /// Commit / Stop-gate check: returns all open obligations as blocking diagnostics, deduplicated.
     pub fn commit_blockers(&self) -> Vec<String> {
         let mut out: Vec<String> = self

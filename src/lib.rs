@@ -23,13 +23,16 @@ pub mod cognitive;
 pub mod cohesion;
 pub mod color;
 pub mod compat;
+pub mod compile_rules;
 pub mod config;
 pub mod conventions;
 pub mod crash_prefix;
 pub mod daemon;
+pub mod dataflow;
 pub mod datamodel;
 pub mod deadcode;
 pub mod defuse_mpnn;
+pub mod design_slop;
 pub mod diag;
 pub mod diffcov;
 pub mod diffguard;
@@ -74,6 +77,7 @@ pub mod pyast;
 pub mod pyjson;
 pub mod ratchet;
 pub mod registry;
+pub mod review_packet;
 pub mod reward_hack;
 pub mod role_knn;
 pub mod rule_lifecycle;
@@ -82,6 +86,7 @@ pub mod run;
 pub mod sandbox;
 pub mod scan;
 pub mod schema_guard;
+pub mod scope_guard;
 pub mod scope_ssm;
 pub mod settings;
 pub mod settle;
@@ -1417,6 +1422,8 @@ fn supported_harness_tools(harness: &str) -> &'static [&'static str] {
         "opencode" => &["Edit", "Write", "edit", "write", "patch"],
         "factory" => &["Create", "Edit", "ApplyPatch"],
         "agy" => &["write_file", "edit_file"],
+        "copilot" => &["write_file", "edit_file", "create_file", "Write", "Edit"],
+        "gemini" => &["write_file", "replace", "edit_file", "Write", "Edit"],
         _ => &[],
     }
 }
@@ -1436,7 +1443,7 @@ fn raw_target_path<'a>(
             .get("file_path")
             .or_else(|| input.get("target_file"))
             .or_else(|| input.get("path")),
-        ("opencode", _) => input
+        ("opencode" | "copilot" | "gemini", _) => input
             .get("file_path")
             .or_else(|| input.get("filePath"))
             .or_else(|| input.get("path")),

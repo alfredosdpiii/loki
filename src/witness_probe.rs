@@ -15,6 +15,7 @@ use crate::sandbox;
 pub const WITNESS_RULE: &str = "loki/witness";
 
 const DRIVER: &str = include_str!("witness_driver.py");
+const JS_DRIVER: &str = include_str!("witness_driver.mjs");
 const PROBE_TIMEOUT_SECS: f64 = 2.5;
 
 /// Observed outcome of one real validator invocation.
@@ -237,6 +238,65 @@ pub fn run_witness_probes(
 
     let nonce = make_nonce();
     let Some(stdout) = run_driver_in_sandbox(root, python, file, &nonce, timeout) else {
+        return Vec::new();
+    };
+    parse_driver_rows(&stdout, &nonce)
+        .iter()
+        .filter_map(|(name, probe)| evaluate_probe(display_path, name, probe))
+        .collect()
+}
+
+fn run_js_driver_in_sandbox(
+    root: &Path,
+    runtime: &str,
+    file: &Path,
+    nonce: &str,
+    timeout: f64,
+) -> Option<String> {
+    let args = vec![
+        "--input-type=module".to_string(),
+        "-e".to_string(),
+        JS_DRIVER.to_string(),
+        "--".to_string(),
+        file.to_string_lossy().into_owned(),
+        nonce.to_string(),
+    ];
+    let spec = sandbox::resolve_readonly_probe_spec(root, runtime, &args).ok()?;
+    let mut cmd = Vec::with_capacity(1 + spec.args.len());
+    cmd.push(spec.program);
+    cmd.extend(spec.args);
+
+    let output = proc::run(&cmd, root, None, &[], timeout).ok()?;
+    if output.code != 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs the strict read-only sandboxed JS/ESM witness probe driver on `file` (`.js`/`.mjs`).
+/// Abstains cleanly if `node` or the OS sandbox is unavailable.
+pub fn run_js_witness_probes(
+    root: &Path,
+    runtime: &str,
+    file: &Path,
+    display_path: &str,
+    deadline: Deadline,
+) -> Vec<String> {
+    let lower = display_path.to_ascii_lowercase();
+    if !(lower.ends_with(".mjs") || lower.ends_with(".js"))
+        || crate::testgate::is_test_path(display_path)
+    {
+        return Vec::new();
+    }
+    let Ok(remaining) = deadline.timeout() else {
+        return Vec::new();
+    };
+    let timeout = remaining.min(PROBE_TIMEOUT_SECS);
+    if timeout <= 0.05 {
+        return Vec::new();
+    }
+    let nonce = make_nonce();
+    let Some(stdout) = run_js_driver_in_sandbox(root, runtime, file, &nonce, timeout) else {
         return Vec::new();
     };
     parse_driver_rows(&stdout, &nonce)

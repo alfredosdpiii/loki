@@ -162,10 +162,11 @@ fn run_shape(root: &Path, args: &[String]) -> ExitCode {
 fn run_verify(root: &Path, args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: loki verify [-h]\n\nRun project tests and enforce a 75% coverage floor on changed modules."
+            "usage: loki verify [-h] [--affected]\n\nRun project tests and enforce a 75% coverage floor on changed modules.\n  --affected  Run only tests mapped via reverse imports, TARMAQ co-change, and stem proximity."
         );
         return ExitCode::SUCCESS;
     }
+    let affected = args.iter().any(|a| a == "--affected");
     let config = match loki::run::load(root) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -173,7 +174,12 @@ fn run_verify(root: &Path, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let report = match loki::testgate::verify(root, &config, Deadline::after(55.0)) {
+    let result = if affected {
+        loki::testgate::verify_affected(root, &config, Deadline::after(55.0))
+    } else {
+        loki::testgate::verify(root, &config, Deadline::after(55.0))
+    };
+    let report = match result {
         Ok(rep) => rep,
         Err(err) => {
             eprintln!("loki: {}", err.message());
@@ -420,9 +426,9 @@ fn cmd_conventions(root: &Path, args: &[String]) -> ExitCode {
 fn cmd_pre_pr(root: &Path, args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: loki pre-pr [-h] [--base BASE] [--max-loc N] [--run-ci] [--stress-tests] [--json]\n\n\
+            "usage: loki pre-pr [-h] [--base BASE] [--max-loc N] [--run-ci] [--stress-tests] [--env-twin CMD] [--attest PATH] [--json]\n\n\
              Run deterministic pre-PR gates: size budget, diff-to-test pairing, diff-line/branch coverage, \
-             env/route/manifest wiring, local CI parity, and 3x shuffled new-test stress."
+             env/route/manifest wiring, local CI parity, 3x shuffled new-test stress, optional env-twin check, and DSSE attestation."
         );
         return ExitCode::SUCCESS;
     }
@@ -437,7 +443,49 @@ fn cmd_pre_pr(root: &Path, args: &[String]) -> ExitCode {
         run_ci: args.iter().any(|a| a == "--run-ci"),
         stress_tests: args.iter().any(|a| a == "--stress-tests"),
     };
-    let report = loki::pre_pr::run_pre_pr(root, &opts);
+    let mut report = loki::pre_pr::run_pre_pr(root, &opts);
+    if let Some(twin_cmd_raw) = flag_value(args, "--env-twin") {
+        let twin_cmd: Vec<String> = twin_cmd_raw
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        if !twin_cmd.is_empty() {
+            report.blocking.extend(loki::env_twin::check_env_twins(
+                root,
+                &twin_cmd,
+                &loki::env_twin::DEFAULT_TWINS,
+                15.0,
+            ));
+        }
+    }
+    if report.passed()
+        && let Some(attest_path) = flag_value(args, "--attest")
+    {
+        let (git_head, subject_sha256) = loki::attest::git_subject_digest(root);
+        let policy_sha = loki::attest::policy_bundle_sha256(root);
+        let input = loki::attest::AttestInput {
+            subject_name: root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repo".into()),
+            git_head,
+            subject_sha256,
+            policy_bundle_sha256: policy_sha,
+            passed: true,
+            blocking_count: 0,
+            warning_count: report.warnings.len(),
+            targets: vec!["loki/pre-pr".into()],
+        };
+        let key_env = std::env::var("LOKI_ATTEST_KEY").ok();
+        let key_bytes = key_env.as_deref().filter(|k| !k.is_empty()).map(str::as_bytes);
+        let env = loki::attest::build_envelope(&input, key_bytes);
+        let encoded = serde_json::to_string_pretty(&env).unwrap_or_else(|_| "{}".into());
+        if let Err(err) = std::fs::write(root.join(attest_path), format!("{encoded}\n")) {
+            report
+                .warnings
+                .push(format!("loki pre-pr: failed to write attestation `{attest_path}`: {err}"));
+        }
+    }
     if as_json {
         let doc = serde_json::json!({
             "passed": report.passed(),
@@ -688,6 +736,151 @@ fn cmd_rule_backtest(root: &Path, args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_scope(root: &Path, args: &[String]) -> ExitCode {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki scope {{set [--strict] GLOB... | show | clear}}\n\n\
+             Pin, inspect, or clear the active task file-scope budget in .git/loki-scope.json."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let state_dir = git_dir_of(root).unwrap_or_else(|| root.join(".loki"));
+    match args[0].as_str() {
+        "set" => {
+            let strict = args[1..].iter().any(|a| a == "--strict");
+            let globs: Vec<String> = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .cloned()
+                .collect();
+            if globs.is_empty() {
+                eprintln!("loki scope set: supply at least one file glob");
+                return ExitCode::from(2);
+            }
+            match loki::scope_guard::save_scope(&state_dir, &globs, strict) {
+                Ok(scope) => {
+                    println!(
+                        "Active scope set (strict={}): {}",
+                        scope.strict,
+                        scope.globs.join(", ")
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("loki scope set: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        "show" => match loki::scope_guard::load_scope(&state_dir) {
+            Some(scope) => {
+                println!(
+                    "strict={}\nglobs={}",
+                    scope.strict,
+                    scope.globs.join(", ")
+                );
+                ExitCode::SUCCESS
+            }
+            None => {
+                println!("No explicit task scope set (implicit directory scope-creep active).");
+                ExitCode::SUCCESS
+            }
+        },
+        "clear" => {
+            let removed = loki::scope_guard::clear_scope(&state_dir);
+            println!(
+                "{}",
+                if removed {
+                    "Cleared active task scope."
+                } else {
+                    "No active task scope to clear."
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("loki scope: unknown subcommand `{other}` (expected set, show, or clear)");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_review_packet(root: &Path, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki review-packet [-h] [--base REF] [--json]\n\n\
+             Export a deterministic changes-only L3 review brief for an independent critic or human reviewer."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let base = flag_value(args, "--base").unwrap_or("HEAD");
+    let as_json = args.iter().any(|a| a == "--json");
+    let packet = loki::review_packet::build_review_packet(root, base);
+    println!(
+        "{}",
+        loki::review_packet::format_review_packet(&packet, as_json)
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_compile_rules(root: &Path, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki compile-rules [-h] [--file PATH] [--apply] [--force] [--json]\n\n\
+             Compile deterministic Loki contracts from AGENTS.md/CLAUDE.md/CONTRIBUTING.md, \
+             backtest regex rules against HEAD, and flag policy contradictions."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let as_json = args.iter().any(|a| a == "--json");
+    let apply = args.iter().any(|a| a == "--apply");
+    let force = args.iter().any(|a| a == "--force");
+    let explicit: Vec<PathBuf> = flag_value(args, "--file")
+        .map(|p| vec![root.join(p)])
+        .unwrap_or_default();
+    let report = loki::compile_rules::compile_from_files(root, &explicit);
+    if apply {
+        match loki::compile_rules::apply_compiled_rules(root, &report, force) {
+            Ok((cfg_n, rx_n)) if !as_json => {
+                println!("Applied {cfg_n} config contract(s) and {rx_n} regex rule(s) to .loki/.");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("loki compile-rules: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    print!(
+        "{}",
+        loki::compile_rules::format_compile_report(&report, as_json)
+    );
+    if report.contradictions.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
+}
+
+fn cmd_audit(root: &Path, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: loki audit [-h] [PATH] [--json]\n\n\
+             Zero-init read-only repository health audit (erosion index, CC hotspots, clones, security, design slop)."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let as_json = args.iter().any(|a| a == "--json");
+    let target = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(|p| resolve(Path::new(p)))
+        .unwrap_or_else(|| root.to_path_buf());
+    let rep = loki::review_packet::run_repo_audit(&target);
+    print!("{}", loki::review_packet::format_audit_report(&rep, as_json));
+    ExitCode::SUCCESS
+}
+
 /// Dispatches `loki` extended subcommands.
 pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
     let (raw_root, idx) = parse_root_and_rest(argv);
@@ -713,6 +906,10 @@ pub fn dispatch(argv: &[String]) -> Option<ExitCode> {
         "mine-candidates" => Some(cmd_mine_candidates(&root, rest)),
         "rule-backtest" => Some(cmd_rule_backtest(&root, rest)),
         "witness" => Some(crate::witness_cli::cmd_witness(&root, rest)),
+        "scope" => Some(cmd_scope(&root, rest)),
+        "review-packet" => Some(cmd_review_packet(&root, rest)),
+        "audit" => Some(cmd_audit(&root, rest)),
+        "compile-rules" => Some(cmd_compile_rules(&root, rest)),
         _ => None,
     }
 }

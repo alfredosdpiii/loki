@@ -38,9 +38,20 @@ impl Deadline {
         parse_hook_timeout(&std::env::var(HOOK_TIMEOUT_VAR).ok()?)
     }
 
-    /// Hook deadline: `LOKI_HOOK_TIMEOUT` seconds, else `20s`.
+    /// Reserves a safety margin below `total_secs` so Loki emits a structured fail-closed
+    /// verdict before a fail-open host harness (Claude Code / Codex) SIGKILLs the hook.
+    pub fn soft_hook_budget(total_secs: f64) -> f64 {
+        if total_secs >= 4.0 {
+            (total_secs * 0.85).min(total_secs - 1.5).max(1.0)
+        } else {
+            total_secs.max(0.5)
+        }
+    }
+
+    /// Hook deadline: soft budget inside `LOKI_HOOK_TIMEOUT` seconds (else `20s`).
     pub fn hook() -> Deadline {
-        Deadline::after(Self::hook_timeout_from_env().unwrap_or(DEFAULT_HOOK_TIMEOUT))
+        let total = Self::hook_timeout_from_env().unwrap_or(DEFAULT_HOOK_TIMEOUT);
+        Deadline::after(Self::soft_hook_budget(total))
     }
 
     /// Cap this deadline to at most `seconds` from now so one slow check cannot starve faster peers.

@@ -1563,6 +1563,26 @@ fn check_single_file_structural(
         &after,
         ctx.head_helpers,
     ));
+    report.warnings.extend(net_new_structural(
+        before,
+        crate::crash_prefix::check_unprotected_persistence(rel, &after),
+        |prev| crate::crash_prefix::check_unprotected_persistence(rel, prev),
+    ));
+    let (ds_block, ds_warn) = crate::design_slop::check_design_slop(ctx.root, rel, before, &after);
+    report.blocking.extend(ds_block);
+    report.warnings.extend(ds_warn);
+    let (df_block, df_warn) = crate::dataflow::check_dataflow(rel, before, &after);
+    report.blocking.extend(df_block);
+    report.warnings.extend(df_warn);
+    let before_s = before.unwrap_or("");
+    for f in crate::datamodel::check_loose_ts_types(rel, before_s, &after)
+        .into_iter()
+        .chain(crate::datamodel::check_loose_go_types(rel, before_s, &after))
+    {
+        report
+            .blocking
+            .push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
+    }
 
     let file_changed_loc =
         changed_loc.unwrap_or_else(|| after.lines().filter(|line| !line.trim().is_empty()).count());
@@ -1809,6 +1829,9 @@ pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
         warnings.push(warn);
     }
     if let Some(warn) = check_test_mock_inflation(&diff_u0) {
+        warnings.push(warn);
+    }
+    if let Some(warn) = crate::scope_guard::check_overengineering_test_ratio(&churn) {
         warnings.push(warn);
     }
 

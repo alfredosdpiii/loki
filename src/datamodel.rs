@@ -3,6 +3,7 @@
 //! `NamedTuple`, or `TypedDict`).
 
 use crate::py;
+use crate::hygiene::added_lines;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,14 +14,7 @@ pub struct DataModelFinding {
 }
 
 fn is_test_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("/test")
-        || lower.starts_with("test/")
-        || lower.starts_with("tests/")
-        || lower.starts_with("test_")
-        || lower.contains("_test.")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
+    crate::testgate::is_test_path(path)
 }
 
 fn is_clump_target_path(path: &str) -> bool {
@@ -1390,6 +1384,139 @@ pub fn check_lossy_error_boundary(
         });
     }
     out
+}
+
+/// TypeScript strict-typing anti-dodge parity (`loki/ts-any-dodge`, `loki/ts-suppression-no-reason`).
+pub fn check_loose_ts_types(path: &str, before: &str, after: &str) -> Vec<DataModelFinding> {
+    if is_test_path(path) {
+        return Vec::new();
+    }
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".ts") || lower.ends_with(".tsx")) || lower.ends_with(".d.ts") {
+        return Vec::new();
+    }
+    let added = added_lines(before, after);
+    if added.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let mut colon_any_sites: Vec<usize> = Vec::new();
+
+    for (idx, line) in after.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+
+        // Check unexplained @ts-ignore / @ts-expect-error on added lines
+        if added.contains(&line_no)
+            && (trimmed.starts_with("// @ts-ignore") || trimmed.starts_with("//@ts-ignore"))
+        {
+            findings.push(DataModelFinding {
+                line: line_no,
+                rule: "loki/ts-suppression-no-reason",
+                message: "uses `@ts-ignore` to silence TypeScript errors | Fix: narrow the type or use `@ts-expect-error <reason>` only for verified upstream type bugs.".into(),
+            });
+            continue;
+        }
+        if added.contains(&line_no)
+            && let Some(rest) = trimmed
+                .strip_prefix("// @ts-expect-error")
+                .or_else(|| trimmed.strip_prefix("//@ts-expect-error"))
+            && rest.trim().trim_start_matches(':').trim().len() < 8
+        {
+            findings.push(DataModelFinding {
+                line: line_no,
+                rule: "loki/ts-suppression-no-reason",
+                message: "bare `@ts-expect-error` without an explanation | Fix: fix the type mismatch or document the concrete reason.".into(),
+            });
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+            continue;
+        }
+        let code = line.split("//").next().unwrap_or("");
+        if added.contains(&line_no)
+            && (code.contains(" as any")
+                || code.contains(" as unknown as ")
+                || code.contains("Record<string, any>"))
+        {
+            findings.push(DataModelFinding {
+                line: line_no,
+                rule: "loki/ts-any-dodge",
+                message: "bypasses TypeScript checking via `as any` / `as unknown as` / `Record<string, any>` | Fix: narrow with a type guard or define an explicit interface/union.".into(),
+            });
+        }
+        if code.contains(": any") && !code.contains(": anyOf") {
+            colon_any_sites.push(line_no);
+        }
+    }
+
+    if colon_any_sites.len() >= 3 && colon_any_sites.iter().any(|ln| added.contains(ln)) {
+        findings.push(DataModelFinding {
+            line: colon_any_sites[0],
+            rule: "loki/ts-any-dodge",
+            message: format!(
+                "{} `: any` annotations weaken type safety in this module | Fix: replace `: any` with `unknown` + narrowing or explicit domain types.",
+                colon_any_sites.len()
+            ),
+        });
+    }
+    findings
+}
+
+/// Go strict-typing anti-dodge parity (`loki/go-any-sprawl`, `loki/go-unchecked-type-assert`).
+pub fn check_loose_go_types(path: &str, before: &str, after: &str) -> Vec<DataModelFinding> {
+    if is_test_path(path) || !path.ends_with(".go") {
+        return Vec::new();
+    }
+    let added = added_lines(before, after);
+    if added.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let mut any_fn_lines: Vec<usize> = Vec::new();
+
+    for (idx, line) in after.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let code = line.split("//").next().unwrap_or("");
+        if trimmed.starts_with("func ")
+            && (code.contains(" any")
+                || code.contains("[]any")
+                || code.contains("map[string]any")
+                || code.contains("interface{}"))
+        {
+            any_fn_lines.push(line_no);
+        }
+        // Unchecked single-value type assertion: `v := x.(MyType)` without `, ok :=`
+        if added.contains(&line_no)
+            && code.contains(".(")
+            && !code.contains(".(type)")
+            && let Some((lhs, _)) = code.split_once(":=")
+            && !lhs.contains(',')
+            && !code.contains("switch ")
+        {
+            findings.push(DataModelFinding {
+                line: line_no,
+                rule: "loki/go-unchecked-type-assert",
+                message: "unchecked Go type assertion panics on unexpected concrete type | Fix: use comma-ok form `v, ok := x.(T)` and handle `!ok`.".into(),
+            });
+        }
+    }
+
+    if any_fn_lines.len() >= 3 && any_fn_lines.iter().any(|ln| added.contains(ln)) {
+        findings.push(DataModelFinding {
+            line: any_fn_lines[0],
+            rule: "loki/go-any-sprawl",
+            message: format!(
+                "{} Go functions use untyped `any`/`interface{{}}` signatures | Fix: define a concrete struct, generic constraint, or narrow interface.",
+                any_fn_lines.len()
+            ),
+        });
+    }
+    findings
 }
 
 #[cfg(test)]

@@ -1129,6 +1129,12 @@ fn preview_structural_notes(
     for f in crate::datamodel::check_loose_python_types(name, before, after) {
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
+    for f in crate::datamodel::check_loose_ts_types(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
+    for f in crate::datamodel::check_loose_go_types(name, before, after) {
+        out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
+    }
     for f in crate::datamodel::check_anonymous_dispatch_handlers(name, before, after) {
         out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
     }
@@ -1372,12 +1378,18 @@ fn score_active(
         active.iter().zip(&scored).zip(&parsed)
     {
         let model = model_opt.as_deref().unwrap_or(&[]);
-        if model.is_empty() && nits_list.is_empty() {
-            continue;
+        if !model.is_empty() || !nits_list.is_empty() {
+            found.extend(merged_with_added(
+                name, after, added, moved, model, nits_list, level,
+            ));
         }
-        found.extend(merged_with_added(
-            name, after, added, moved, model, nits_list, level,
-        ));
+        if level == Level::All {
+            for note in crate::scope_ssm::check_scope_ssm_shadow(name, after) {
+                if !found.contains(&note) {
+                    found.push(note);
+                }
+            }
+        }
     }
     if found.len() > MAX_NOTES {
         let more = found.len() - MAX_NOTES;

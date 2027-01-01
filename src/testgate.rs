@@ -549,6 +549,179 @@ fn append_stop_churn_warnings(
     }
 }
 
+/// TDAD-style graph-impact + TARMAQ test selector: maps changed production modules to the
+/// existing test files most likely to catch regressions without paying full-suite wall time.
+pub fn select_affected_tests(
+    root: &Path,
+    prod_changed: &BTreeSet<String>,
+    changed: &[String],
+) -> Vec<String> {
+    let mut selected: BTreeSet<String> = changed
+        .iter()
+        .filter(|p| is_test_path(p) && root.join(p).is_file())
+        .cloned()
+        .collect();
+    if prod_changed.is_empty() {
+        return selected.into_iter().collect();
+    }
+    let graph = crate::graph_jepa::RepoGraph::load_or_build(root);
+    let commits = crate::conventions::load_repo_commits(root, 200);
+    let cochange = crate::impact::CochangeIndex::from_commits(&commits);
+    let mut all_files: Vec<String> = graph.nodes.keys().cloned().collect();
+    for c in &commits {
+        for p in c {
+            if !all_files.contains(p) {
+                all_files.push(p.clone());
+            }
+        }
+    }
+    // Also discover candidate test files in standard test directories so fresh repos without git history match by stem.
+    for dir_name in ["tests", "test", "__tests__"] {
+        let dir = root.join(dir_name);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    let rel = format!("{dir_name}/{}", entry.file_name().to_string_lossy());
+                    if is_test_path(&rel) && !all_files.contains(&rel) {
+                        all_files.push(rel);
+                    }
+                }
+            }
+        }
+    }
+    for prod in prod_changed {
+        for hit in crate::impact::rank_impact(
+            &graph,
+            &cochange,
+            &all_files,
+            prod,
+            8,
+            crate::impact::ImpactMode::Combined,
+        ) {
+            if hit.is_test && root.join(&hit.path).is_file() {
+                selected.insert(hit.path);
+            }
+        }
+    }
+    let prod_vec: Vec<String> = prod_changed.iter().cloned().collect();
+    for rule in crate::conventions::tarmaq_query(&commits, &prod_vec, 8) {
+        if is_test_path(&rule.path) && root.join(&rule.path).is_file() {
+            selected.insert(rule.path);
+        }
+    }
+    selected.into_iter().collect()
+}
+
+fn build_affected_test_command(root: &Path, tests: &[String]) -> Option<Vec<String>> {
+    if tests.is_empty() {
+        return None;
+    }
+    let py_tests: Vec<&String> = tests.iter().filter(|t| t.ends_with(".py")).collect();
+    if !py_tests.is_empty()
+        && let Some(mut cmd) = python_pytest_cmd(root)
+    {
+        cmd.push("-q".into());
+        cmd.extend(py_tests.into_iter().cloned());
+        return Some(cmd);
+    }
+    let rs_tests: Vec<String> = tests
+        .iter()
+        .filter(|t| t.starts_with("tests/") && t.ends_with(".rs"))
+        .filter_map(|t| {
+            Path::new(t)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(String::from)
+        })
+        .collect();
+    if !rs_tests.is_empty() && root.join("Cargo.toml").is_file() {
+        let mut cmd = vec!["cargo".into(), "test".into(), "--locked".into()];
+        for stem in rs_tests {
+            cmd.push("--test".into());
+            cmd.push(stem);
+        }
+        return Some(cmd);
+    }
+    let js_tests: Vec<&String> = tests.iter().filter(|t| is_js_or_ts_path(t)).collect();
+    if !js_tests.is_empty() && root.join("package.json").is_file() {
+        let vitest = root.join("node_modules/.bin/vitest");
+        if vitest.is_file() {
+            let mut cmd = vec![abs_path_str(&vitest), "run".into()];
+            cmd.extend(js_tests.into_iter().cloned());
+            return Some(cmd);
+        }
+    }
+    let go_dirs: BTreeSet<String> = tests
+        .iter()
+        .filter(|t| t.ends_with("_test.go"))
+        .map(|t| {
+            t.rsplit_once('/')
+                .map_or_else(|| ".".into(), |(d, _)| format!("./{d}"))
+        })
+        .collect();
+    if !go_dirs.is_empty() && root.join("go.mod").is_file() {
+        let mut cmd = vec!["go".into(), "test".into()];
+        cmd.extend(go_dirs);
+        return Some(cmd);
+    }
+    None
+}
+
+/// Fast impact-scoped stop-gate (`loki verify --affected`): runs only tests impacted by
+/// changed production files (reverse imports + TARMAQ co-change + stem match), falling back
+/// to full `verify` when no affected test subset maps.
+pub fn verify_affected(
+    root: &Path,
+    config: &Config,
+    deadline: Deadline,
+) -> Result<Report, CheckError> {
+    let changed = changed_files(root, deadline);
+    let prod_changed: BTreeSet<String> = changed
+        .iter()
+        .filter(|p| is_source_path(p) && !is_test_path(p) && root.join(p).is_file())
+        .cloned()
+        .collect();
+    if prod_changed.is_empty() {
+        return Ok(Report::new(Vec::new(), Vec::new()));
+    }
+    let affected = select_affected_tests(root, &prod_changed, &changed);
+    let Some(cmd) = build_affected_test_command(root, &affected) else {
+        return verify(root, config, deadline);
+    };
+    let mut blocking = Vec::new();
+    let mut warnings = vec![format!(
+        "loki[verify --affected]: running {} impacted test(s): {}",
+        affected.len(),
+        affected.join(", ")
+    )];
+    let timeout = deadline.timeout().unwrap_or(20.0);
+    match proc::run(&cmd, root, None, &[], timeout) {
+        Ok(out) if out.code == 0 => {}
+        Ok(out) => {
+            let tail = failure_tail(&proc::text(&out.stdout), &proc::text(&out.stderr));
+            blocking.push(format!(
+                "loki/affected-tests-failed: `{}` exited with {}:\n{tail}",
+                cmd.join(" "),
+                out.code
+            ));
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "NOT CHECKED affected-tests: `{}` could not run: {err}",
+                cmd.join(" ")
+            ));
+        }
+    }
+    if let Some(gd) = crate::run::git_dir_for(root) {
+        let mut ledger = crate::obligations::ObligationLedger::load(&gd);
+        if ledger.retain_files(&changed) | ledger.prune_resolved_duplicate_symbols(root) {
+            let _ = ledger.save(&gd);
+        }
+        blocking.extend(ledger.commit_blockers());
+    }
+    Ok(Report::new(blocking, warnings))
+}
+
 /// Runs the deterministic test & coverage stop-gate for `root`.
 pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report, CheckError> {
     let changed = changed_files(root, deadline);
@@ -588,16 +761,19 @@ pub fn verify(root: &Path, config: &Config, deadline: Deadline) -> Result<Report
     }
 
     for rel in &prod_changed {
-        if !rel.ends_with(".py") {
-            continue;
-        }
         let abs = root.join(rel);
         if !abs.is_file() {
             continue;
         }
-        blocking.extend(crate::witness_probe::run_witness_probes(
-            root, "python3", &abs, rel, deadline,
-        ));
+        if rel.ends_with(".py") {
+            blocking.extend(crate::witness_probe::run_witness_probes(
+                root, "python3", &abs, rel, deadline,
+            ));
+        } else if rel.ends_with(".mjs") || rel.ends_with(".js") {
+            blocking.extend(crate::witness_probe::run_js_witness_probes(
+                root, "node", &abs, rel, deadline,
+            ));
+        }
     }
 
     let contracts = configured_contract_commands(config);

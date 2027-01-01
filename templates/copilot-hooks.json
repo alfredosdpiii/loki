@@ -1,0 +1,45 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|create_file|Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki protect --harness copilot"
+          }
+        ]
+      },
+      {
+        "matcher": "bash|shell|Bash|Shell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki shell-writes --harness copilot"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|create_file|Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki hook --harness copilot"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki verify"
+          }
+        ]
+      }
+    ]
+  }
+}

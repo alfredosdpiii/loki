@@ -20,12 +20,7 @@ struct InternalFn {
 }
 
 fn is_test_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("/test")
-        || lower.starts_with("test_")
-        || lower.contains("_test.")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
+    crate::testgate::is_test_path(path)
 }
 
 fn strip_internal_prefix(trimmed: &str) -> Option<&str> {

@@ -1,0 +1,45 @@
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "write_file|replace|edit_file|Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki protect --harness gemini"
+          }
+        ]
+      },
+      {
+        "matcher": "run_shell_command|bash|shell|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki shell-writes --harness gemini"
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "write_file|replace|edit_file|Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki hook --harness gemini"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "loki verify"
+          }
+        ]
+      }
+    ]
+  }
+}
