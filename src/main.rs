@@ -33,11 +33,11 @@ const TOP_USAGE: &str = "usage: loki [-h] [--version] [--root ROOT]\n           
 const USAGES: &[(&str, &str)] = &[
     (
         "protect",
-        "usage: loki protect [-h] [--root ROOT] (--file FILE |\n                    --harness {agy,claude,codex,cursor,factory,opencode,windsurf}) [--record]\n                    [--format {text,json}] [--python PYTHON]\n                    [--preview {pi,omp,ultron}]",
+        "usage: loki protect [-h] [--root ROOT] (--file FILE |\n                    --harness {agy,claude,codex,cursor,factory,omp,opencode,windsurf}) [--record]\n                    [--format {text,json}] [--python PYTHON]\n                    [--preview {pi,omp,ultron}]",
     ),
     (
         "hook",
-        "usage: loki hook [-h] [--root ROOT] (--file FILE |\n                 --harness {agy,claude,codex,cursor,factory,opencode,windsurf}) [--record]\n                 [--format {text,json}] [--python PYTHON]",
+        "usage: loki hook [-h] [--root ROOT] (--file FILE |\n                 --harness {agy,claude,codex,cursor,factory,omp,opencode,windsurf}) [--record]\n                 [--format {text,json}] [--python PYTHON]",
     ),
     (
         "scan",
@@ -82,7 +82,7 @@ fn usage(command: &str) -> &'static str {
         .map_or(DEFAULT_USAGE, |&(_, text)| text)
 }
 
-const PROTECT_HELP_OPTIONS: &str = "  -h, --help            show this help message and exit\n  --root ROOT\n  --file FILE\n  --harness {agy,claude,codex,copilot,cursor,factory,gemini,opencode,windsurf}\n  --record\n  --format {text,json}\n  --python PYTHON       the project's Python interpreter\n";
+const PROTECT_HELP_OPTIONS: &str = "  -h, --help            show this help message and exit\n  --root ROOT\n  --file FILE\n  --harness {agy,claude,codex,copilot,cursor,factory,gemini,omp,opencode,windsurf}\n  --record\n  --format {text,json}\n  --python PYTHON       the project's Python interpreter\n";
 
 const HELP_OPTIONS: &[(&str, &str)] = &[
     ("hook", PROTECT_HELP_OPTIONS),
@@ -148,7 +148,8 @@ enum Kind {
 }
 
 const HARNESS_CHOICES: &[&str] = &[
-    "agy", "claude", "codex", "copilot", "cursor", "factory", "gemini", "opencode", "windsurf",
+    "agy", "claude", "codex", "copilot", "cursor", "factory", "gemini", "omp", "opencode",
+    "windsurf",
 ];
 const FORMAT_CHOICES: &[&str] = &["text", "json"];
 const PREVIEW_CHOICES: &[&str] = &["pi", "omp", "ultron"];
@@ -940,11 +941,24 @@ fn rendered(
         } else {
             ""
         };
-        return (
-            2,
-            stdout,
-            format!("{prefix}{}\n", report.refusal_lines().join("\n")),
-        );
+        let reason = format!("{prefix}{}", report.refusal_lines().join("\n"));
+        if !json
+            && command == "protect"
+            && matches!(
+                harness,
+                Some("claude" | "codex" | "cursor" | "factory" | "copilot" | "gemini")
+            )
+        {
+            let deny = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            });
+            stdout = format!("{}\n", py::dumps(&deny));
+        }
+        return (2, stdout, format!("{reason}\n"));
     }
     if report.warnings.is_empty() {
         return (0, stdout, String::new());

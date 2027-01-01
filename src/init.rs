@@ -818,7 +818,7 @@ pub fn install_target(target: &str, force: bool) -> Result<(), InitError> {
     Ok(())
 }
 
-const SHELL_MARKER: &str = "  for (const phase of [\"tool_call\", \"tool_result\"]) {";
+const SHELL_MARKER: &str = "  for (const phase of [prePhase, \"tool_result\"]) {";
 const SHELL_REGISTRATION: &str = r#"  api.on("tool_call", async (event, ctx) => {
     if (!event || typeof event !== "object" || !("toolName" in event)) return;
     if (event.toolName !== "bash") return;

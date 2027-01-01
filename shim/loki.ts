@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 type Handler = (event: unknown, ctx?: { cwd?: string }) => unknown | Promise<unknown>;
 export type ExtensionApi = {
+  supportsFinalToolCall?: boolean;
   on: (event: string, handler: Handler) => void;
   sendMessage?: (message: { content: Array<{ text: string; type: "text" }>; customType: string }, options: { triggerTurn: boolean }) => void;
 };
@@ -52,9 +53,13 @@ function skipOffBranch(api: ExtensionApi, root: string): boolean {
   return true;
 }
 
-function parseContextOutput(stdout: string): string {
+function parseContextOutput(stdout: string): string | null {
   const output: unknown = JSON.parse(stdout);
-  if (!isRecord(output) || !("hookSpecificOutput" in output)) throw new Error("loki: invalid context output");
+  if (!isRecord(output)) throw new Error("loki: invalid context output");
+  if (!("hookSpecificOutput" in output)) {
+    if (Object.keys(output).length === 0) return null;
+    throw new Error("loki: invalid context output");
+  }
   const specific = output.hookSpecificOutput;
   if (!isRecord(specific) || typeof specific.additionalContext !== "string" || !specific.additionalContext) {
     throw new Error("loki: empty context output");
@@ -62,7 +67,7 @@ function parseContextOutput(stdout: string): string {
   return specific.additionalContext;
 }
 
-function contextText(root: string): string {
+function contextText(root: string): string | null {
   const result = spawnSync(lokiBin(), [...checkerArgs(root), "context", "--event", "SessionStart"], { cwd: root, encoding: "utf8", timeout: 5_000 });
   if (result.error || result.signal || result.status !== 0) {
     throw result.error ?? new Error(result.stderr?.trim() || "loki: context unavailable");
@@ -70,17 +75,19 @@ function contextText(root: string): string {
   return parseContextOutput(result.stdout);
 }
 
-export function installContext(api: ExtensionApi, root: string) {
+export function installContext(api: ExtensionApi, root: string, env: NodeJS.ProcessEnv = process.env) {
+  if (env.LOKI_MANAGED === "1") return;
   api.on("before_agent_start", async (value) => {
     if (!isRecord(value) || !("systemPrompt" in value)) return;
     const current = value.systemPrompt;
     if (typeof current !== "string" && !(Array.isArray(current) && current.every(part => typeof part === "string"))) return;
-    let text: string;
+    let text: string | null;
     try {
       text = contextText(root);
     } catch {
       text = "LOKI context unavailable; follow hook diagnostics.";
     }
+    if (!text) return;
     return { systemPrompt: Array.isArray(current) ? [...current, text] : `${current}${current ? "\n\n" : ""}${text}` };
   });
 }
@@ -168,7 +175,7 @@ function handleToolResultOutcome(api: ExtensionApi, value: Record<string, unknow
 }
 
 function isShellToolEvent(value: unknown, phase: string): value is Record<string, unknown> & { toolName: "bash" | "Bash" } {
-  return phase === "tool_call" && isRecord(value) && (value.toolName === "bash" || value.toolName === "Bash");
+  return (phase === "tool_call" || phase === "tool_call_final") && isRecord(value) && (value.toolName === "bash" || value.toolName === "Bash");
 }
 
 function runShellWritesCheck(
@@ -186,16 +193,19 @@ function runShellWritesCheck(
   }
 }
 
-export function installGuard(api: ExtensionApi, root: string, extract: (toolName: string, input: unknown, cwd: string) => string[], previewHost: "pi" | "omp" = "pi") {
-  for (const phase of ["tool_call", "tool_result"]) {
+export function installGuard(api: ExtensionApi, root: string, extract: (toolName: string, input: unknown, cwd: string) => string[], previewHost: "pi" | "omp" = "pi", env: NodeJS.ProcessEnv = process.env) {
+  if (env.LOKI_MANAGED === "1") return;
+  const prePhase = api.supportsFinalToolCall === true ? "tool_call_final" : "tool_call";
+  for (const phase of [prePhase, "tool_result"]) {
+    const isPre = phase === prePhase;
     api.on(phase, async (value, ctx) => {
       if (isShellToolEvent(value, phase)) {
         if (skipOffBranch(api, root)) return;
         return handleToolCallOutcome(api, runShellWritesCheck(root, value, ctx?.cwd, previewHost));
       }
       if (!isWriteToolEvent(value, phase) || skipOffBranch(api, root)) return;
-      const outcome = runGuardCheck(root, phase, value, ctx?.cwd, extract, previewHost);
-      return phase === "tool_call" ? handleToolCallOutcome(api, outcome) : handleToolResultOutcome(api, value, outcome);
+      const outcome = runGuardCheck(root, isPre ? "tool_call" : "tool_result", value, ctx?.cwd, extract, previewHost);
+      return isPre ? handleToolCallOutcome(api, outcome) : handleToolResultOutcome(api, value, outcome);
     });
   }
 }
@@ -248,7 +258,7 @@ function handleUltronAfterCell(api: ExtensionApi, root: string, value: unknown, 
  * itself and sets ULTRON_LOKI_BUILTIN=1; this extension then stays out of the way instead of checking twice.
  */
 export function installUltron(api: ExtensionApi, root: string, env: NodeJS.ProcessEnv = process.env) {
-  if (env.ULTRON_LOKI_BUILTIN === "1") return;
+  if (env.ULTRON_LOKI_BUILTIN === "1" || env.LOKI_MANAGED === "1") return;
   api.on("before_file_write", async (value, ctx) => handleUltronBeforeWrite(api, root, value, ctx));
   api.on("after_cell_changes", async (value, ctx) => handleUltronAfterCell(api, root, value, ctx));
 }

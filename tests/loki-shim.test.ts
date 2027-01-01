@@ -129,13 +129,17 @@ test("a branch without Loki passes with one notice; a deleted tracked engine sti
 });
 
 test("malformed context JSON degrades visibly without removing system instructions", async () => {
-  for (const output of ["not JSON", "{}", '{"hookSpecificOutput":{"additionalContext":""}}']) {
+  for (const output of ["not JSON", '{"hookSpecificOutput":{"additionalContext":""}}']) {
     const f = fixture(`print(${JSON.stringify(output)})\n`);
     try {
       const result = await f.handlers.before_agent_start({ systemPrompt: "Keep me" });
       expect((result as { systemPrompt: string }).systemPrompt).toBe("Keep me\n\nLOKI context unavailable; follow hook diagnostics.");
     } finally { f.cleanup(); }
   }
+  const noop = fixture('print("{}")\n');
+  try {
+    expect(await noop.handlers.before_agent_start({ systemPrompt: "Keep me" })).toBeUndefined();
+  } finally { noop.cleanup(); }
 });
 
 test("OMP prompt arrays retain every original segment on success and failure", async () => {

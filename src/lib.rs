@@ -390,7 +390,7 @@ pub fn finding_key(root: &Path, finding: &str) -> (String, String) {
 fn is_patch_preview_tool(harness: &str, name: &str) -> bool {
     matches!(
         (harness, name),
-        ("codex", "apply_patch") | ("opencode", "patch")
+        ("codex", "apply_patch") | ("opencode", "patch") | ("factory", "ApplyPatch")
     )
 }
 
@@ -408,7 +408,8 @@ fn is_known_preview_tool(harness: &str, name: &str) -> bool {
                 | ("factory", "Create" | "Edit")
                 | ("agy", "write_file" | "edit_file")
                 | ("pi", "write" | "edit")
-                | ("omp" | "ultron", "write")
+                | ("omp", "write" | "edit")
+                | ("ultron", "write")
         )
 }
 
@@ -483,6 +484,8 @@ fn preview_edit_fields(
 ) -> (&'static str, &'static str, &'static str) {
     match harness {
         "pi" => ("oldText", "newText", "replace_all"),
+        "omp" if data.contains_key("oldText") => ("oldText", "newText", "replace_all"),
+        "omp" if data.contains_key("old_text") => ("old_text", "new_text", "replace_all"),
         "factory" => ("old_str", "new_str", "change_all"),
         "agy" => ("Target", "Replacement", "*"),
         "windsurf" if !data.contains_key("old_string") => {
@@ -773,6 +776,266 @@ fn preview_codex_patch_changes(
     Ok(Some(changes))
 }
 
+fn is_omp_edit_header(line: &str) -> bool {
+    line.starts_with("@@:open ")
+        || matches!(
+            line,
+            "@@:find" | "@@:rep" | "@@:repn" | "@@:before" | "@@:after"
+        )
+}
+
+fn unescape_omp_edit_line(line: &str) -> &str {
+    let trimmed = line.trim_start_matches('\\');
+    if trimmed.len() < line.len() && is_omp_edit_header(trimmed) {
+        &line[1..]
+    } else {
+        line
+    }
+}
+
+fn omp_target_path(raw: &str) -> Result<String, CheckError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(invalid("loki: invalid target path"));
+    }
+    let path = if let Some(idx) = raw.find("://") {
+        let scheme = &raw[..idx];
+        let valid_scheme = scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        if valid_scheme {
+            if !scheme.eq_ignore_ascii_case("file") {
+                return Err(invalid(format!("loki: unsupported target URI: {scheme}")));
+            }
+            let rest = &raw[idx + 3..];
+            if let Some(after_local) = rest.strip_prefix("localhost/") {
+                format!("/{after_local}")
+            } else if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                return Err(invalid("loki: unsupported target URI: file"));
+            }
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+    if path.contains(':') {
+        return Err(invalid("loki: unsupported target syntax"));
+    }
+    valid_path(&path)?;
+    Ok(path)
+}
+
+fn omp_script_paths(script: &str) -> Result<Vec<String>, CheckError> {
+    if script.contains('\0') {
+        return Err(invalid("loki: invalid target path"));
+    }
+    let mut unique = Vec::new();
+    for line in script.split('\n') {
+        if let Some(raw_target) = line.strip_prefix("@@:open ") {
+            let target = omp_target_path(raw_target.trim())?;
+            if !unique.contains(&target) {
+                unique.push(target);
+            }
+        }
+    }
+    if unique.is_empty() {
+        return Err(invalid("loki: unsupported omp edit payload"));
+    }
+    Ok(unique)
+}
+
+#[derive(Clone, Copy)]
+enum OmpEditAction {
+    Rep,
+    RepN,
+    Before,
+    After,
+}
+
+struct OmpEditHunk {
+    find: Vec<String>,
+    action: OmpEditAction,
+    body: Vec<String>,
+}
+
+fn trim_trailing_blank_spacing(lines: &mut Vec<String>) {
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+}
+
+fn parse_omp_script_sections(script: &str) -> Option<Vec<(String, Vec<OmpEditHunk>)>> {
+    let raw_lines: Vec<&str> = script.split('\n').collect();
+    let mut sections: Vec<(String, Vec<OmpEditHunk>)> = Vec::new();
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        if raw_lines[i].is_empty() {
+            i += 1;
+            continue;
+        }
+        let target = raw_lines[i].strip_prefix("@@:open ")?.trim();
+        let target_path = omp_target_path(target).ok()?;
+        i += 1;
+        let mut hunks = Vec::new();
+        while i < raw_lines.len() && !raw_lines[i].starts_with("@@:open ") {
+            if raw_lines[i].is_empty() {
+                i += 1;
+                continue;
+            }
+            if raw_lines[i] != "@@:find" {
+                return None;
+            }
+            i += 1;
+            let mut find = Vec::new();
+            while i < raw_lines.len()
+                && !matches!(
+                    raw_lines[i],
+                    "@@:rep" | "@@:repn" | "@@:before" | "@@:after" | "@@:find"
+                )
+                && !raw_lines[i].starts_with("@@:open ")
+            {
+                let line = unescape_omp_edit_line(raw_lines[i]);
+                if line == "…" {
+                    return None;
+                }
+                find.push(line.to_string());
+                i += 1;
+            }
+            if find.is_empty() || i >= raw_lines.len() {
+                return None;
+            }
+            let action = match raw_lines[i] {
+                "@@:rep" => OmpEditAction::Rep,
+                "@@:repn" => OmpEditAction::RepN,
+                "@@:before" => OmpEditAction::Before,
+                "@@:after" => OmpEditAction::After,
+                _ => return None,
+            };
+            i += 1;
+            let mut body = Vec::new();
+            while i < raw_lines.len()
+                && raw_lines[i] != "@@:find"
+                && !raw_lines[i].starts_with("@@:open ")
+            {
+                let line = unescape_omp_edit_line(raw_lines[i]);
+                if line == "…" {
+                    return None;
+                }
+                body.push(line.to_string());
+                i += 1;
+            }
+            if i < raw_lines.len() {
+                trim_trailing_blank_spacing(&mut body);
+            } else if body.len() > 1 && body.last().is_some_and(String::is_empty) {
+                body.pop();
+            }
+            hunks.push(OmpEditHunk { find, action, body });
+        }
+        sections.push((target_path, hunks));
+    }
+    (!sections.is_empty()).then_some(sections)
+}
+
+fn apply_omp_hunks(old: &str, hunks: &[OmpEditHunk]) -> Option<String> {
+    let had_trailing_nl = old.ends_with('\n');
+    let orig_lines: Vec<String> = old.lines().map(String::from).collect();
+    let mut edits: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    for hunk in hunks {
+        let needle = &hunk.find;
+        if needle.is_empty() || needle.len() > orig_lines.len() {
+            return None;
+        }
+        let matches: Vec<usize> = (0..=orig_lines.len() - needle.len())
+            .filter(|&start| orig_lines[start..start + needle.len()] == *needle)
+            .collect();
+        match hunk.action {
+            OmpEditAction::Rep => {
+                if matches.len() != 1 {
+                    return None;
+                }
+                edits.push((matches[0], matches[0] + needle.len(), hunk.body.clone()));
+            }
+            OmpEditAction::RepN => {
+                if matches.is_empty() {
+                    return None;
+                }
+                for pos in matches {
+                    edits.push((pos, pos + needle.len(), hunk.body.clone()));
+                }
+            }
+            OmpEditAction::Before => {
+                if matches.len() != 1 {
+                    return None;
+                }
+                edits.push((matches[0], matches[0], hunk.body.clone()));
+            }
+            OmpEditAction::After => {
+                if matches.len() != 1 {
+                    return None;
+                }
+                let end = matches[0] + needle.len();
+                edits.push((end, end, hunk.body.clone()));
+            }
+        }
+    }
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
+    for pair in edits.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return None;
+        }
+    }
+    let mut out = orig_lines;
+    for (start, end, replacement) in edits.into_iter().rev() {
+        out.splice(start..end, replacement);
+    }
+    let mut rendered = out.join("\n");
+    if had_trailing_nl || !rendered.is_empty() {
+        rendered.push('\n');
+    }
+    Some(rendered)
+}
+
+fn preview_omp_script_changes(
+    root: &Path,
+    cwd: Option<&str>,
+    script: &str,
+) -> Result<Option<Vec<rules::Change>>, CheckError> {
+    let Some(sections) = parse_omp_script_sections(script) else {
+        return Ok(None);
+    };
+    let resolved_root = resolve(root);
+    let base_dir = cwd.map(Path::new).unwrap_or(&resolved_root);
+    let mut changes = Vec::new();
+    for (target, hunks) in sections {
+        let abs = abspath(base_dir, &target);
+        let Some(relative) = relative_posix(&abs, &resolved_root) else {
+            return Ok(None);
+        };
+        if resolve(&abs) != abs {
+            return Err(CheckError::Value(
+                "preview through symlinked paths is unsupported".into(),
+            ));
+        }
+        let Ok(old) = std::fs::read_to_string(&abs) else {
+            return Ok(None);
+        };
+        let Some(content) = apply_omp_hunks(&old, &hunks) else {
+            return Ok(None);
+        };
+        if content.len() > PREVIEW_LIMIT {
+            return Err(CheckError::Value("preview exceeds 4 MiB".into()));
+        }
+        changes.push((relative, old, content));
+    }
+    Ok(Some(changes))
+}
+
 /// `preview_changes`: the exact post-write content of a host write or edit.
 fn preview_changes(
     root: &Path,
@@ -789,6 +1052,25 @@ fn preview_changes(
     }
     if is_patch_preview_tool(harness, name) {
         return preview_codex_patch_changes(root, data);
+    }
+    if harness == "omp" && name == "edit" {
+        if let Some(raw) = data
+            .get("input")
+            .or_else(|| data.get("patch"))
+            .and_then(Value::as_str)
+        {
+            if raw.contains("*** Begin Patch") {
+                return preview_codex_patch_changes(root, data);
+            }
+            if raw.contains("@@:open ") {
+                let cwd = payload.get("cwd").and_then(Value::as_str);
+                return preview_omp_script_changes(root, cwd, raw);
+            }
+            return Ok(None);
+        }
+        if paths.len() != 1 {
+            return Ok(None);
+        }
     }
     let (relative, before, old) = load_preview_base(root, paths)?;
     let Some(content) = compute_preview_content(&old, &before, data, name, harness, deadline)?
@@ -1271,7 +1553,7 @@ pub fn preview_violations(
         previewed = true;
         violations.extend(rules::content_rule_violations(&changes, false)?);
         preview_tier0_security(root, config, &changes, &mut violations);
-        if !config::pre_write_security_only(config) {
+        if !config::pre_write_security_only_for(config, harness) {
             violations.extend(hook::preview_ruff(root, &changes, deadline)?);
             preview_hygiene(root, config, &changes, deadline, &mut violations, warnings);
             if javascript {
@@ -1421,6 +1703,7 @@ fn supported_harness_tools(harness: &str) -> &'static [&'static str] {
         "windsurf" => &["Edit", "Write", "write_to_file", "replace_file_content"],
         "opencode" => &["Edit", "Write", "edit", "write", "patch"],
         "factory" => &["Create", "Edit", "ApplyPatch"],
+        "omp" => &["write", "edit"],
         "agy" => &["write_file", "edit_file"],
         "copilot" => &["write_file", "edit_file", "create_file", "Write", "Edit"],
         "gemini" => &["write_file", "replace", "edit_file", "Write", "Edit"],
@@ -1435,6 +1718,7 @@ fn raw_target_path<'a>(
 ) -> Option<&'a Value> {
     match (harness, tool_name) {
         ("agy", _) => input.get("Path").or_else(|| input.get("path")),
+        ("omp", _) => input.get("path"),
         ("windsurf", _) => input
             .get("file_path")
             .or_else(|| input.get("TargetFile"))
@@ -1459,15 +1743,37 @@ fn extract_harness_target_paths(
     tool_name: &str,
     input: &Map<String, Value>,
 ) -> Result<Vec<String>, CheckError> {
+    if harness == "omp" {
+        if tool_name == "edit"
+            && let Some(raw) = input
+                .get("input")
+                .or_else(|| input.get("patch"))
+                .and_then(Value::as_str)
+        {
+            if raw.contains("*** Begin Patch") {
+                let paths = patch_paths(&Value::String(raw.to_string()))?;
+                return paths.iter().map(|p| omp_target_path(p)).collect();
+            }
+            if raw.contains("@@:open ") {
+                return omp_script_paths(raw);
+            }
+            return Err(invalid("loki: unsupported omp edit payload"));
+        }
+        return match input.get("path").and_then(Value::as_str) {
+            Some(p) => Ok(vec![omp_target_path(p)?]),
+            None => Err(invalid("loki: invalid target path")),
+        };
+    }
     if (harness == "codex" && tool_name == "apply_patch")
         || (harness == "opencode" && tool_name == "patch")
+        || (harness == "factory" && tool_name == "ApplyPatch")
     {
         let patch = input
             .get("command")
             .or_else(|| input.get("input"))
             .or_else(|| input.get("patch"))
             .unwrap_or(&Value::Null);
-        if harness == "codex"
+        if matches!(harness, "codex" | "factory")
             || patch
                 .as_str()
                 .is_some_and(|s| s.contains("*** Begin Patch"))
@@ -1520,9 +1826,6 @@ fn validate_harness_envelope<'a>(
     };
     if !supported_harness_tools(harness).contains(&name) {
         return Err(invalid(format!("loki: unsupported {harness} tool: {name}")));
-    }
-    if harness == "factory" && name == "ApplyPatch" {
-        return Err(invalid("loki: unsupported factory ApplyPatch payload"));
     }
     Ok((cwd, name, input))
 }

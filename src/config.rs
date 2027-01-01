@@ -331,18 +331,24 @@ pub fn shell_permissions(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns true when `LOKI_PRE_WRITE=security` or `"pre_write": "security"` is set.
+/// Returns true when `LOKI_PRE_WRITE=security` or `"pre_write": "security"` is set, or when the
+/// harness defaults to security-only pre-write (`omp`, `factory`) with no explicit override.
 /// In security-only pre-write mode, `PreToolUse` blocks only Tier-0 security, secrets,
 /// protected paths, and shell-writes, while Ruff, hygiene, typing, and complexity run
 /// in `PostToolUse` + `Stop` (`loki verify`) so large `Write` calls are never discarded.
-pub fn pre_write_security_only(config: &Config) -> bool {
+pub fn pre_write_security_only_for(config: &Config, harness: &str) -> bool {
     if let Ok(env_val) = std::env::var("LOKI_PRE_WRITE") {
         return env_val.trim().eq_ignore_ascii_case("security");
     }
-    config
-        .get("pre_write")
-        .and_then(Value::as_str)
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("security"))
+    if let Some(configured) = config.get("pre_write").and_then(Value::as_str) {
+        return configured.trim().eq_ignore_ascii_case("security");
+    }
+    matches!(harness, "omp" | "factory")
+}
+
+/// Returns true when `LOKI_PRE_WRITE=security` or `"pre_write": "security"` is set.
+pub fn pre_write_security_only(config: &Config) -> bool {
+    pre_write_security_only_for(config, "")
 }
 
 pub fn slop_block(config: &Config) -> Result<bool, String> {

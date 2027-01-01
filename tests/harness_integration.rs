@@ -226,3 +226,189 @@ fn agy_multiedit_preview_blocks_secret() {
             .contains("loki/secret")
     );
 }
+
+#[test]
+fn factory_apply_patch_protect_hook_and_stop_loop_guard() {
+    let (dir, root_s) = setup_repo();
+    let root = dir.path();
+    let tok = fake_token();
+
+    // 1. ApplyPatch targeting a protected path blocks pre-write with PreToolUse deny JSON.
+    let protected = run_with_stdin(
+        &["--root", &root_s, "protect", "--harness", "factory"],
+        &serde_json::json!({
+            "cwd": root,
+            "tool_name": "ApplyPatch",
+            "tool_input": {
+                "input": "*** Begin Patch\n*** Update File: .factory/hooks.json\n@@\n-a\n+b\n*** End Patch\n"
+            }
+        }),
+    );
+    assert_eq!(protected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&protected.stderr).contains("protected file"));
+    let deny_json: serde_json::Value = serde_json::from_slice(&protected.stdout).unwrap_or_default();
+    assert_eq!(deny_json["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // 2. ApplyPatch introducing a secret blocks pre-write.
+    let secret = run_with_stdin(
+        &["--root", &root_s, "protect", "--harness", "factory"],
+        &serde_json::json!({
+            "cwd": root,
+            "tool_name": "ApplyPatch",
+            "tool_input": {
+                "input": format!("*** Begin Patch\n*** Update File: app.py\n@@\n def ok() -> int:\n-    return 1\n+    return \"{tok}\"\n*** End Patch\n")
+            }
+        }),
+    );
+    assert_eq!(secret.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&secret.stderr).contains("loki/secret"));
+
+    // 3. Clean ApplyPatch passes both protect and post-write hook.
+    let clean_patch = "*** Begin Patch\n*** Update File: app.py\n@@\n def ok() -> int:\n-    return 1\n+    return 2\n*** End Patch\n";
+    let clean_pre = run_with_stdin(
+        &["--root", &root_s, "protect", "--harness", "factory"],
+        &serde_json::json!({
+            "cwd": root,
+            "tool_name": "ApplyPatch",
+            "tool_input": { "input": clean_patch }
+        }),
+    );
+    assert!(
+        clean_pre.status.success(),
+        "clean ApplyPatch should pass protect: stderr={}",
+        String::from_utf8_lossy(&clean_pre.stderr)
+    );
+    std::fs::write(root.join("app.py"), "def ok() -> int:\n    return 2\n").unwrap();
+    let clean_post = run_with_stdin(
+        &["--root", &root_s, "hook", "--harness", "factory"],
+        &serde_json::json!({
+            "cwd": root,
+            "tool_name": "ApplyPatch",
+            "tool_input": { "input": clean_patch }
+        }),
+    );
+    assert!(
+        clean_post.status.success(),
+        "clean ApplyPatch should pass hook: stderr={}",
+        String::from_utf8_lossy(&clean_post.stderr)
+    );
+
+    // 4. Stop hook with stop_hook_active: true exits 0 immediately to prevent re-entry loops.
+    let stop_guard = run_with_stdin(
+        &["--root", &root_s, "verify", "--harness", "factory"],
+        &serde_json::json!({ "stop_hook_active": true }),
+    );
+    assert!(stop_guard.status.success());
+}
+
+#[test]
+fn omp_harness_protect_hook_and_bash_fields() {
+    let (dir, root_s) = setup_repo();
+    let root = dir.path();
+    let tok = fake_token();
+
+    // 1. OMP write secret blocks pre-write.
+    assert_protect_blocks(
+        &root_s,
+        "omp",
+        serde_json::json!({
+            "cwd": root,
+            "tool_name": "write",
+            "tool_input": { "path": "app.py", "content": format!("TOKEN = \"{tok}\"\n") }
+        }),
+        "loki/secret",
+    );
+
+    // 2. OMP @@:open edit script blocks secret pre-write and allows clean edit.
+    let secret_script = format!("@@:open app.py\n@@:find\n    return 1\n@@:rep\n    return \"{tok}\"\n");
+    assert_protect_blocks(
+        &root_s,
+        "omp",
+        serde_json::json!({
+            "cwd": root,
+            "tool_name": "edit",
+            "tool_input": { "input": secret_script }
+        }),
+        "loki/secret",
+    );
+
+    let clean_script = "@@:open app.py\n@@:find\n    return 1\n@@:rep\n    return 2\n";
+    let clean_pre = run_with_stdin(
+        &["--root", &root_s, "protect", "--harness", "omp"],
+        &serde_json::json!({
+            "cwd": root,
+            "tool_name": "edit",
+            "tool_input": { "input": clean_script }
+        }),
+    );
+    assert!(
+        clean_pre.status.success(),
+        "clean @@:open edit should pass protect: stderr={}",
+        String::from_utf8_lossy(&clean_pre.stderr)
+    );
+    std::fs::write(root.join("app.py"), "def f():\n    return 2\n").unwrap();
+    let clean_post = run_with_stdin(
+        &["--root", &root_s, "hook", "--harness", "omp"],
+        &serde_json::json!({
+            "cwd": root,
+            "tool_name": "edit",
+            "tool_input": { "input": clean_script }
+        }),
+    );
+    assert!(
+        clean_post.status.success(),
+        "clean @@:open edit should pass hook: stderr={}",
+        String::from_utf8_lossy(&clean_post.stderr)
+    );
+
+    // 3. OMP protected path blocked via @@:open and unsafe target syntax rejected.
+    assert_protect_blocks(
+        &root_s,
+        "omp",
+        serde_json::json!({
+            "cwd": root,
+            "tool_name": "edit",
+            "tool_input": { "input": "@@:open .omp/extensions/loki.ts\n@@:find\na\n@@:rep\nb\n" }
+        }),
+        "protected file",
+    );
+    assert_protect_blocks(
+        &root_s,
+        "omp",
+        serde_json::json!({
+            "cwd": root,
+            "tool_name": "write",
+            "tool_input": { "path": "app.py:3", "content": "x = 1\n" }
+        }),
+        "unsupported target syntax",
+    );
+
+    // 4. OMP bash fields (i, pty, notify, name, ready) are accepted by shell-writes.
+    assert_shell_writes(
+        &root_s,
+        "omp",
+        serde_json::json!({
+            "cwd": root,
+            "tool_name": "bash",
+            "tool_input": {
+                "command": "echo ok",
+                "i": "Checking output",
+                "pty": false,
+                "notify": "DONE",
+                "name": "svc",
+                "ready": { "port": 3000 }
+            }
+        }),
+        true,
+    );
+    assert_shell_writes(
+        &root_s,
+        "omp",
+        serde_json::json!({
+            "cwd": root,
+            "tool_name": "bash",
+            "tool_input": { "command": "echo x > .loki/loki.json", "i": "Overwriting policy" }
+        }),
+        false,
+    );
+}

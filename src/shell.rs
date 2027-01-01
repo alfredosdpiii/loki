@@ -683,6 +683,7 @@ fn supported_shell_tools(harness: &str) -> &'static [&'static str] {
         "windsurf" => &["Bash", "run_command"],
         "opencode" => &["Bash", "bash"],
         "factory" => &["Execute"],
+        "omp" => &["bash", "Bash"],
         _ => &["bash", "Bash"],
     }
 }
@@ -693,7 +694,7 @@ fn validate_shell_envelope(payload: &Value, harness: &str) -> Result<(), CheckEr
     if !names.contains(&name) {
         return Err(invalid("unexpected shell tool name"));
     }
-    const FIELDS: [&str; 26] = [
+    const FIELDS: [&str; 31] = [
         "command",
         "cmd",
         "workdir",
@@ -720,6 +721,11 @@ fn validate_shell_envelope(payload: &Value, harness: &str) -> Result<(), CheckEr
         "IsDaemon",
         "BypassSandbox",
         "toolSummary",
+        "i",
+        "pty",
+        "notify",
+        "name",
+        "ready",
     ];
     if input.keys().any(|k| !FIELDS.contains(&k.as_str())) {
         return Err(invalid("unsupported shell input fields"));

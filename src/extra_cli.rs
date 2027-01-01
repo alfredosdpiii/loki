@@ -2,6 +2,7 @@
 
 use loki::proc::Deadline;
 use loki::resolve;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -159,11 +160,37 @@ fn run_shape(root: &Path, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn stop_hook_active_on_stdin() -> bool {
+    if std::io::stdin().is_terminal() {
+        return false;
+    }
+    let mut raw = Vec::new();
+    if std::io::stdin()
+        .take(1024 * 1024)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("stop_hook_active").and_then(|v| v.as_bool()) == Some(true)
+        || val.get("stopHookActive").and_then(|v| v.as_bool()) == Some(true)
+}
+
 fn run_verify(root: &Path, args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: loki verify [-h] [--affected]\n\nRun project tests and enforce a 75% coverage floor on changed modules.\n  --affected  Run only tests mapped via reverse imports, TARMAQ co-change, and stem proximity."
+            "usage: loki verify [-h] [--affected] [--harness HARNESS]\n\nRun project tests and enforce a 75% coverage floor on changed modules.\n  --affected  Run only tests mapped via reverse imports, TARMAQ co-change, and stem proximity."
         );
+        return ExitCode::SUCCESS;
+    }
+    if args
+        .iter()
+        .any(|a| a == "--harness" || a.starts_with("--harness="))
+        && stop_hook_active_on_stdin()
+    {
         return ExitCode::SUCCESS;
     }
     let affected = args.iter().any(|a| a == "--affected");
