@@ -10,7 +10,7 @@ pub struct Analyzer {
     pub install_hint: &'static str,
 }
 
-pub const ANALYZERS: [Analyzer; 8] = [
+pub const ANALYZERS: [Analyzer; 11] = [
     Analyzer {
         name: "ruff",
         language: "Python",
@@ -66,6 +66,27 @@ pub const ANALYZERS: [Analyzer; 8] = [
         command: "mix",
         args: &["--version"],
         install_hint: "install Elixir, then add {:sobelow, only: [:dev, :test]} to the project's mix.exs deps",
+    },
+    Analyzer {
+        name: "shellcheck",
+        language: "Shell",
+        command: "shellcheck",
+        args: &["--version"],
+        install_hint: "install shellcheck (brew install shellcheck / pacman -S shellcheck / apt install shellcheck)",
+    },
+    Analyzer {
+        name: "buf",
+        language: "Protobuf",
+        command: "buf",
+        args: &["--version"],
+        install_hint: "https://buf.build/docs/cli/installation/",
+    },
+    Analyzer {
+        name: "spectral",
+        language: "OpenAPI",
+        command: "spectral",
+        args: &["--version"],
+        install_hint: "npm i -g @stoplight/spectral-cli",
     },
 ];
 

@@ -172,6 +172,14 @@ fn eval_fast_structural_dry_run(
     let (ds_block, ds_warn) = crate::design_slop::check_design_slop(root, path, before_ref, content);
     blocking.extend(ds_block);
     warnings.extend(ds_warn);
+    if let Ok(cfg) = crate::config::load_config(root) {
+        for f in crate::arch::check_architecture_with_root(root, &cfg, path, before, content) {
+            blocking.push(format!("{path}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+    }
+    let (api_block, api_warn) = crate::api_contract::check_api_contracts(path, before_ref, content);
+    blocking.extend(api_block);
+    warnings.extend(api_warn);
     blocking.sort();
     blocking.dedup();
     (blocking, warnings)

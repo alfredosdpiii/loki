@@ -441,6 +441,9 @@ fn collect_file_hygiene(
     let (df_block, df_warn) = crate::dataflow::check_dataflow(rel, before, after);
     notes.extend(df_block);
     warnings.extend(df_warn);
+    let (api_block, api_warn) = crate::api_contract::check_api_contracts(rel, before, after);
+    notes.extend(api_block);
+    warnings.extend(api_warn);
     notes.extend(
         crate::datamodel::check_anonymous_dispatch_handlers(rel, before.unwrap_or(""), after)
             .into_iter()

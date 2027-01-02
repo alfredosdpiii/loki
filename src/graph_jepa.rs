@@ -360,17 +360,82 @@ pub fn is_exempt_module(rel_path: &str, dist: &FileShapeDistribution, reexport_r
         || (dist.fn_count <= 1 && dist.type_defs >= 1)
 }
 
+const MAX_GRAPH_WALK_FILES: usize = 4_000;
+const MAX_UNTRACKED_DIR_FILES: usize = 100;
+const MAX_UNTRACKED_GRAPH_FILES: usize = 200;
+
+fn collect_git_source_files(root: &Path) -> Option<Vec<String>> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let deadline = crate::proc::Deadline::after(5.0);
+    let cached = crate::git::git_output(root, &["ls-files", "--cached"], deadline, None).ok()?;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for rel in String::from_utf8_lossy(&cached).lines() {
+        if !rel.is_empty()
+            && is_supported_source(rel)
+            && !is_test_or_ignored(rel)
+            && root.join(rel).is_file()
+        {
+            seen.insert(rel.to_string());
+        }
+    }
+    if let Ok(others) = crate::git::git_output(
+        root,
+        &["ls-files", "--others", "--exclude-standard"],
+        deadline,
+        None,
+    ) {
+        let mut by_top: HashMap<String, Vec<String>> = HashMap::new();
+        for rel in String::from_utf8_lossy(&others).lines() {
+            if !rel.is_empty() && is_supported_source(rel) && !is_test_or_ignored(rel) {
+                let top = rel.split_once('/').map_or(".", |(d, _)| d).to_string();
+                by_top.entry(top).or_default().push(rel.to_string());
+            }
+        }
+        let mut added = 0usize;
+        for (top, paths) in by_top {
+            if top != "." && paths.len() > MAX_UNTRACKED_DIR_FILES {
+                continue;
+            }
+            for rel in paths {
+                if added >= MAX_UNTRACKED_GRAPH_FILES {
+                    break;
+                }
+                if root.join(&rel).is_file() && seen.insert(rel) {
+                    added += 1;
+                }
+            }
+        }
+    }
+    if seen.is_empty() {
+        None
+    } else {
+        Some(seen.into_iter().collect())
+    }
+}
+
 fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    if out.len() >= MAX_GRAPH_WALK_FILES {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_GRAPH_WALK_FILES {
+            break;
+        }
         let path = entry.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if SKIP_DIRS.contains(&name) {
             continue;
         }
         if path.is_dir() {
+            // Skip nested git repositories dropped inside the workspace.
+            if path != root && path.join(".git").exists() {
+                continue;
+            }
             collect_source_files(root, &path, out);
             continue;
         }
@@ -585,6 +650,79 @@ fn collect_rust_edges(
     }
 }
 
+fn resolve_py_abs_module(root: &Path, module: &str) -> Option<String> {
+    let clean = module.trim().trim_start_matches('.');
+    if clean.is_empty() {
+        return None;
+    }
+    let rel: PathBuf = clean.split('.').collect();
+    for base in [root.to_path_buf(), root.join("src")] {
+        let target = base.join(&rel);
+        if let Some(hit) = resolve_if_exists(root, &target.with_extension("py"))
+            .or_else(|| resolve_if_exists(root, &target.join("__init__.py")))
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn collect_py_edges(
+    root: &Path,
+    base_dir: &Path,
+    rel_path: &str,
+    raw: &str,
+    edges: &mut BTreeSet<String>,
+) {
+    if let Some(caps) = PY_REL_IMPORT.as_ref().and_then(|re| re.captures(raw)) {
+        let dots = caps.get(1).map_or(1, |m| m.as_str().len());
+        let module = caps.get(2).map_or("", |m| m.as_str());
+        let tail = caps.get(3).map_or("", |m| m.as_str());
+        for target in resolve_py_targets(root, base_dir, dots, module, tail) {
+            if target != rel_path {
+                edges.insert(target);
+            }
+        }
+        return;
+    }
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("from ")
+        && let Some((module, tail)) = rest.split_once(" import ")
+        && !module.trim().starts_with('.')
+    {
+        if let Some(hit) = resolve_py_abs_module(root, module) {
+            if hit != rel_path {
+                edges.insert(hit);
+            }
+            return;
+        }
+        for part in tail.split(',') {
+            let sym = part
+                .trim()
+                .trim_matches(|c| c == '(' || c == ')')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if !sym.is_empty()
+                && sym != "*"
+                && let Some(hit) = resolve_py_abs_module(root, &format!("{}.{sym}", module.trim()))
+                && hit != rel_path
+            {
+                edges.insert(hit);
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("import ") {
+        for part in rest.split(',') {
+            let module = part.split_whitespace().next().unwrap_or("").trim();
+            if let Some(hit) = resolve_py_abs_module(root, module)
+                && hit != rel_path
+            {
+                edges.insert(hit);
+            }
+        }
+    }
+}
+
 /// Resolves internal file edges `rel_path -> target` for Python, JS/TS, and Rust.
 pub fn resolve_internal_edges(root: &Path, rel_path: &str, text: &str) -> Vec<String> {
     let file_path = root.join(rel_path);
@@ -606,17 +744,7 @@ pub fn resolve_internal_edges(root: &Path, rel_path: &str, text: &str) -> Vec<St
         if is_js {
             collect_js_edges(root, base_dir, rel_path, raw, &mut edges);
         } else if is_py {
-            let Some(caps) = PY_REL_IMPORT.as_ref().and_then(|re| re.captures(raw)) else {
-                continue;
-            };
-            let dots = caps.get(1).map_or(1, |m| m.as_str().len());
-            let module = caps.get(2).map_or("", |m| m.as_str());
-            let tail = caps.get(3).map_or("", |m| m.as_str());
-            for target in resolve_py_targets(root, base_dir, dots, module, tail) {
-                if target != rel_path {
-                    edges.insert(target);
-                }
-            }
+            collect_py_edges(root, base_dir, rel_path, raw, &mut edges);
         } else if is_rs {
             collect_rust_edges(root, &file_path, rel_path, raw, &mut edges);
         }
@@ -922,8 +1050,11 @@ fn build_node_metrics(inp: &NodeInputs<'_>) -> NodeMetrics {
 impl RepoGraph {
     /// Scans `root`, resolves internal edges and exported symbols, and computes 16-D node vectors.
     pub fn build(root: &Path) -> Self {
-        let mut files = Vec::new();
-        collect_source_files(root, root, &mut files);
+        let mut files = collect_git_source_files(root).unwrap_or_else(|| {
+            let mut walked = Vec::new();
+            collect_source_files(root, root, &mut walked);
+            walked
+        });
         files.sort();
 
         struct RawFile {

@@ -31,6 +31,12 @@ static BRACE_FN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static RESOURCE_OPEN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:open|sqlite3\.connect|psycopg2\.connect|socket\.socket)\s*\(").ok()
 });
+static GO_HTTP_RESP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(?:err|_)\s*:=\s*(?:http\.(?:Get|Post|PostForm|Head)|[A-Za-z_][A-Za-z0-9_]*\.Do)\s*\(").ok()
+});
+static GO_SQL_ROWS_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(?:err|_)\s*:=\s*[A-Za-z_][A-Za-z0-9_.]*\.Query(?:Context)?\s*\(").ok()
+});
 static UNBOUNDED_READ_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:await\s+)?[A-Za-z0-9_.]+\.(?:read|body|text)\(\s*\)").ok()
 });
@@ -358,6 +364,38 @@ fn check_post_read_cap(
     }
 }
 
+fn check_go_unclosed_resource(
+    ctx: &FnCtx<'_>,
+    raw: &str,
+    tail: &[&str],
+    line_no: usize,
+    advisory: &mut Vec<String>,
+) {
+    if let Some(caps) = GO_HTTP_RESP_RE.as_ref().and_then(|re| re.captures(raw)) {
+        let var = &caps[1];
+        let close_needle = format!("{var}.Body.Close()");
+        let has_close = tail.iter().any(|l| l.contains(&close_needle));
+        if !has_close {
+            advisory.push(format!(
+                "{}:{line_no}: loki/go-unclosed-resource: `{}` opens HTTP response `{var}` without `{close_needle}` (bodyclose leak) \
+                 | Fix: add `defer {close_needle}` immediately after checking `err != nil`.",
+                ctx.path, ctx.fn_name
+            ));
+        }
+    } else if let Some(caps) = GO_SQL_ROWS_RE.as_ref().and_then(|re| re.captures(raw)) {
+        let var = &caps[1];
+        let close_needle = format!("{var}.Close()");
+        let has_close = tail.iter().any(|l| l.contains(&close_needle));
+        if !has_close {
+            advisory.push(format!(
+                "{}:{line_no}: loki/go-unclosed-resource: `{}` opens SQL rows `{var}` without `{close_needle}` (sqlclosecheck leak) \
+                 | Fix: add `defer {close_needle}` immediately after checking `err != nil`.",
+                ctx.path, ctx.fn_name
+            ));
+        }
+    }
+}
+
 /// Runs intra-function def-use, multi-step local taint, typestate leak, and post-read cap checks.
 /// Returns `(blocking, advisory)`.
 pub fn check_dataflow(
@@ -376,6 +414,7 @@ pub fn check_dataflow(
     let mut blocking = Vec::new();
     let mut advisory = Vec::new();
     let is_py = path.ends_with(".py");
+    let is_go = path.ends_with(".go");
 
     for (fn_name, start, end) in extract_functions(path, after) {
         let end = end.min(lines.len());
@@ -385,7 +424,8 @@ pub fn check_dataflow(
             added: &added,
         };
         let mut state = FnFlowState::default();
-        for (offset, &raw) in lines[(start - 1)..end].iter().enumerate() {
+        let fn_slice = &lines[(start - 1)..end];
+        for (offset, &raw) in fn_slice.iter().enumerate() {
             let idx = (start - 1) + offset;
             let line_no = idx + 1;
             let trimmed = raw.trim();
@@ -405,6 +445,8 @@ pub fn check_dataflow(
                     &mut state,
                     &mut advisory,
                 );
+            } else if is_go && added.contains(&line_no) {
+                check_go_unclosed_resource(&ctx, raw, &lines[(idx + 1)..end], line_no, &mut advisory);
             }
             check_post_read_cap(&ctx, raw, line_no, &mut state, &mut advisory);
         }

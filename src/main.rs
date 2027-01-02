@@ -209,10 +209,12 @@ const OPTION_SPECS: &[(&str, &[(&str, Kind)])] = &[
         &[
             ("--force", Kind::Flag),
             ("--dir", Kind::Value),
+            ("--root", Kind::Value),
             ("--managed-dir", Kind::Value),
             ("--shell-guard", Kind::Flag),
             ("--minimal", Kind::Flag),
             ("--host", Kind::Value),
+            ("--harness", Kind::Value),
         ],
     ),
     (
@@ -759,7 +761,10 @@ fn check(
         Some(harness) => {
             let payload = read_stdin_json("hook")?;
             *conversation_id = loki::agy::conversation_id(Some(&payload));
-            (loki::harness_paths(&payload, harness)?, Some(payload))
+            (
+                loki::harness_paths_with_root(&payload, harness, Some(root))?,
+                Some(payload),
+            )
         }
         None => (run::file_paths(&args.all("--file"))?, None),
     };
@@ -1100,7 +1105,11 @@ fn audit(args: &Args) -> ExitCode {
 }
 
 fn init(args: &Args) -> ExitCode {
-    let dir = args.get("--dir").unwrap_or(".");
+    let dir = args
+        .get("--dir")
+        .or_else(|| args.get("--root"))
+        .or(args.root.as_deref())
+        .unwrap_or(".");
     let force = args.has("--force");
     let result = if args.has("--minimal") {
         if args.has("--shell-guard") || args.get("--managed-dir").is_some() {
@@ -1111,7 +1120,7 @@ fn init(args: &Args) -> ExitCode {
         } else {
             loki::scan::install_minimal(dir, force)
         }
-    } else if let Some(host) = args.get("--host") {
+    } else if let Some(host) = args.get("--host").or_else(|| args.get("--harness")) {
         loki::init::install_target_for_host(dir, host, force).map_err(CheckError::Value)
     } else {
         loki::init::init(

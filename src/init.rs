@@ -771,9 +771,17 @@ fn install_single_host_hook(target: &Path, host: &str) -> Result<(), InitError> 
     }
 }
 
-/// Installs `.loki/` core assets plus ONLY one host's hooks, skipping TypeScript oxlint
-/// plugins when no `package.json` or `tsconfig.json` is present.
-pub fn install_target_for_host(target: &str, host: &str, force: bool) -> Result<(), InitError> {
+/// Installs `.loki/` core assets plus ONLY the requested host(s) (comma-separated, e.g. `copilot,gemini`),
+/// skipping TypeScript oxlint plugins when no `package.json` or `tsconfig.json` is present.
+pub fn install_target_for_host(target: &str, host_spec: &str, force: bool) -> Result<(), InitError> {
+    let hosts: Vec<&str> = host_spec
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .collect();
+    if hosts.is_empty() {
+        return Err("empty --host value".into());
+    }
     let target = expand_target(target);
     mkdir(&target)?;
     let has_js = target.join("package.json").is_file() || target.join("tsconfig.json").is_file();
@@ -781,6 +789,7 @@ pub fn install_target_for_host(target: &str, host: &str, force: bool) -> Result<
         install_vendored_assets(&target, force)?;
         install_oxlint_config(&target)?;
     } else {
+        mkdir(&target.join(".loki"))?;
         let config_path = target.join(".loki/loki.json");
         if !config_path.exists() {
             write(&config_path, TEMPLATE)?;
@@ -790,8 +799,10 @@ pub fn install_target_for_host(target: &str, host: &str, force: bool) -> Result<
             format!("{}\n", crate::VERSION).as_bytes(),
         )?;
     }
-    install_single_host_hook(&target, host)?;
-    println!("Installed loki guardrails for host `{host}`.");
+    for host in &hosts {
+        install_single_host_hook(&target, host)?;
+    }
+    println!("Installed loki guardrails for host(s): {}.", hosts.join(", "));
     Ok(())
 }
 
@@ -807,7 +818,7 @@ pub fn install_target(target: &str, force: bool) -> Result<(), InitError> {
     println!("Codex: run /hooks and approve the project hooks.");
     println!("Factory: project hooks are installed in .factory/hooks.json.");
     println!(
-        "Cursor / Windsurf / OpenCode: project hooks are installed in .cursor/, .windsurf/, .opencode/."
+        "Cursor / Windsurf / OpenCode / Copilot / Gemini: project hooks are installed in .cursor/, .windsurf/, .opencode/, .github/hooks/, .gemini/."
     );
     println!("Pi: accept the project trust prompt.");
     println!("Claude Code and OMP: no trust action required.");

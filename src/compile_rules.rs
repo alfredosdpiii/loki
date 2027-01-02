@@ -36,7 +36,7 @@ static LAYER_MUST_NOT_IMPORT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 static BANNED_PKG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:never|do not|don't|must not)\s+(?:use|add|install|import)\s+(?:package|library|dependency|crate|module)\s+`([^`]+)`(?:\s*\(?(?:use|prefer)\s+`([^`]+)`\)?)?",
+        r"(?i)\b(?:(?:never|do not|don't|must not)\s+(?:use|add|install|import)|(?:ban|forbid|disallow))\s+(?:(?:package|library|dependency|crate|module)\s+)?`([^`]+)`(?:\s*\(?(?:use|prefer|instead of)\s+`([^`]+)`\)?)?",
     )
     .ok()
 });
@@ -47,7 +47,10 @@ static PROTECT_PATH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 static ALLOW_PATH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:may|can|allowed to)\s+(?:edit|modify|write(?:\s+to)?)\s+`([^`]+)`").ok()
+    Regex::new(
+        r"(?i)\b(?:(?:may|can|allowed to)\s+(?:edit|modify|write(?:\s+to)?)|(?:always\s+)?allow(?:ed)?(?:\s+(?:editing|modifying|writing(?:\s+to)?))?)\s+`([^`]+)`",
+    )
+    .ok()
 });
 
 /// One regex rule compiled from a fenced ` ```loki-rule ` block.
@@ -80,6 +83,89 @@ pub struct CompileReport {
     pub contradictions: Vec<PolicyContradiction>,
 }
 
+fn unquote_scalar(raw: &str) -> String {
+    let t = raw.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_yaml_like_list(raw: &str) -> Vec<String> {
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split(',')
+        .map(unquote_scalar)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_loki_rule_block(source_file: &str, body: &str) -> Option<CompiledRegexRule> {
+    if let Ok(tbl) = body.parse::<toml::Table>() {
+        let id = tbl.get("id").and_then(toml::Value::as_str)?;
+        let pattern = tbl
+            .get("pattern")
+            .or_else(|| tbl.get("regex"))
+            .and_then(toml::Value::as_str)?;
+        let message = tbl.get("message").and_then(toml::Value::as_str)?;
+        let languages = tbl
+            .get("languages")
+            .and_then(toml::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Some(CompiledRegexRule {
+            id: id.trim().to_string(),
+            pattern: pattern.to_string(),
+            languages,
+            message: message.trim().to_string(),
+            source_file: source_file.to_string(),
+            head_hits: 0,
+            backtest_verdict: "UNCHECKED".to_string(),
+        });
+    }
+
+    // Fallback: simple YAML-style `key: value` lines (e.g. `id: ...`, `regex: ...`, `message: ...`).
+    let mut id = None;
+    let mut pattern = None;
+    let mut message = None;
+    let mut languages = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "id" => id = Some(unquote_scalar(val)),
+            "pattern" | "regex" => pattern = Some(unquote_scalar(val)),
+            "message" => message = Some(unquote_scalar(val)),
+            "languages" => languages = parse_yaml_like_list(val),
+            _ => {}
+        }
+    }
+    Some(CompiledRegexRule {
+        id: id?.trim().to_string(),
+        pattern: pattern?,
+        languages,
+        message: message?.trim().to_string(),
+        source_file: source_file.to_string(),
+        head_hits: 0,
+        backtest_verdict: "UNCHECKED".to_string(),
+    })
+}
+
 fn parse_fenced_loki_rules(source_file: &str, text: &str) -> Vec<CompiledRegexRule> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -94,32 +180,8 @@ fn parse_fenced_loki_rules(source_file: &str, text: &str) -> Vec<CompiledRegexRu
                 body.push('\n');
                 i += 1;
             }
-            if let Ok(tbl) = body.parse::<toml::Table>()
-                && let (Some(id), Some(pattern), Some(message)) = (
-                    tbl.get("id").and_then(toml::Value::as_str),
-                    tbl.get("pattern").and_then(toml::Value::as_str),
-                    tbl.get("message").and_then(toml::Value::as_str),
-                )
-            {
-                let languages = tbl
-                    .get("languages")
-                    .and_then(toml::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(toml::Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                out.push(CompiledRegexRule {
-                    id: id.trim().to_string(),
-                    pattern: pattern.to_string(),
-                    languages,
-                    message: message.trim().to_string(),
-                    source_file: source_file.to_string(),
-                    head_hits: 0,
-                    backtest_verdict: "UNCHECKED".to_string(),
-                });
+            if let Some(rule) = parse_loki_rule_block(source_file, &body) {
+                out.push(rule);
             }
         }
         i += 1;
@@ -169,9 +231,11 @@ pub fn compile_from_files(root: &Path, explicit_files: &[PathBuf]) -> CompileRep
         }
 
         for line in text.lines() {
+            let mut matched_forbid_import = false;
             if let Some(re) = LAYER_MUST_NOT_IMPORT_RE.as_ref()
                 && let Some(caps) = re.captures(line)
             {
+                matched_forbid_import = true;
                 let rule = ForbidImportRule {
                     from: caps[1].trim().to_string(),
                     to: caps[2].trim().to_string(),
@@ -184,6 +248,7 @@ pub fn compile_from_files(root: &Path, explicit_files: &[PathBuf]) -> CompileRep
             if let Some(re) = FORBID_IMPORT_FROM_RE.as_ref()
                 && let Some(caps) = re.captures(line)
             {
+                matched_forbid_import = true;
                 let rule = ForbidImportRule {
                     from: caps[2].trim().to_string(),
                     to: caps[1].trim().to_string(),
@@ -193,23 +258,28 @@ pub fn compile_from_files(root: &Path, explicit_files: &[PathBuf]) -> CompileRep
                     report.forbid_imports.push(rule);
                 }
             }
-            if let Some(re) = BANNED_PKG_RE.as_ref()
+            if !matched_forbid_import
+                && let Some(re) = BANNED_PKG_RE.as_ref()
                 && let Some(caps) = re.captures(line)
             {
-                let rule = BannedPackageRule {
-                    package: caps[1].trim().to_string(),
-                    replacement: caps
-                        .get(2)
-                        .map(|m| m.as_str().trim().to_string())
-                        .unwrap_or_default(),
-                    reason: format!("compiled from {rel}"),
-                };
-                if !report
-                    .banned_packages
-                    .iter()
-                    .any(|r| r.package == rule.package)
-                {
-                    report.banned_packages.push(rule);
+                let pkg = caps[1].trim().to_string();
+                // Skip shell commands / path globs accidentally caught by `never use ...`.
+                if !pkg.contains('/') && !pkg.contains(' ') {
+                    let rule = BannedPackageRule {
+                        package: pkg,
+                        replacement: caps
+                            .get(2)
+                            .map(|m| m.as_str().trim().to_string())
+                            .unwrap_or_default(),
+                        reason: format!("compiled from {rel}"),
+                    };
+                    if !report
+                        .banned_packages
+                        .iter()
+                        .any(|r| r.package == rule.package)
+                    {
+                        report.banned_packages.push(rule);
+                    }
                 }
             }
             if let Some(re) = PROTECT_PATH_RE.as_ref()
@@ -243,13 +313,19 @@ pub fn compile_from_files(root: &Path, explicit_files: &[PathBuf]) -> CompileRep
 
     // Contradiction detection (Beyond Prompts §VI + policy consistency)
     for p in &report.protected_paths {
-        if allowed_paths.contains(p) {
-            report.contradictions.push(PolicyContradiction {
-                kind: "protected-vs-allowed-path",
-                detail: format!(
-                    "`{p}` is marked both read-only/protected and explicitly editable in instruction prose."
-                ),
-            });
+        for a in &allowed_paths {
+            if p == a
+                || crate::scope_guard::matches_glob(p, a)
+                || crate::scope_guard::matches_glob(a, p)
+            {
+                report.contradictions.push(PolicyContradiction {
+                    kind: "protected-vs-allowed-path",
+                    detail: format!(
+                        "protected path `{p}` conflicts with editable path `{a}` in instruction prose."
+                    ),
+                });
+                break;
+            }
         }
     }
     let banned_names: BTreeSet<&str> = report

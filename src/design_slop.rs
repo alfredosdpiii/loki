@@ -418,6 +418,15 @@ pub fn check_dual_fallback_parser(
     out
 }
 
+fn rust_cfg_test_start_line(src: &str) -> Option<usize> {
+    for (idx, line) in src.lines().enumerate() {
+        if line.starts_with("#[cfg(test)]") || line.trim() == "#[cfg(test)]" {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
 /// Flags `loki/ephemeral-task-leak`: newly added production parameters/identifiers/docstrings
 /// containing benchmark/task scaffolding names (`checkpoint2`, `part_1`, `phase2`, `ticket_42`).
 pub fn check_ephemeral_task_leak(
@@ -445,9 +454,13 @@ pub fn check_ephemeral_task_leak(
     let Some(re) = EPHEMERAL_IDENT_RE.as_ref() else {
         return Vec::new();
     };
+    let rs_test_start = (ext == "rs").then(|| rust_cfg_test_start_line(after)).flatten();
     let mut out = Vec::new();
     for (idx, line) in after.lines().enumerate() {
         let line_no = idx + 1;
+        if rs_test_start.is_some_and(|start| line_no >= start) {
+            break;
+        }
         if !added.contains(&line_no) {
             continue;
         }

@@ -2331,7 +2331,12 @@ pub fn check_file(
     }
     let display = relative_display(path, root);
     let Some(language) = language.filter(|l| config::language_enabled(config, l)) else {
-        return written_content_violations(path, root, &display, false, deadline);
+        let mut violations = written_content_violations(path, root, &display, false, deadline)?;
+        violations.extend(check_extra_external_analyzers(
+            path, root, &display, deadline,
+        )?);
+        violations.truncate(MAX_VIOLATIONS);
+        return Ok(violations);
     };
     run_enabled_language(
         language,
@@ -2346,6 +2351,169 @@ pub fn check_file(
         batch,
         python,
     )
+}
+
+fn shellcheck_violations(
+    path: &Path,
+    root: &Path,
+    display: &str,
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
+    let Some(binary) = proc::which("shellcheck") else {
+        return Ok(vec![]);
+    };
+    let command = vec![
+        binary,
+        "-f".into(),
+        "json1".into(),
+        "-S".into(),
+        "warning".into(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let result = proc::run(&command, root, None, &[], deadline.timeout()?)?;
+    if result.code == 0 {
+        return Ok(vec![]);
+    }
+    let stdout = proc::text(&result.stdout);
+    let Ok(doc) = serde_json::from_str::<Value>(&stdout) else {
+        return Ok(vec![]);
+    };
+    let comments = doc
+        .get("comments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    for item in comments {
+        let line = item.get("line").and_then(Value::as_u64).unwrap_or(1);
+        let code = item.get("code").and_then(Value::as_u64).unwrap_or(0);
+        let msg = item.get("message").and_then(Value::as_str).unwrap_or("");
+        if !msg.is_empty() {
+            found.push(format!("{display}:{line}: shellcheck SC{code}: {msg}"));
+        }
+    }
+    found.truncate(MAX_VIOLATIONS);
+    Ok(found)
+}
+
+fn buf_lint_violations(
+    path: &Path,
+    root: &Path,
+    display: &str,
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
+    if !root.join("buf.yaml").is_file() && !root.join("buf.work.yaml").is_file() {
+        return Ok(vec![]);
+    }
+    let Some(binary) = proc::which("buf") else {
+        return Ok(vec![]);
+    };
+    let command = vec![
+        binary,
+        "lint".into(),
+        "--path".into(),
+        path.to_string_lossy().into_owned(),
+        "--error-format".into(),
+        "json".into(),
+    ];
+    let result = proc::run(&command, root, None, &[], deadline.timeout()?)?;
+    if result.code == 0 {
+        return Ok(vec![]);
+    }
+    let stdout = proc::text(&result.stdout);
+    let mut found = Vec::new();
+    for line in stdout.lines() {
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let ln = obj.get("start_line").and_then(Value::as_u64).unwrap_or(1);
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("BUF");
+        let msg = obj.get("message").and_then(Value::as_str).unwrap_or("");
+        if !msg.is_empty() {
+            found.push(format!("{display}:{ln}: buf/{kind}: {msg}"));
+        }
+    }
+    found.truncate(MAX_VIOLATIONS);
+    Ok(found)
+}
+
+fn spectral_lint_violations(
+    path: &Path,
+    root: &Path,
+    display: &str,
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
+    let has_cfg = [".spectral.yml", ".spectral.yaml", ".spectral.json"]
+        .iter()
+        .any(|f| root.join(f).is_file());
+    if !has_cfg {
+        return Ok(vec![]);
+    }
+    let Some(binary) = proc::which("spectral") else {
+        return Ok(vec![]);
+    };
+    let command = vec![
+        binary,
+        "lint".into(),
+        "-f".into(),
+        "json".into(),
+        "-F".into(),
+        "warn".into(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let result = proc::run(&command, root, None, &[], deadline.timeout()?)?;
+    if result.code == 0 {
+        return Ok(vec![]);
+    }
+    let stdout = proc::text(&result.stdout);
+    let Ok(arr) = serde_json::from_str::<Vec<Value>>(&stdout) else {
+        return Ok(vec![]);
+    };
+    let mut found = Vec::new();
+    for item in arr {
+        let sev = item.get("severity").and_then(Value::as_u64).unwrap_or(1);
+        if sev > 1 {
+            continue;
+        }
+        let ln = item
+            .pointer("/range/start/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + 1;
+        let code = item.get("code").and_then(Value::as_str).unwrap_or("spectral");
+        let msg = item.get("message").and_then(Value::as_str).unwrap_or("");
+        if !msg.is_empty() {
+            found.push(format!("{display}:{ln}: spectral/{code}: {msg}"));
+        }
+    }
+    found.truncate(MAX_VIOLATIONS);
+    Ok(found)
+}
+
+fn check_extra_external_analyzers(
+    path: &Path,
+    root: &Path,
+    display: &str,
+    deadline: Deadline,
+) -> Result<Vec<String>, CheckError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("sh" | "bash") => shellcheck_violations(path, root, display, deadline),
+        Some("proto") => buf_lint_violations(path, root, display, deadline),
+        Some("yaml" | "yml" | "json") => {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && crate::api_contract::is_openapi_candidate(display, &text)
+            {
+                spectral_lint_violations(path, root, display, deadline)
+            } else {
+                Ok(vec![])
+            }
+        }
+        _ => Ok(vec![]),
+    }
 }
 
 #[cfg(test)]

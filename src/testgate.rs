@@ -566,7 +566,13 @@ pub fn select_affected_tests(
     }
     let graph = crate::graph_jepa::RepoGraph::load_or_build(root);
     let commits = crate::conventions::load_repo_commits(root, 200);
-    let cochange = crate::impact::CochangeIndex::from_commits(&commits);
+    // Single-commit (bootstrap) repos co-change every file with every other file; skip co-change until >=2 commits exist.
+    let has_multi_commit_history = commits.len() >= 2;
+    let cochange = if has_multi_commit_history {
+        crate::impact::CochangeIndex::from_commits(&commits)
+    } else {
+        crate::impact::CochangeIndex::default()
+    };
     let mut all_files: Vec<String> = graph.nodes.keys().cloned().collect();
     for c in &commits {
         for p in c {
@@ -598,15 +604,22 @@ pub fn select_affected_tests(
             8,
             crate::impact::ImpactMode::Combined,
         ) {
-            if hit.is_test && root.join(&hit.path).is_file() {
-                selected.insert(hit.path);
+            if !hit.is_test || !root.join(&hit.path).is_file() {
+                continue;
             }
+            let cochange_only = hit.reasons.iter().all(|r| *r == "co-change");
+            if cochange_only && (!has_multi_commit_history || hit.score < 0.25) {
+                continue;
+            }
+            selected.insert(hit.path);
         }
     }
-    let prod_vec: Vec<String> = prod_changed.iter().cloned().collect();
-    for rule in crate::conventions::tarmaq_query(&commits, &prod_vec, 8) {
-        if is_test_path(&rule.path) && root.join(&rule.path).is_file() {
-            selected.insert(rule.path);
+    if has_multi_commit_history {
+        let prod_vec: Vec<String> = prod_changed.iter().cloned().collect();
+        for rule in crate::conventions::tarmaq_query(&commits, &prod_vec, 8) {
+            if rule.support >= 2 && is_test_path(&rule.path) && root.join(&rule.path).is_file() {
+                selected.insert(rule.path);
+            }
         }
     }
     selected.into_iter().collect()

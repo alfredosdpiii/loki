@@ -306,3 +306,300 @@ func C(m map[string]any) {
     assert_eq!(bp.len(), 1);
     assert!(bp[0].contains("loki[breakpoint]"));
 }
+
+#[test]
+fn v0151_live_dogfood_bugfixes_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    // 1. Ephemeral task leak ignores #[cfg(test)] in Rust files
+    let rs_with_test = "pub fn ok() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    fn checkpoint2_fixture() {}\n}\n";
+    let leak_hits = loki::design_slop::check_ephemeral_task_leak("src/demo.rs", None, rs_with_test);
+    assert!(
+        leak_hits.is_empty(),
+        "must ignore #[cfg(test)] lines: {leak_hits:?}"
+    );
+
+    // 2. compile-rules handles prose banned packages, YAML-style regex fences, and glob-overlap contradictions
+    std::fs::write(
+        root.join("AGENTS.md"),
+        concat!(
+            "- Never import `urllib.request` in `app/`\n",
+            "- Ban package `moment` (use `dayjs`)\n",
+            "- Never use `lodash` (prefer `radash`)\n",
+            "- Never edit `migrations/**`\n",
+            "- Allow editing `migrations/latest.sql`\n",
+            "\n```loki-rule\n",
+            "id: no-eval-call\n",
+            "regex: \\beval\\(\n",
+            "message: Do not call eval()\n",
+            "```\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("app/math_util.py"), "def add(a: int, b: int) -> int:\n    return a + b\n").unwrap();
+    std::fs::write(root.join("web/extra.ts"), "export const x = 1;\n").unwrap();
+    std::fs::write(root.join("tests/test_math_util.py"), "from app.math_util import add\ndef test_add(): assert add(1, 2) == 3\n").unwrap();
+    std::fs::write(root.join("tests/test_unrelated.py"), "def test_unrelated(): assert True\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    let compiled = loki::compile_rules::compile_from_files(root, &[]);
+    assert_eq!(compiled.forbid_imports.len(), 1);
+    assert_eq!(compiled.banned_packages.len(), 2, "{:?}", compiled.banned_packages);
+    assert_eq!(compiled.regex_rules.len(), 1, "{:?}", compiled.regex_rules);
+    assert!(
+        compiled
+            .contradictions
+            .iter()
+            .any(|c| c.kind == "protected-vs-allowed-path"),
+        "expected glob-overlap contradiction: {:?}",
+        compiled.contradictions
+    );
+
+    // 3. select_affected_tests does not drag in unrelated tests from single-commit bootstrap history
+    let prod_changed = std::collections::BTreeSet::from(["app/math_util.py".to_string()]);
+    let selected = loki::testgate::select_affected_tests(root, &prod_changed, &[]);
+    assert_eq!(selected, vec!["tests/test_math_util.py".to_string()]);
+
+    // 4. scope --strict blocks `loki pre-pr` on out-of-scope edit
+    let scope_set = Command::new(loki_bin())
+        .args(["--root", root.to_str().unwrap(), "scope", "set", "--strict", "app/**"])
+        .output()
+        .expect("scope set");
+    assert!(scope_set.status.success());
+    std::fs::write(root.join("web/extra.ts"), "export const x = 1;\nexport const y = 2;\n").unwrap();
+    let pre = Command::new(loki_bin())
+        .args(["--root", root.to_str().unwrap(), "pre-pr", "--base", "HEAD"])
+        .output()
+        .expect("pre-pr");
+    assert!(!pre.status.success(), "strict scope must block pre-pr");
+    let pre_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pre.stdout),
+        String::from_utf8_lossy(&pre.stderr)
+    );
+    assert!(pre_out.contains("loki/scope-creep"), "{pre_out}");
+    let _ = Command::new(loki_bin())
+        .args(["--root", root.to_str().unwrap(), "scope", "clear"])
+        .output();
+    git(root, &["checkout", "--", "web/extra.ts"]);
+
+    // 5. Large untracked dump directory (>100 files) is transparently skipped in pre-pr & review-packet
+    let dump = root.join("bulk_dump");
+    std::fs::create_dir_all(&dump).unwrap();
+    for i in 0..105 {
+        std::fs::write(dump.join(format!("f{i}.py")), format!("x = {i}\n")).unwrap();
+    }
+    let pre_bulk = loki::pre_pr::run_pre_pr(
+        root,
+        &loki::pre_pr::PrePrOptions {
+            base: "HEAD".into(),
+            warn_loc: loki::pre_pr::DEFAULT_WARN_LOC,
+            block_loc: loki::pre_pr::DEFAULT_BLOCK_LOC,
+            block_files: loki::pre_pr::DEFAULT_BLOCK_FILES,
+            run_ci: false,
+            stress_tests: false,
+        },
+    );
+    assert!(
+        pre_bulk
+            .not_checked
+            .iter()
+            .any(|n| n.contains("untracked-tree") && n.contains("bulk_dump")),
+        "expected NOT CHECKED untracked-tree note: {:?}",
+        pre_bulk.not_checked
+    );
+    let _ = std::fs::remove_dir_all(&dump);
+
+    // 6. `loki --root <dir> init --host copilot,gemini` installs both harness configs
+    let init_out = Command::new(loki_bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "init",
+            "--host",
+            "copilot,gemini",
+        ])
+        .output()
+        .expect("init copilot,gemini");
+    assert!(
+        init_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(root.join(".github/hooks/loki.json").is_file());
+    assert!(root.join(".gemini/settings.json").is_file());
+
+    // 7. `loki --root <dir> protect --harness claude` accepts Write payload without explicit cwd
+    let secret = format!("API_KEY = \"sk_live_{}\"\n", "1234567890abcdef1234567890abcdef");
+    let payload = json!({
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": root.join("app/leak.py"),
+            "content": secret,
+        }
+    });
+    let mut child = Command::new(loki_bin())
+        .args(["--root", root.to_str().unwrap(), "protect", "--harness", "claude"])
+        .env("LOKI_DAEMON", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn protect");
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait protect");
+    assert_eq!(out.status.code(), Some(2));
+    let parsed: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())
+        .expect("claude deny json");
+    assert_eq!(
+        parsed["hookSpecificOutput"]["permissionDecision"].as_str(),
+        Some("deny")
+    );
+    let reason = parsed["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !reason.contains("invalid hook input"),
+        "should detect secret rather than reject omitted cwd: {reason}"
+    );
+}
+
+#[test]
+fn kairobt_three_additions_arch_shell_go_and_api_contracts_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::create_dir_all(root.join(".loki")).unwrap();
+    std::fs::create_dir_all(root.join("src/api")).unwrap();
+    std::fs::create_dir_all(root.join("src/shared")).unwrap();
+    std::fs::create_dir_all(root.join("src/db")).unwrap();
+    std::fs::create_dir_all(root.join("proto")).unwrap();
+    std::fs::create_dir_all(root.join("api")).unwrap();
+
+    // 1. Arch config with layers, independence, protected + package.json devDeps + tsconfig paths
+    std::fs::write(
+        root.join(".loki/loki.json"),
+        serde_json::to_string_pretty(&json!({
+            "architecture": {
+                "layers": ["src/api", "src/service", "src/db"],
+                "independence": [["src/billing", "src/auth"]],
+                "protected": [
+                    {"module": "src/db/repo", "allowed_importers": ["src/service/**"], "reason": "must go through service layer"}
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"dependencies": {"zod": "^3.0.0"}, "devDependencies": {"vitest": "^2.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/db/repo.py"), "def fetch(): return 1\n").unwrap();
+    std::fs::write(
+        root.join("src/shared/bridge.py"),
+        "from src.db.repo import fetch\ndef run(): return fetch()\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/api/routes.py"), "def ok(): return 1\n").unwrap();
+    std::fs::write(
+        root.join("proto/orders.proto"),
+        "syntax = \"proto3\";\npackage orders.v1;\nmessage Order {\n  string id = 1;\n  int64 total = 2;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("api/openapi.yaml"),
+        "openapi: 3.0.3\ninfo:\n  title: Orders\n  version: 1.0.0\npaths:\n  /orders:\n    get:\n      operationId: listOrders\n      responses:\n        '200':\n          description: ok\n",
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+
+    // 2. Shell rules catch SC2155 / SC2164 / SC2086 pure-Rust
+    let sh_text = loki::text::Text::new(
+        "#!/usr/bin/env bash\nlocal out=$(date)\ncd /tmp/build\ncp $SRC /dst\n",
+    );
+    let sh_rules: Vec<&str> = loki::extrarules::extra_language_rules("scripts/deploy.sh", &sh_text)
+        .into_iter()
+        .map(|f| f.0)
+        .collect();
+    assert!(sh_rules.contains(&"loki/sh-local-mask-exit"), "{sh_rules:?}");
+    assert!(sh_rules.contains(&"loki/sh-unchecked-cd"), "{sh_rules:?}");
+    assert!(sh_rules.contains(&"loki/sh-unquoted-var-destructive"), "{sh_rules:?}");
+
+    // 3. Go dataflow typestate catches unclosed http.Response.Body and sql.Rows
+    let go_src = concat!(
+        "package client\n",
+        "func fetch(url string, db *DB) error {\n",
+        "    resp, err := http.Get(url)\n",
+        "    if err != nil { return err }\n",
+        "    rows, err := db.Query(\"SELECT 1\")\n",
+        "    if err != nil { return err }\n",
+        "    _ = resp\n",
+        "    _ = rows\n",
+        "    return nil\n",
+        "}\n",
+    );
+    let (_, go_warn) = loki::dataflow::check_dataflow("pkg/client.go", None, go_src);
+    let go_joined = go_warn.join("\n");
+    assert!(go_joined.contains("bodyclose leak"), "{go_joined}");
+    assert!(go_joined.contains("sqlclosecheck leak"), "{go_joined}");
+
+    // 4. Transitive arch boundary + devDependency + Protobuf + OpenAPI breaking changes in pre-pr
+    std::fs::write(
+        root.join("src/api/routes.py"),
+        "from src.shared.bridge import run\ndef ok(): return run()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/api/client.ts"),
+        "import { expect } from 'vitest';\nexport const v = expect;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("proto/orders.proto"),
+        "syntax = \"proto3\";\npackage orders.v1;\nmessage Order {\n  string id = 1;\n  string total = 2;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("api/openapi.yaml"),
+        "openapi: 3.0.3\ninfo:\n  title: Orders\n  version: 1.0.0\npaths: {}\n",
+    )
+    .unwrap();
+
+    let report = loki::pre_pr::run_pre_pr(
+        root,
+        &loki::pre_pr::PrePrOptions {
+            base: "HEAD".into(),
+            warn_loc: loki::pre_pr::DEFAULT_WARN_LOC,
+            block_loc: loki::pre_pr::DEFAULT_BLOCK_LOC,
+            block_files: loki::pre_pr::DEFAULT_BLOCK_FILES,
+            run_ci: false,
+            stress_tests: false,
+        },
+    );
+    let blocked = report.blocking.join("\n");
+    assert!(blocked.contains("loki/arch-boundary-transitive"), "{blocked}");
+    assert!(blocked.contains("loki/js-dev-dep-in-prod"), "{blocked}");
+    assert!(blocked.contains("loki/proto-breaking-field-type"), "{blocked}");
+    assert!(blocked.contains("loki/openapi-breaking-path-removed"), "{blocked}");
+
+    // 5. ANALYZERS includes shellcheck, buf, spectral
+    let names: Vec<&str> = loki::analyzers::ANALYZERS.iter().map(|a| a.name).collect();
+    assert!(names.contains(&"shellcheck"));
+    assert!(names.contains(&"buf"));
+    assert!(names.contains(&"spectral"));
+}

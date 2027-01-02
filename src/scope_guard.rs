@@ -37,6 +37,19 @@ fn scope_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SCOPE_FILE)
 }
 
+/// Resolves the repository state directory (`.git` dir when inside git, else `.loki`).
+pub fn state_dir_for(root: &Path) -> PathBuf {
+    let deadline = crate::proc::Deadline::after(2.0);
+    if let Ok(raw) = crate::git::git_output(root, &["rev-parse", "--git-dir"], deadline, None) {
+        let text = String::from_utf8_lossy(&raw).trim().to_string();
+        if !text.is_empty() {
+            let p = PathBuf::from(&text);
+            return if p.is_absolute() { p } else { root.join(p) };
+        }
+    }
+    root.join(".loki")
+}
+
 /// Persists an explicit task scope allowlist in `state_dir`.
 pub fn save_scope(state_dir: &Path, globs: &[String], strict: bool) -> std::io::Result<TaskScope> {
     let scope = TaskScope {

@@ -1020,7 +1020,7 @@ fn extra_diff_notes(
             out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
         }
         if let Ok(cfg) = crate::config::load_config(root) {
-            for f in crate::arch::check_architecture(&cfg, name, before, after) {
+            for f in crate::arch::check_architecture_with_root(root, &cfg, name, before, after) {
                 out.push(format!("{name}:{}: {}: {}", f.line, f.rule, f.message));
             }
         }

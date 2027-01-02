@@ -9,6 +9,7 @@
 
 pub mod agy;
 pub mod analyzers;
+pub mod api_contract;
 pub mod apply;
 pub mod arch;
 pub mod attest;
@@ -1308,10 +1309,16 @@ fn preview_tier0_security(
             violations.push(conflict);
         }
         violations.extend(
-            arch::check_architecture(config, name, before, after)
+            arch::check_architecture_with_root(root, config, name, before, after)
                 .into_iter()
                 .map(|f| format!("{name}:{}: {}: {}", f.line, f.rule, f.message)),
         );
+        let (api_block, _) = api_contract::check_api_contracts(
+            name,
+            (!before.is_empty()).then_some(before.as_str()),
+            after,
+        );
+        violations.extend(api_block);
     }
 }
 
@@ -1734,7 +1741,7 @@ fn raw_target_path<'a>(
         (_, "NotebookEdit") => input
             .get("notebook_path")
             .or_else(|| input.get("file_path")),
-        _ => input.get("file_path"),
+        _ => input.get("file_path").or_else(|| input.get("path")),
     }
 }
 
@@ -1787,7 +1794,11 @@ fn extract_harness_target_paths(
     }
 }
 
-fn extract_harness_cwd(object: &Map<String, Value>, harness: &str) -> Result<String, CheckError> {
+fn extract_harness_cwd(
+    object: &Map<String, Value>,
+    harness: &str,
+    fallback_cwd: Option<&Path>,
+) -> Result<String, CheckError> {
     let raw = object.get("cwd").or_else(|| {
         (harness == "agy")
             .then(|| {
@@ -1800,7 +1811,11 @@ fn extract_harness_cwd(object: &Map<String, Value>, harness: &str) -> Result<Str
     });
     let cwd = match raw {
         Some(Value::String(cwd)) if !cwd.is_empty() && !cwd.contains('\0') => cwd.clone(),
-        _ => return Err(invalid("path must be a nonempty string without NUL")),
+        None => match fallback_cwd {
+            Some(root) if root.is_absolute() => root.to_string_lossy().into_owned(),
+            _ => return Err(invalid("cwd must be a nonempty string without NUL")),
+        },
+        _ => return Err(invalid("cwd must be a nonempty string without NUL")),
     };
     if !cwd.starts_with('/') {
         return Err(invalid("cwd must be absolute"));
@@ -1811,11 +1826,12 @@ fn extract_harness_cwd(object: &Map<String, Value>, harness: &str) -> Result<Str
 fn validate_harness_envelope<'a>(
     payload: &'a Value,
     harness: &str,
+    fallback_cwd: Option<&Path>,
 ) -> Result<(String, &'a str, &'a Map<String, Value>), CheckError> {
     let Some(object) = payload.as_object() else {
         return Err(invalid("hook envelope must be an object"));
     };
-    let cwd = extract_harness_cwd(object, harness)?;
+    let cwd = extract_harness_cwd(object, harness, fallback_cwd)?;
     let Some((name, input)) = extract_tool_call(payload, harness) else {
         let msg = if harness == "agy" {
             "toolCall.name and object toolCall.args are required"
@@ -1830,9 +1846,14 @@ fn validate_harness_envelope<'a>(
     Ok((cwd, name, input))
 }
 
-/// `harness_paths`: absolute targets of a Claude, Codex, Factory or Antigravity hook envelope.
-pub fn harness_paths(payload: &Value, harness: &str) -> Result<Vec<String>, CheckError> {
-    let (cwd, tool_name, input) = validate_harness_envelope(payload, harness)?;
+/// `harness_paths_with_root`: like [`harness_paths`], falling back to `fallback_cwd` when the
+/// hook payload omits `"cwd"` (while still strictly validating any supplied `"cwd"`).
+pub fn harness_paths_with_root(
+    payload: &Value,
+    harness: &str,
+    fallback_cwd: Option<&Path>,
+) -> Result<Vec<String>, CheckError> {
+    let (cwd, tool_name, input) = validate_harness_envelope(payload, harness, fallback_cwd)?;
     let paths = extract_harness_target_paths(harness, tool_name, input)?;
     let mut unique = Vec::new();
     for path in paths {
@@ -1844,6 +1865,11 @@ pub fn harness_paths(payload: &Value, harness: &str) -> Result<Vec<String>, Chec
         }
     }
     Ok(unique)
+}
+
+/// `harness_paths`: absolute targets of a Claude, Codex, Factory or Antigravity hook envelope.
+pub fn harness_paths(payload: &Value, harness: &str) -> Result<Vec<String>, CheckError> {
+    harness_paths_with_root(payload, harness, None)
 }
 
 static FINDING_RE: LazyLock<Regex> = LazyLock::new(|| {

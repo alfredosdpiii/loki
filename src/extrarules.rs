@@ -24,6 +24,13 @@ static SQL_SELECT_STAR: LazyLock<Option<Regex>> =
 
 static SH_UNQUOTED_RM: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r#"(?m)\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+\$(?:\{?[A-Za-z_]\w*\}?)"#));
+static SH_LOCAL_MASK_EXIT: LazyLock<Option<Regex>> =
+    LazyLock::new(|| opt_re(r"(?m)^\s*(?:local|export|readonly)\s+[A-Za-z_]\w*=\$\("));
+static SH_UNCHECKED_CD: LazyLock<Option<Regex>> =
+    LazyLock::new(|| opt_re(r"(?m)^\s*cd\s+[^\n|&;]+$"));
+static SH_UNQUOTED_DESTRUCTIVE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    opt_re(r#"(?m)^\s*(?:cp|mv|chmod|chown)\s+(?:-[a-zA-Z]+\s+)*\$(?:\{?[A-Za-z_]\w*\}?)(?:\s|$)"#)
+});
 static DOCKER_LATEST: LazyLock<Option<Regex>> =
     LazyLock::new(|| opt_re(r"(?im)^\s*FROM\s+\S+:latest(?:\s|$)"));
 static DOCKER_CURL_PIPE: LazyLock<Option<Regex>> =
@@ -191,6 +198,32 @@ fn shell_and_docker_rules(relative: &str, text: &Text, out: &mut Vec<Finding>) {
         text,
         "loki/sh-unquoted-rm",
         "unquoted variable in `rm -rf $VAR` can wipe unintended paths when empty; quote `\"${VAR:?}\"`",
+        out,
+    );
+    push_matches(
+        SH_LOCAL_MASK_EXIT.as_ref(),
+        text,
+        "loki/sh-local-mask-exit",
+        "`local`/`export` with `$(...)` masks the command substitution's non-zero exit code (SC2155); declare first, then assign on the next line",
+        out,
+    );
+    if let Some(re) = SH_UNCHECKED_CD.as_ref() {
+        for m in re.find_iter(&text.s) {
+            let line = m.as_str().trim();
+            if !line.contains('#') && !line.ends_with('\\') {
+                out.push((
+                    "loki/sh-unchecked-cd",
+                    "bare `cd` without `|| exit 1` continues running in the wrong directory if it fails (SC2164)".into(),
+                    text.index(m.start()),
+                ));
+            }
+        }
+    }
+    push_matches(
+        SH_UNQUOTED_DESTRUCTIVE.as_ref(),
+        text,
+        "loki/sh-unquoted-var-destructive",
+        "unquoted variable expansion in `cp`/`mv`/`chmod`/`chown` breaks on spaces or globs (SC2086); quote `\"$VAR\"`",
         out,
     );
 }

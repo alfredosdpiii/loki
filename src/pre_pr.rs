@@ -987,11 +987,13 @@ fn load_coverage_if_present(root: &Path) -> Option<diffcov::CoverageData> {
     None
 }
 
+const MAX_UNTRACKED_FILES_PER_DIR: usize = 100;
+
 fn collect_git_diff_inputs(
     root: &Path,
     base: &str,
     deadline: Deadline,
-) -> (String, String, Vec<String>) {
+) -> (String, String, Vec<String>, Vec<String>) {
     let numstat = git_output(root, &["diff", "--numstat", base], deadline, None)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
@@ -1020,22 +1022,38 @@ fn collect_git_diff_inputs(
                 .collect()
         })
         .unwrap_or_default();
+    let mut seen: BTreeSet<String> = changed.iter().cloned().collect();
+    let mut skipped_notes = Vec::new();
     if let Ok(raw) = git_output(
         root,
         &["ls-files", "--others", "--exclude-standard"],
         deadline,
         None,
     ) {
+        let mut by_top: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for rel in String::from_utf8_lossy(&raw).lines() {
-            if !rel.is_empty()
-                && !is_budget_excluded_path(rel)
-                && !changed.iter().any(|existing| existing == rel)
-            {
-                changed.push(rel.to_string());
+            if rel.is_empty() || is_budget_excluded_path(rel) || seen.contains(rel) {
+                continue;
+            }
+            let top = rel.split_once('/').map_or(".", |(d, _)| d).to_string();
+            by_top.entry(top).or_default().push(rel.to_string());
+        }
+        for (top, paths) in by_top {
+            if top != "." && paths.len() > MAX_UNTRACKED_FILES_PER_DIR {
+                skipped_notes.push(format!(
+                    "NOT CHECKED untracked-tree: skipped {} untracked files under `{top}/` (exceeds {MAX_UNTRACKED_FILES_PER_DIR}-file bulk cap)",
+                    paths.len()
+                ));
+                continue;
+            }
+            for rel in paths {
+                if seen.insert(rel.clone()) {
+                    changed.push(rel);
+                }
             }
         }
     }
-    (numstat, diff_u0, changed)
+    (numstat, diff_u0, changed, skipped_notes)
 }
 
 fn normalize_numstat_path(raw: &str) -> String {
@@ -1574,6 +1592,19 @@ fn check_single_file_structural(
     let (df_block, df_warn) = crate::dataflow::check_dataflow(rel, before, &after);
     report.blocking.extend(df_block);
     report.warnings.extend(df_warn);
+    if let Ok(cfg) = crate::config::load_config(ctx.root) {
+        for f in crate::arch::check_architecture_with_root(
+            ctx.root,
+            &cfg,
+            rel,
+            before.unwrap_or(""),
+            &after,
+        ) {
+            report
+                .blocking
+                .push(format!("{rel}:{}: {}: {}", f.line, f.rule, f.message));
+        }
+    }
     let before_s = before.unwrap_or("");
     for f in crate::datamodel::check_loose_ts_types(rel, before_s, &after)
         .into_iter()
@@ -1796,14 +1827,24 @@ fn check_structural_and_hygiene_gates(
 /// Runs the full deterministic `loki pre-pr` suite against `opts.base`.
 pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
     let deadline = Deadline::after(90.0);
-    let (numstat, diff_u0, changed_files) = collect_git_diff_inputs(root, &opts.base, deadline);
+    let (numstat, diff_u0, changed_files, skipped_untracked) =
+        collect_git_diff_inputs(root, &opts.base, deadline);
     let churn = {
         let changed_set: BTreeSet<String> = changed_files.iter().cloned().collect();
         compute_churn_breakdown_with_untracked(root, &numstat, &changed_set)
     };
     let (mut blocking, mut warnings) =
         evaluate_pr_size_budget(&churn, opts.warn_loc, opts.block_loc, opts.block_files);
-    let mut not_checked = Vec::new();
+    let mut not_checked = skipped_untracked;
+
+    let scope_state = crate::scope_guard::state_dir_for(root);
+    if crate::scope_guard::load_scope(&scope_state).is_some() {
+        for rel in &changed_files {
+            let (sb, sw) = crate::scope_guard::check_scope_creep(root, &scope_state, rel);
+            blocking.extend(sb);
+            warnings.extend(sw);
+        }
+    }
 
     blocking.extend(diffcov::check_diff_to_test_pairing(
         &changed_files,
@@ -1843,6 +1884,35 @@ pub fn run_pre_pr(root: &Path, opts: &PrePrOptions) -> PrePrReport {
         root,
         &changed_files,
     ));
+
+    let contract_files: Vec<String> = changed_files
+        .iter()
+        .filter(|rel| {
+            let p = root.join(rel);
+            if !p.is_file() {
+                return false;
+            }
+            if crate::api_contract::is_proto_path(rel) {
+                return true;
+            }
+            std::fs::read_to_string(&p)
+                .ok()
+                .is_some_and(|t| crate::api_contract::is_openapi_candidate(rel, &t))
+        })
+        .cloned()
+        .collect();
+    if !contract_files.is_empty() {
+        let refs: Vec<&str> = contract_files.iter().map(String::as_str).collect();
+        let base_map = crate::git::texts_at(root, &opts.base, &refs, deadline).unwrap_or_default();
+        for rel in &contract_files {
+            if let Ok(after) = std::fs::read_to_string(root.join(rel)) {
+                let before = base_map.get(rel).map(String::as_str).filter(|s| !s.is_empty());
+                let (cb, cw) = crate::api_contract::check_api_contracts(rel, before, &after);
+                blocking.extend(cb);
+                warnings.extend(cw);
+            }
+        }
+    }
 
     if opts.run_ci {
         run_ci_parity_steps(root, deadline, &mut blocking, &mut not_checked);
